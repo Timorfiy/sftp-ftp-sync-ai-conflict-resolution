@@ -4,6 +4,9 @@ const yauzl = require('yauzl');
 
 const FAILURE_ID = 'packaging.inspection-failed';
 const TROUBLESHOOTING = 'docs/troubleshooting.md#packaging';
+const MAX_ICON_BYTES = 1024 * 1024;
+const MAX_ICON_DIMENSION = 1024;
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const forbiddenPath = /(?:^|\/)(?:test|tests|__mocks__|fixtures|node_modules|\.vscode|\.kent-tmp)(?:\/|$)|(?:^|\/)\.env(?:\.|$)|\.(?:pem|key|p12|pfx|crt|cer|log)$|release-readiness-roadmap|preview-sync-feature-spec/i;
 const textFile = /\.(?:js|json|md|txt|xml|ya?ml|css|html|schema)$/i;
 const canaries = [
@@ -38,7 +41,10 @@ function inspectVsix(vsixPath) {
         return;
       }
       const entries = [];
+      const entrySizes = new Map();
+      const pngDimensions = new Map();
       const violations = [];
+      let iconPath;
       let settled = false;
       const fail = error => {
         if (!settled) {
@@ -53,10 +59,12 @@ function inspectVsix(vsixPath) {
       zip.on('entry', entry => {
         const name = entry.fileName.replace(/\\/g, '/');
         entries.push(name);
+        entrySizes.set(name, entry.uncompressedSize);
         if (forbiddenPath.test(name)) {
           violations.push(`forbidden path: ${name}`);
         }
-        if (/\/$/.test(name) || !textFile.test(name)) {
+        const isPng = /\.png$/i.test(name);
+        if (/\/$/.test(name) || (!textFile.test(name) && !isPng)) {
           zip.readEntry();
           return;
         }
@@ -69,7 +77,30 @@ function inspectVsix(vsixPath) {
           stream.on('error', fail);
           stream.on('data', chunk => chunks.push(chunk));
           stream.on('end', () => {
-            const text = Buffer.concat(chunks).toString('utf8');
+            const contents = Buffer.concat(chunks);
+            if (isPng) {
+              if (contents.length >= 24 && contents.subarray(0, 8).equals(PNG_SIGNATURE) &&
+                  contents.toString('ascii', 12, 16) === 'IHDR') {
+                pngDimensions.set(name, {
+                  width: contents.readUInt32BE(16),
+                  height: contents.readUInt32BE(20),
+                });
+              }
+              zip.readEntry();
+              return;
+            }
+            const text = contents.toString('utf8');
+            if (name === 'extension/package.json') {
+              try {
+                const packagedManifest = JSON.parse(text);
+                if (typeof packagedManifest.icon === 'string') {
+                  iconPath = `extension/${packagedManifest.icon.replace(/\\/g, '/').replace(/^\.\//, '')}`;
+                }
+              } catch (error) {
+                fail(error);
+                return;
+              }
+            }
             if (canaries.some(canary => text.includes(canary))) {
               violations.push(`secret canary in ${name}`);
             }
@@ -82,6 +113,13 @@ function inspectVsix(vsixPath) {
           return;
         }
         settled = true;
+        if (iconPath && entrySizes.get(iconPath) > MAX_ICON_BYTES) {
+          violations.push(`extension icon ${iconPath} is ${entrySizes.get(iconPath)} bytes; exceeds the Marketplace limit of 1024 KB (${MAX_ICON_BYTES} bytes)`);
+        }
+        const dimensions = pngDimensions.get(iconPath);
+        if (dimensions && (dimensions.width > MAX_ICON_DIMENSION || dimensions.height > MAX_ICON_DIMENSION)) {
+          violations.push(`extension icon ${iconPath} is ${dimensions.width}x${dimensions.height} pixels; exceeds the Marketplace limit of ${MAX_ICON_DIMENSION}x${MAX_ICON_DIMENSION} pixels`);
+        }
         if (violations.length > 0) {
           reject(new Error(`VSIX security inspection failed:\n${violations.join('\n')}`));
           return;

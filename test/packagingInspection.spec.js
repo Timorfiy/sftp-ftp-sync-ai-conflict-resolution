@@ -2,10 +2,32 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const yazl = require('yazl');
+const crc32 = require('buffer-crc32');
+const zlib = require('zlib');
 const {
   formatInspectionFailure,
   inspectVsix,
 } = require('../scripts/inspect-vsix');
+
+function pngIcon(width, height) {
+  const chunk = (type, data) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const contents = Buffer.concat([Buffer.from(type), data]);
+    return Buffer.concat([length, contents, crc32(contents)]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 2;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', header),
+    chunk('IDAT', zlib.deflateSync(Buffer.alloc(height * (1 + width * 3)))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
 
 function createVsix(entries) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sftpsync-package-'));
@@ -71,5 +93,46 @@ describe('VSIX actionable packaging inspection', () => {
     const output = formatInspectionFailure(error);
     expect(output).not.toContain(canary);
     expect(output).toContain('packaging.inspection-failed');
+  });
+
+  test.each([
+    [1024 * 1024, true],
+    [1024 * 1024 + 1, false],
+  ])('Marketplace icon size limit is enforced at %i bytes', async (bytes, accepted) => {
+    const fixture = await createVsix([
+      ['extension/resources/alternate-icon.png', Buffer.alloc(bytes)],
+      ['extension/package.json', JSON.stringify({ icon: './resources/alternate-icon.png' })],
+    ]);
+    roots.push(fixture.root);
+
+    // ZIP compression makes this fixture tiny; the limit applies to the extracted icon.
+    expect(fs.statSync(fixture.filename).size).toBeLessThan(1024 * 1024);
+    if (accepted) {
+      await expect(inspectVsix(fixture.filename)).resolves.toBe(2);
+    } else {
+      await expect(inspectVsix(fixture.filename)).rejects.toThrow(
+        /extension icon extension\/resources\/alternate-icon\.png.*exceeds the Marketplace limit of 1024 KB/
+      );
+    }
+  });
+
+  test.each([
+    [1024, 1024, true],
+    [1025, 1, false],
+    [1, 1025, false],
+  ])('Marketplace icon dimension limit is enforced at %ix%i', async (width, height, accepted) => {
+    const fixture = await createVsix([
+      ['extension/resources/alternate-icon.png', pngIcon(width, height)],
+      ['extension/package.json', JSON.stringify({ icon: 'resources/alternate-icon.png' })],
+    ]);
+    roots.push(fixture.root);
+
+    if (accepted) {
+      await expect(inspectVsix(fixture.filename)).resolves.toBe(2);
+    } else {
+      await expect(inspectVsix(fixture.filename)).rejects.toThrow(
+        /extension icon extension\/resources\/alternate-icon\.png.*exceeds the Marketplace limit of 1024x1024 pixels/
+      );
+    }
   });
 });
