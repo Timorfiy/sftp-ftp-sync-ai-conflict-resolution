@@ -70,7 +70,7 @@ export function registerConflictMcpProvider(
   const provider: vscode.McpServerDefinitionProvider<vscode.McpStdioServerDefinition> = {
     provideMcpServerDefinitions() {
       const definition = new vscode.McpStdioServerDefinition(
-        'SFTP/FTP Sync Conflict Resolution',
+        'SFTP/FTP Remote Files and Conflict Resolution',
         command,
         args,
         env,

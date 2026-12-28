@@ -89,7 +89,7 @@ describe('editor MCP registration', () => {
     const provider = registerMcpServerDefinitionProvider.mock.calls[0][1];
     const [definition] = provider.provideMcpServerDefinitions();
     expect(definition).toMatchObject({
-      label: 'SFTP/FTP Sync Conflict Resolution',
+      label: 'SFTP/FTP Remote Files and Conflict Resolution',
       command: process.execPath,
       args: ['C:\\extension\\dist\\mcp-server.js'],
       version: '0.1.0',

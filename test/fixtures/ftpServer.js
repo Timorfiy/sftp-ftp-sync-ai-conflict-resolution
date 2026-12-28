@@ -10,7 +10,8 @@ function ftpDate(date) {
 }
 
 function listLine(name, stat, includeTimestamp) {
-  const kind = stat.isDirectory() ? 'd' : '-';
+  const kind = stat.isSymbolicLink() ? 'l' : stat.isDirectory() ? 'd' : '-';
+  if (stat.isSymbolicLink()) name += ' -> fixture-link';
   const size = stat.isDirectory() ? 0 : stat.size;
   const modifiedAt = stat.mtime;
   const time = includeTimestamp
@@ -140,7 +141,7 @@ module.exports = async function startFTPServer({
           const lines = [];
           for (const entry of entries) {
             const entryPath = stat.isDirectory() ? path.join(localPath, entry.name) : localPath;
-            lines.push(listLine(entry.name, await fs.promises.stat(entryPath), mdtm));
+            lines.push(listLine(entry.name, await fs.promises.lstat(entryPath), mdtm));
           }
           data.end(lines.join(''));
           await new Promise(resolve => data.once('close', resolve));
@@ -159,6 +160,11 @@ module.exports = async function startFTPServer({
       const verb = (space < 0 ? line : line.slice(0, space)).toUpperCase();
       const argument = space < 0 ? '' : line.slice(space + 1);
       sandbox.noteOperation(verb, verb === 'PASS' ? '[redacted]' : argument);
+      if (sandbox.consumeDisconnect('before-' + verb)) {
+        if (typeof control.resetAndDestroy === 'function' && !encrypted) control.resetAndDestroy();
+        else control.destroy();
+        return;
+      }
       try {
         if (verb === 'AUTH') {
           reply('234 Proceed with TLS');
@@ -217,7 +223,8 @@ module.exports = async function startFTPServer({
           await fs.promises.mkdir(sandbox.assertAllowed(absolute(argument)), { recursive: false });
           reply(`257 "${absolute(argument)}" created`);
         } else if (verb === 'DELE') {
-          await fs.promises.unlink(sandbox.assertAllowed(absolute(argument)));
+          await fs.promises.unlink(sandbox.assertWritable(absolute(argument)));
+          if (sandbox.consumeDisconnect('after-DELE')) return control.destroy();
           reply('250 Deleted');
         } else if (verb === 'RMD') {
           await fs.promises.rmdir(sandbox.assertAllowed(absolute(argument)));
@@ -228,10 +235,11 @@ module.exports = async function startFTPServer({
           reply('350 Ready for destination');
         } else if (verb === 'RNTO') {
           await fs.promises.rename(
-            sandbox.assertAllowed(renameFrom),
-            sandbox.assertAllowed(absolute(argument))
+            sandbox.assertWritable(renameFrom),
+            sandbox.assertWritable(absolute(argument))
           );
           renameFrom = undefined;
+          if (sandbox.consumeDisconnect('after-RNTO')) return control.destroy();
           reply('250 Renamed');
         } else if (verb === 'SITE') {
           reply('200 OK');

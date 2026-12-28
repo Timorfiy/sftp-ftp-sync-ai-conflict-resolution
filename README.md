@@ -24,8 +24,8 @@ upload conflicts yourself or with your editor's AI agent.
   copies, and follow progress in Activity.
 - **Catch remote changes.** With conflict checking enabled, uploads pause when
   the server copy has changed or cannot be verified against a known version.
-- **Use your existing AI agent.** Give it the conflict's local and remote
-  versions through the extension's MCP tools, then let it merge and upload.
+- **Use your existing AI agent.** Upload, delete, rename and move specific
+  remote files through MCP. Review both sides of an upload conflict and merge changes.
 - **Choose what gets transferred.** Use 15 ignore templates for common stacks,
   switch connection profiles, or upload only Git changes.
 - **Follow one clear result.** Activity groups transfers and conflicts; manual
@@ -359,7 +359,7 @@ extension refreshes the conflict instead of applying an outdated decision.
 
 ### Resolve with your editor's agent
 
-The extension automatically registers upload and conflict tools through **MCP (Model
+The extension automatically registers remote file and conflict tools through **MCP (Model
 Context Protocol)** in supported VS Code and Cursor versions. Use an agent
 in that editor with access to those tools; your agent's normal account and
 model setup still apply. The extension itself needs no AI-provider API key.
@@ -368,6 +368,26 @@ For a separate local client, enable `sftp.externalMcp.enable` in each editor
 window and reload those windows. One external MCP connection can serve multiple
 projects: the agent calls `conflicts_workspaces` and explicitly selects the root
 matching its task. See [external MCP setup](docs/troubleshooting.md#external-mcp-clients).
+
+**An enabled MCP connection grants remote delete, rename and move access.**
+Existing projects receive these tools on update without new permissions or
+editor confirmations. Only connect trusted agents. Select the matching
+`conflicts_workspaces` bucket and pass it as `workspace` on each call.
+
+| Task | MCP tool | Input |
+| --- | --- | --- |
+| Publish saved changes | `upload_files` | `paths` |
+| Delete remote files | `delete_files` | `paths` |
+| Rename in one folder | `rename_files` | `files` with `from` and `to` |
+| Move and optionally rename | `move_files` | `files` with `from` and `to` |
+| Check an unfinished batch | `files_wait` | `operationId` and the same workspace |
+
+Use up to 100 explicit local paths or pairs. Remote operations accept old names
+even after the local files have moved or been deleted. They never edit project
+files or replace an existing destination. `dryRun: true` previews delete, rename
+or move without writing files. `ready` means the checks passed. Server write
+permissions and races can still affect execution. Check each outcome and
+`terminal` before proceeding. See [agent examples and recovery](resources/mcp/conflict-resolution-instructions.md).
 
 For explicit uploads, the agent calls `upload_files` with `workspace` and a list
 of saved file `paths` (relative to the workspace or absolute). Watcher and
@@ -408,6 +428,8 @@ before restoring: restore can overwrite it.
 | Overwrite a remote text/source file | Backed up when enabled. A backup failure warns but **does not block the upload**. |
 | Overwrite binary content | Not covered by text backups. |
 | Explicit **Delete Remote** | With backups enabled, `backup.onDelete: true`, and a positive version count, promised text backups must succeed before deletion. |
+| MCP `delete_files` | With `backup.enabled`, `onDelete` and positive `versions`, a verified local copy is required, including binary files. A remote backup folder under the site cannot be verified private and blocks deletion. |
+| MCP move or rename | Previous backup paths remain available from the destination in Backups. |
 | Delete through `syncOption.delete` | No backup guarantee. |
 | Successfully replace a local file by downloading | No extension recovery version retained. |
 | Cancel a transfer operation | Completed transfers are not rolled back. |

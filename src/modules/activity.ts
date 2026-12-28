@@ -34,6 +34,7 @@ export interface ActivityItem {
   localPath: string;
   remotePath: string;
   status: ActivityStatus;
+  outcome?: string;
   attempts: number;
   warnings: readonly string[];
   error?: ActionableError;
@@ -117,7 +118,7 @@ export function activityResultMessage(group: ActivityGroup): string {
       ? `Downloaded ${counts.downloaded}${counts.total > counts.completed ? ` of ${counts.total}` : ''} files`
       : counts.uploaded || counts.total
         ? `Uploaded ${counts.uploaded}${counts.total > counts.completed ? ` of ${counts.total}` : ''} files`
-        : counts.actions ? `Completed ${counts.actions} actions` : group.cancelRequested ? 'Transfer cancelled' : group.issues.length ? 'Transfer could not be completed' : 'No files to transfer';
+        : counts.actions ? `Completed ${counts.actions} actions` : group.cancelRequested ? 'Transfer cancelled' : counts.issues ? 'Transfer could not be completed' : 'No files to transfer';
   const changes = [...group.items.values()].filter(item => (item.kind === 'rename' || item.kind === 'delete') && item.status === 'completed');
   if (changes.length && counts.total) result += `; ${changes.length} rename/delete actions completed`;
   if (group.cancelRequested || counts.cancelled) result += '; remaining work cancelled or not started';
@@ -154,8 +155,8 @@ export class ActivityStore {
     if (origin !== 'manual') this.background.set(key, group.id);
     return group;
   }
-  discover(group: ActivityGroup, connection: ActivityConnection, kind: ActivityKind, localPath: string, remotePath: string): ActivityItem {
-    const key = JSON.stringify([connection.key, kind, localPathKey(localPath), remotePath]);
+  discover(group: ActivityGroup, connection: ActivityConnection, kind: ActivityKind, localPath: string, remotePath: string, index?: number): ActivityItem {
+    const key = JSON.stringify([connection.key, kind, localPathKey(localPath), remotePath, index]);
     let item = group.items.get(key);
     if (!item) {
       item = { id: `${group.id}:${group.items.size + 1}`, groupId: group.id, connection, kind,

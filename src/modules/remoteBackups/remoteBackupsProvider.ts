@@ -3,6 +3,7 @@ import * as path from 'path';
 import upath from '../../core/upath';
 import { FileSystem, FileType, FileEntry } from '../../core/fs';
 import { getBackupFolder, parseBackupPath } from '../../core/backup';
+import { getRemoteBaseline } from '../../fileHandlers/transfer/remoteBaseline';
 import localFs from '../../core/localFs';
 import { getAllFileService } from '../serviceManager';
 import { BackupVersion, BackupItem } from './backupItem';
@@ -190,16 +191,18 @@ export class RemoteBackupsProvider implements vscode.TreeDataProvider<BackupItem
     }
 
     const versions: BackupVersion[] = [];
+    const baseline = await getRemoteBaseline(config, selected.originalPath);
+    const originals = new Set([selected.originalPath, ...(baseline?.previousPaths || [])]);
     for (const entry of entries) {
       const info = parseBackupPath(entry.fspath, config.backup.folder, config.remotePath, backupRoot, pathResolver);
-      if (!info || info.originalPath !== selected.originalPath) {
+      if (!info || !originals.has(info.originalPath)) {
         continue;
       }
 
       versions.push({
         fileService,
         backupPath: entry.fspath,
-        originalPath: info.originalPath,
+        originalPath: selected.originalPath,
         timestamp: info.timestamp,
         size: entry.size,
         location,

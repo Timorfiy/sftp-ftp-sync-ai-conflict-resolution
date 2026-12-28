@@ -154,7 +154,7 @@ export const toolInputSchemas = {
 } as const;
 
 export const TOOL_DESCRIPTIONS = {
-  conflicts_workspaces: "List available editor projects, including absolute roots and workspace buckets, even when there are no conflicts. Select the root matching your task and pass workspace to every conflict tool.",
+  conflicts_workspaces: "List available editor projects, including absolute roots and workspace buckets, even when there are no conflicts. Select the root matching your task and pass the corresponding bucket as workspace to every file and conflict tool.",
   conflicts_list:
     'List conflicts scoped to the currently open workspace roots. Active conflicts are returned by default.',
   conflicts_get:

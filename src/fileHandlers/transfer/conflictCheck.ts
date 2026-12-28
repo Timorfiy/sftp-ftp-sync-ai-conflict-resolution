@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { FileType } from '../../core/fs/fileSystem';
+import { hashStream } from '../../core/backup';
 import type { FileStats } from '../../core/fs/fileSystem';
 import { TransferDirection } from '../../core/transferTask';
 import logger from '../../logger';
@@ -20,6 +21,7 @@ import type { UploadConflictReason } from './conflictBridge';
 import {
   getRemoteBaseline,
   recordRemoteBaseline,
+  wasRemoteRemoved,
   RemoteBaseline,
 } from './remoteBaseline';
 
@@ -74,18 +76,17 @@ async function remoteStatOrUndefined(
 }
 
 export function createConflictLifecycle(
-  handlerContext: FileHandlerContext
+  handlerContext: FileHandlerContext, automatic = false
 ): TransferLifecycleOption {
-  if (!handlerContext.config.conflictCheck) {
-    return {};
-  }
 
   let overwriteAll = false;
   const batchId = randomUUID();
 
   return {
+    skipUpload: automatic ? remote => wasRemoteRemoved(handlerContext.config, remote) : undefined,
     async beforeFileTransfer(context) {
       if (
+        !handlerContext.config.conflictCheck ||
         context.fileType !== FileType.File ||
         context.transferDirection !== TransferDirection.LOCAL_TO_REMOTE
       ) {
@@ -102,7 +103,9 @@ export function createConflictLifecycle(
         size: context.sourceSize,
       };
       const baseline = await getRemoteBaseline(handlerContext.config, context.targetFsPath);
-      const reason = detectUploadConflict(local, remote, baseline);
+      const reason = baseline?.movedSha256 && baseline.sha256 && remote.type === FileType.File
+        ? (await hashStream(await context.targetFs.get(context.targetFsPath)) === baseline.sha256 ? undefined : 'remote-changed')
+        : detectUploadConflict(local, remote, baseline);
       if (!reason) {
         return;
       }
@@ -151,13 +154,15 @@ export function createConflictLifecycle(
       }
 
       try {
-        if (context.transferDirection === TransferDirection.LOCAL_TO_REMOTE) {
+        const upload = context.transferDirection === TransferDirection.LOCAL_TO_REMOTE;
+        if (upload && handlerContext.config.conflictCheck) {
           const remote = await context.targetFs.lstat(context.targetFsPath);
-          await recordRemoteBaseline(handlerContext.config, context.targetFsPath, remote);
+          await recordRemoteBaseline(handlerContext.config, context.targetFsPath, { ...remote, sha256: context.sha256 });
         } else {
-          await recordRemoteBaseline(handlerContext.config, context.srcFsPath, {
+          await recordRemoteBaseline(handlerContext.config, upload ? context.targetFsPath : context.srcFsPath, {
             mtime: context.sourceMtime,
             size: context.sourceSize,
+            sha256: context.sha256,
           });
         }
       } catch (error) {

@@ -1,5 +1,18 @@
-## Unreleased
+## 0.10.0 - 2026-12-28
 
+* **An enabled MCP connection now lets agents delete, rename and move remote
+  files without additional project settings or editor confirmations.** Existing
+  external clients retain their workspace selection and connection settings.
+* Add `delete_files`, `rename_files`, `move_files` and `files_wait`. Support
+  explicit batches, optional read-only previews, per-file results, Activity
+  cancellation, server-side renames and checked destination directories.
+* Protect remote edits, ignored and sensitive paths, links, directories and
+  existing destinations. Track transferred bytes, moved paths and backup
+  history. Verify required local delete backups including binary content.
+* Probe idle FTP connections on reuse, reconnect before submitting work and
+  verify remote state after a lost reply without replaying destructive commands.
+* Run macOS release checks on the supported macOS 15 and 26 runners for
+  Intel and Apple Silicon following retirement of the macOS 14 runner.
 * Publish Open VSX automatically from version-tag Release runs using a scoped
   GitHub OIDC trusted publisher, without a stored Open VSX access token.
 * Add an explicit existing-GitHub-release publication/retry mode that reuses

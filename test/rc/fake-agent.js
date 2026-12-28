@@ -39,7 +39,7 @@ async function connectAgent(info) {
   try {
     await client.connect(transport, { timeout: 15000 });
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 8);
+    assert.equal(tools.tools.length, 15);
     assert(client.getInstructions().includes('conflicts_wait'));
     return {
       names: tools.tools.map(tool => tool.name),

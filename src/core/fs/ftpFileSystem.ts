@@ -151,9 +151,13 @@ export default class FTPFileSystem extends RemoteFileSystem {
     // timeout, or control disconnect can reject downloadTo(). Keep the readable
     // side open until the complete FTP command succeeds.
     let started = false;
+    let resumeWrite: (() => void) | undefined;
     const ftp = this.ftp;
     const stream = new Duplex({
       read() {
+        const resume = resumeWrite;
+        resumeWrite = undefined;
+        resume?.();
         if (started) {
           return;
         }
@@ -168,8 +172,8 @@ export default class FTPFileSystem extends RemoteFileSystem {
         );
       },
       write(chunk, _encoding, callback) {
-        this.push(chunk);
-        callback();
+        if (this.push(chunk)) callback();
+        else resumeWrite = callback;
       },
       final(callback) {
         callback();
@@ -220,6 +224,22 @@ export default class FTPFileSystem extends RemoteFileSystem {
 
   async mkdir(dir: string): Promise<void> {
     await this.ftp.ensureDir(dir);
+  }
+
+  /** Create exactly one checked child without changing CWD or touching ancestors. */
+  async mkdirSingle(dir: string): Promise<void> {
+    if (/[\r\n]/.test(dir)) throw new Error('Invalid FTP directory.');
+    await this.ftp.send(`MKD ${dir}`);
+  }
+
+  /** Cross-check a negative directory listing, especially on servers that hide dotfiles. */
+  async confirmsMissing(name: string): Promise<boolean> {
+    try { await this.ftp.size(name); }
+    catch (error) {
+      if (error?.code === 550 && !/denied|permission|forbidden|not allowed/i.test(error.message)) return true;
+      throw error;
+    }
+    return false;
   }
 
   async ensureDir(dir: string): Promise<void> {

@@ -71,6 +71,9 @@ export async function requireSafeLocalPath(
     if (candidateStat.isSymbolicLink()) {
       throw new SafeLocalPathError('symbolic_component');
     }
+    if (index < components.length - 1 && !candidateStat.isDirectory()) {
+      throw new SafeLocalPathError('unsupported_type');
+    }
   }
 
   const canonicalCandidate = await fs.promises.realpath(resolvedCandidate);

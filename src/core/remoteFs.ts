@@ -76,7 +76,8 @@ function createConnection(
     remoteTimeOffsetInHours: number;
     workspace?: string;
   },
-  redactionScope: RedactionScope
+  redactionScope: RedactionScope,
+  unattended = false
 ): {
   connectOption: ConnectOption;
   fs: RemoteFileSystem;
@@ -115,16 +116,17 @@ function createConnection(
     clientOption: connectOption,
     remoteTimeOffsetInHours: option.remoteTimeOffsetInHours,
   });
-  const requestSecret = createCredentialPrompt(credentialEndpoint, redactionScope);
+  const requestSecret = unattended ? async () => undefined : createCredentialPrompt(credentialEndpoint, redactionScope);
   const verifyHostKey = async (fp: string, host: string, port: number): Promise<boolean> =>
     checkHostKey(host, port, fp, async (fingerprint, h) => {
+      if (unattended) return 'reject';
       const accepted = await showConfirmMessage(
         `The SSH host key for ${h} is not recognized.\n\nFingerprint (SHA-256):\n${fingerprint}\n\nAccept and connect?`,
         'Accept',
         'Reject'
       );
       return accepted ? 'accept' : 'reject';
-    }, option.workspace);
+    }, option.workspace, unattended);
 
   return { connectOption, fs, callbacks: { requestSecret, verifyHostKey } };
 }
@@ -137,9 +139,10 @@ async function connectFreshRemoteFs(
   },
   redactionScope: RedactionScope,
   onDisconnected?: (reason: string) => void,
-  onCreated?: (fs: RemoteFileSystem) => void
+  onCreated?: (fs: RemoteFileSystem) => void,
+  unattended = false
 ): Promise<RemoteFileSystem> {
-  const connection = createConnection(option, redactionScope);
+  const connection = createConnection(option, redactionScope, unattended);
   if (onDisconnected) {
     connection.fs.onDisconnected(onDisconnected);
   }
@@ -160,7 +163,7 @@ class KeepAliveRemoteFs {
 
   private pendingPromise: Promise<RemoteFileSystem> | null;
 
-  private fs: RemoteFileSystem;
+  private fs?: RemoteFileSystem;
 
   private _identity: string;
   private readonly redactionScope = new RedactionScope();
@@ -173,16 +176,23 @@ class KeepAliveRemoteFs {
     option: ConnectOption & {
       protocol: string;
       remoteTimeOffsetInHours: number;
-    }
+    },
+    unattended = false
   ): Promise<RemoteFileSystem> {
-    if (this.isValid && this.fs && this.fs.getClient().isClosed()) {
-      logger.debug('Cached remote connection is closed; reconnecting.');
-      this.invalid('closed');
-    }
-
-    if (this.isValid) {
-      this.pendingPromise = null;
-      return Promise.resolve(this.fs);
+    const cached = this.fs;
+    if (this.isValid && cached) {
+      const client = cached.getClient();
+      try {
+        if (!client.isClosed()) {
+          const probe = client.checkReuse?.();
+          if (probe) await probe;
+          if (cached === this.fs && !client.isClosed()) return cached;
+        }
+      } catch {
+        logger.debug('Idle connection probe failed. Reconnecting before transfer.');
+      }
+      if (cached === this.fs) this.invalid('closed');
+      else return this.getFs(option, unattended);
     }
 
     if (this.pendingPromise) {
@@ -192,24 +202,29 @@ class KeepAliveRemoteFs {
     setConnectionState(this._identity, option.host, option.protocol, 'connecting');
 
     app.sftpBarItem.showMsg('connecting...', option.connectTimeout);
+    let connecting: RemoteFileSystem;
     this.pendingPromise = connectFreshRemoteFs(
       option,
       this.redactionScope,
-      this.invalid.bind(this),
+      reason => { if (this.fs === connecting) this.invalid(reason); },
       fs => {
-        this.fs = fs;
-      }
+        this.fs = connecting = fs;
+      },
+      unattended
     )
       .then(
         fs => {
           app.sftpBarItem.reset();
+          if (this.fs !== fs) throw new Error('Connection closed during setup.');
           this.isValid = true;
           setConnectionState(this._identity, option.host, option.protocol, 'connected');
           return fs;
         },
         err => {
-          setConnectionState(this._identity, option.host, option.protocol, 'error');
-          this.invalid('error');
+          if (this.fs === connecting) {
+            setConnectionState(this._identity, option.host, option.protocol, 'error');
+            this.invalid('error');
+          }
           throw err;
         }
       );
@@ -219,10 +234,10 @@ class KeepAliveRemoteFs {
 
   invalid(_reason: string) {
     this.pendingPromise = null;
-    if (this.fs) {
-      this.fs.end();
-    }
+    const previous = this.fs;
+    this.fs = undefined;
     this.isValid = false;
+    previous?.end();
     if (this._identity) {
       setConnectionState(this._identity, '', '', 'disconnected');
     }
@@ -230,9 +245,7 @@ class KeepAliveRemoteFs {
 
   end() {
     try {
-      if (this.fs) {
-        this.fs.end();
-      }
+      this.invalid('disposed');
     } finally {
       this.redactionScope.dispose();
     }
@@ -250,7 +263,7 @@ const fsTable: {
   [x: string]: KeepAliveRemoteFs;
 } = {};
 
-export function createRemoteIfNoneExist(option): Promise<FileSystem> {
+export function createRemoteIfNoneExist(option, unattended = false): Promise<FileSystem> {
   if (option.protocol === 'local') {
     return getLocalFs();
   }
@@ -258,13 +271,13 @@ export function createRemoteIfNoneExist(option): Promise<FileSystem> {
   const identity = remoteCacheIdentity(option);
   const fs = fsTable[identity];
   if (fs !== undefined) {
-    return fs.getFs(option);
+    return fs.getFs(option, unattended);
   }
 
   const fsInstance = new KeepAliveRemoteFs();
   fsInstance.setIdentity(identity);
   fsTable[identity] = fsInstance;
-  return fsInstance.getFs(option);
+  return fsInstance.getFs(option, unattended);
 }
 
 export function createEphemeralRemoteFs(

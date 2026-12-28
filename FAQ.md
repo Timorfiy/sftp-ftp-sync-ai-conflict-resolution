@@ -40,6 +40,15 @@ context/diff, prepare or acknowledge the local merge, resolve the newest
 revision, and wait for a terminal upload result. Manual resolution is always
 available.
 
+## Can an agent delete remote files?
+
+Yes. An enabled MCP connection includes `delete_files`, `rename_files` and
+`move_files` without another project switch or editor confirmation. Use
+`dryRun: true` to check a list, and `files_wait` to follow an unfinished batch.
+Keep the original project and profile open until the operation finishes.
+[Agent instructions](resources/mcp/conflict-resolution-instructions.md) cover
+conflicts, missing files, moves with edits and safe deployment order.
+
 ## Can sync delete files?
 
 Only when `syncOption.delete` is explicitly `true`. The warning names the
@@ -52,6 +61,12 @@ Enabled overwrite backups cover text/source files. Binary content is skipped,
 and overwrite backup failure does not block the upload. Explicit Delete Remote
 can be fail-closed when `backup.onDelete` is enabled. Remote-to-Local
 replacement and `syncOption.delete` have no extension recovery version.
+
+MCP deletes verify the saved bytes, including photos, fonts, PDFs and other
+binary files, when local delete backups are required. If the backup fails or
+its location cannot be verified private, the original stays on the server.
+Remote moves keep existing backups under their original names and link them
+to the destination in the Backups view.
 
 ## How do I upload a folder's contents without the folder itself?
 

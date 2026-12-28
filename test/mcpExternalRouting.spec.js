@@ -5,6 +5,7 @@ const { randomUUID, createHash } = require('crypto');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
 const { publishExternalConnection } = require('../src/mcp/externalConnection');
+const { initializeUploadBridge } = require('../src/mcp/uploadBridge');
 const { workspaceBucketId } = require('../src/fileHandlers/transfer/conflictStateStore');
 
 const result = value => value.structuredContent;
@@ -89,6 +90,33 @@ describe('external multi-window MCP routing from the packaged entry', () => {
     first.session.dispose();
     expect((await call('conflicts_read', { workspace: first.bucket, conflictId, side: 'local' })).ok).toBe(false);
     expect((await call('conflicts_read', { workspace: second.bucket, conflictId, side: 'local' })).content).toBe('domstroy');
+  });
+
+  test('routes file batches across two live bridges without falling back to another project or session', async () => {
+    const first = project('first', false);
+    const second = project('second', false);
+    const observed = [];
+    for (const p of [first, second]) {
+      sessions.push(await initializeUploadBridge(p.configuration, jest.fn(), async (root, job, save, signal, ready) => {
+        await ready;
+        observed.push([root, job.kind]);
+        job.files[0].status = job.dryRun ? 'ready' : 'notFound';
+        await save();
+      }));
+    }
+    await connect();
+    const [deletion, move] = await Promise.all([
+      call('delete_files', { workspace: first.bucket, paths: ['same.txt'] }),
+      call('move_files', { workspace: second.bucket, files: [{ from: 'same.txt', to: 'new/name.txt' }], dryRun: true }),
+    ]);
+    expect(deletion).toMatchObject({ workspace: first.bucket, ok: true, notFound: 1 });
+    expect(move).toMatchObject({ workspace: second.bucket, ok: true, ready: 1 });
+    expect(observed.sort()).toEqual([[first.workspace, 'delete_files'], [second.workspace, 'move_files']]);
+    expect(await call('files_wait', { workspace: second.bucket, operationId: deletion.operationId, timeoutSeconds: 1 }))
+      .toMatchObject({ ok: false });
+    first.session.dispose();
+    expect(await call('delete_files', { workspace: first.bucket, paths: ['same.txt'] })).toMatchObject({ ok: false });
+    expect(observed).toHaveLength(2);
   });
 
   test('uses the selected live capability after reload and refuses duplicate windows', async () => {

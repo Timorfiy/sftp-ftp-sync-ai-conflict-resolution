@@ -1,8 +1,8 @@
 {
   "name": "sftp-sync-ai",
   "displayName": "SFTP/FTP Sync + AI Conflict Resolution",
-  "description": "SFTP/FTP synchronization with AI-assisted conflict resolution for VS Code and Cursor",
-  "version": "0.9.3",
+  "description": "SFTP/FTP synchronization, MCP file management and AI-assisted conflict resolution for VS Code and Cursor",
+  "version": "0.10.0",
   "publisher": "Timorfiy",
   "author": "Timorfiy",
   "engines": {
@@ -35,7 +35,7 @@
     "mcpServerDefinitionProviders": [
       {
         "id": "sftpSyncAI.conflicts",
-        "label": "SFTP/FTP Sync Conflict Resolution"
+        "label": "SFTP/FTP Remote Files and Conflict Resolution"
       }
     ],
     "viewsContainers": {
@@ -93,7 +93,7 @@
           "type": "boolean",
           "default": false,
           "scope": "window",
-          "description": "Allow local external MCP clients to access live upload and conflict tools. Reload the editor window after changing this setting."
+          "description": "Allow local external MCP clients to upload, delete, rename and move remote files and resolve upload conflicts. Reload the editor window after changing this setting."
         },
         "sftp.printDebugLog": {
           "type": "boolean",

@@ -95,6 +95,13 @@ connection under its private global storage `external-mcp` directory, outside th
 project. It contains a session capability, not FTP/SFTP credentials; do not copy
 it into a repository, logs, or a shared configuration file.
 
+This setting gives the client remote delete, rename and move access as well
+as uploads and conflict resolution. Existing opted-in workspaces require no
+configuration change. If a running client still lists the old tools after an
+extension update, reload the editor and restart its MCP connection. Use
+`files_wait` in the same live session for unfinished file operations.
+See the [agent workflow](../resources/mcp/conflict-resolution-instructions.md).
+
 Start the bundled server with Node.js:
 
 ```text

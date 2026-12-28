@@ -30,11 +30,13 @@ export interface FileTransferContext {
   transferDirection: TransferDirection;
   sourceMtime: number;
   sourceSize: number;
+  sha256?: string;
   conflictOverwrite?: boolean;
   conflictReport?: ConflictReportRef;
 }
 
 export interface TransferLifecycleOption {
+  skipUpload?: (remotePath: string) => Promise<boolean>;
   beforeFileTransfer?: (context: FileTransferContext) => Promise<void>;
   afterFileTransfer?: (context: FileTransferContext) => Promise<void>;
   afterFileTransferError?: (
@@ -246,6 +248,8 @@ async function transferFile(
     return;
   }
 
+  if (config.transferDirection === TransferDirection.LOCAL_TO_REMOTE &&
+      await config.transferOption.skipUpload?.(config.targetFsPath)) return;
   const lifecycleContext: FileTransferContext = {
     srcFsPath: config.srcFsPath,
     targetFsPath: config.targetFsPath,
@@ -272,7 +276,10 @@ async function transferFile(
     sourceSize: lifecycleContext.sourceSize,
     backupPriority: lifecycleContext.conflictOverwrite ? 'conflict' as const : 'normal' as const,
     onTransferSuccess: config.transferOption.afterFileTransfer
-      ? () => config.transferOption.afterFileTransfer!(lifecycleContext)
+      ? (sha256?: string) => {
+        lifecycleContext.sha256 = sha256;
+        return config.transferOption.afterFileTransfer!(lifecycleContext);
+      }
       : undefined,
     onTransferError: config.transferOption.afterFileTransferError
       ? (error: unknown) => config.transferOption.afterFileTransferError!(lifecycleContext, error)

@@ -7,8 +7,24 @@ import { bindFTPNetworkInterface, FTPNetworkBinding } from './ftpNetworkBinding'
  * basic-ftp does not support concurrent commands on a single control connection.
  * Wrap the client so every method call is queued and executed one at a time.
  */
-function createSerializedClient(client: Client): Client {
+function createSerializedClient(client: Client, onUse: () => void): Client {
   let queue: Promise<unknown> = Promise.resolve();
+
+  // A control reset before the 150 reply can strand the pending data
+  // transfer. Settle that command and release the queue even in this window.
+  async function connected(task: () => Promise<unknown>) {
+    const socket = client.ftp.socket;
+    if (client.closed) throw new Error('FTP client is closed.');
+    let interrupt: () => void;
+    const lost = new Promise<never>((_, reject) => {
+      interrupt = () => reject(new Error('FTP control socket closed during command.'));
+      socket.once('error', interrupt).once('end', interrupt).once('close', interrupt);
+    });
+    try { return await Promise.race([task(), lost]); }
+    finally {
+      socket.removeListener('error', interrupt!).removeListener('end', interrupt!).removeListener('close', interrupt!);
+    }
+  }
 
   const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
     const next = queue.then(
@@ -27,7 +43,19 @@ function createSerializedClient(client: Client): Client {
       const value = target[prop];
       if (typeof value === 'function') {
         return function (...args: any[]) {
-          return enqueue(() => value.apply(target, args));
+          const task = async () => {
+            try {
+              // basic-ftp changes CWD in ensureDir. Restore it within the same
+              // serialized command so relative remotePath stays login-relative.
+              if (prop === 'ensureDir') {
+                const cwd = await target.pwd();
+                try { return await value.apply(target, args); }
+                finally { if (!target.closed) await target.cd(cwd); }
+              }
+              return await value.apply(target, args);
+            } finally { onUse(); }
+          };
+          return enqueue(() => prop === 'access' || prop === 'close' ? task() : connected(task));
         };
       }
       return value;
@@ -38,12 +66,14 @@ function createSerializedClient(client: Client): Client {
 export default class FTPClient extends RemoteClient {
   private _keepaliveTimer?: ReturnType<typeof setInterval>;
   private _onDisconnectedCb?: (reason: string) => void;
-  private _socketListenersAttached = false;
+  private _socket?: Client['ftp']['socket'];
+  private _lastUse = Date.now();
+  private _probe?: Promise<void>;
   private _networkBinding?: FTPNetworkBinding;
 
   _initClient() {
     const client = new Client(this._option.connectTimeout || 10000);
-    return createSerializedClient(client);
+    return createSerializedClient(client, () => { this._lastUse = Date.now(); });
   }
 
   _hasProvideAuth(connectOption: ConnectOption) {
@@ -56,12 +86,20 @@ export default class FTPClient extends RemoteClient {
 
   onDisconnected(cb: (reason: string) => void) {
     this._onDisconnectedCb = cb;
-    this._attachSocketListeners();
+  }
+
+  // Only on demand. A half-open idle socket may still report closed=false.
+  checkReuse(): Promise<void> | undefined {
+    if (!this._probe && Date.now() - this._lastUse >= 15_000) {
+      this._probe = (this._client as Client).pwd().then(() => undefined)
+        .finally(() => { this._probe = undefined; });
+    }
+    return this._probe;
   }
 
   async _doConnect(connectOption: ConnectOption): Promise<void> {
     const client = this._client as Client;
-    this._socketListenersAttached = false;
+    this._socket = undefined;
     this._networkBinding?.dispose();
     this._networkBinding = undefined;
     if (connectOption.networkInterface) {
@@ -114,6 +152,9 @@ export default class FTPClient extends RemoteClient {
   }
 
   end() {
+    this._socket = undefined;
+    this._networkBinding?.dispose();
+    this._networkBinding = undefined;
     if (this._keepaliveTimer) {
       clearInterval(this._keepaliveTimer);
       this._keepaliveTimer = undefined;
@@ -127,12 +168,14 @@ export default class FTPClient extends RemoteClient {
 
   private _attachSocketListeners() {
     const socket = this._client.ftp.socket;
-    if (!socket || this._socketListenersAttached) {
+    if (!socket || this._socket === socket) {
       return;
     }
 
-    this._socketListenersAttached = true;
+    this._socket = socket;
     const notify = (reason: string) => {
+      if (this._socket !== socket) return;
+      this._socket = undefined;
       if (this._onDisconnectedCb) {
         this._onDisconnectedCb(reason);
       }

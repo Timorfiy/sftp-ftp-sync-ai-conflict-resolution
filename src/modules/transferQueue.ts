@@ -81,7 +81,7 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
       const group = node.group;
       const count = activityCounts(group);
       return { id: node.id, label: redactText(`${group.label} · ${[...group.connections.values()].map(connection => connection.label).join(', ')} · ${new Date(group.startedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`),
-        description: `${count.completed}/${count.total} files${count.issues ? ` · ${count.issues} issues` : ''}`,
+        description: `${count.total ? `${count.completed}/${count.total} files` : `${count.actions}/${group.items.size} actions`}${count.issues ? ` · ${count.issues} issues` : ''}`,
         iconPath: new vscode.ThemeIcon(count.conflicts || count.issues ? 'warning' : groupIsActive(group) ? 'sync~spin' : group.cancelRequested ? 'close' : 'check'),
         contextValue: groupIsActive(group) ? 'activeOperation' : 'activityOperation',
         collapsibleState: groupIsActive(group) || count.issues ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed };
@@ -99,7 +99,7 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
       : item.status === 'running' ? 'sync~spin' : item.status === 'completed' ? 'check'
         : item.status === 'cancelled' || item.status === 'not-started' ? 'close' : 'clock';
     return { id: node.id, label: redactText(path.basename(item.localPath)),
-      description: redactText(`${path.dirname(relative) === '.' ? '' : `${path.dirname(relative)} · `}${item.conflict?.status || item.status}`),
+      description: redactText(`${path.dirname(relative) === '.' ? '' : `${path.dirname(relative)} · `}${item.outcome || item.conflict?.status || item.status}`),
       tooltip: redactText([item.connection.description || item.connection.label, item.kind, item.localPath, item.remotePath,
         item.error?.summary, ...item.warnings, item.conflict?.staleReason].filter(Boolean).join('\n')),
       iconPath: new vscode.ThemeIcon(icon), contextValue: item.status === 'conflict' ? 'activityConflict'

@@ -55,7 +55,7 @@ describe('standalone extension identity', () => {
     }).toEqual({
       name: 'sftp-sync-ai',
       displayName: 'SFTP/FTP Sync + AI Conflict Resolution',
-      version: '0.9.3',
+      version: '0.10.0',
       publisher: 'Timorfiy',
       author: 'Timorfiy',
     });
@@ -143,7 +143,7 @@ describe('standalone extension identity', () => {
     expect(manifest.contributes.mcpServerDefinitionProviders).toEqual([
       {
         id: 'sftpSyncAI.conflicts',
-        label: 'SFTP/FTP Sync Conflict Resolution',
+        label: 'SFTP/FTP Remote Files and Conflict Resolution',
       },
     ]);
   });

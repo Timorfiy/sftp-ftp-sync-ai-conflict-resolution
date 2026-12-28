@@ -5,7 +5,8 @@ import logger from '../logger';
 import { getFileService } from '../modules/serviceManager';
 import { COMMAND_SYNC_REMOTE_TO_LOCAL } from '../constants';
 import { isConflictStatePath } from './transfer/conflictStateIsolation';
-import { withActivityOperation, recordActivityAction } from '../modules/activity';
+import { ActivityConnection, withActivityOperation, recordActivityAction } from '../modules/activity';
+import { toRemotePath } from '../helper/paths';
 import { localPathKey } from '../helper/localPaths';
 import * as path from 'path';
 
@@ -22,6 +23,35 @@ export interface FileHandlerContext {
   connectionLabel: string;
   profile?: string | null;
   onUploadConflict?: (conflictId: string, revision: number) => Promise<void>;
+}
+
+export function activityConnection(ctx: FileHandlerContext): ActivityConnection {
+  const { config, fileService, profile, connectionLabel } = ctx;
+  return {
+    key: JSON.stringify([localPathKey(fileService.workspace), localPathKey(fileService.baseDir),
+      config.protocol, config.host, config.port, config.username, config.remotePath, connectionLabel]),
+    label: profile || fileService.name || path.basename(fileService.workspace),
+    description: connectionLabel, workspace: fileService.workspace,
+    basePath: fileService.baseDir, remotePath: config.remotePath, protocol: config.protocol,
+  };
+}
+
+// Keep ordinary scheduler concurrency. Only MCP mutations require exclusive
+// access, including against a user command, watcher or sync on an ancestor.
+const activePaths = new Set<{ endpoint: string; paths: string[]; exclusive: boolean }>();
+export function reserveRemotePaths(ctx: FileHandlerContext, paths: string[], exclusive: boolean): () => void {
+  const { config } = ctx;
+  const endpoint = JSON.stringify([config.protocol, config.host?.toLowerCase(), config.port]);
+  const keys = paths.map(p => path.posix.resolve('/', p).normalize('NFC').toLowerCase().replace(/\/?$/, '/'));
+  for (const active of activePaths) {
+    if (endpoint === active.endpoint && (exclusive || active.exclusive) &&
+      keys.some(key => active.paths.some(other => key.startsWith(other) || other.startsWith(key)))) {
+      throw new Error('Another transfer is using a requested remote path.');
+    }
+  }
+  const entry = { endpoint, paths: keys, exclusive };
+  activePaths.add(entry);
+  return () => { activePaths.delete(entry); };
 }
 
 type FileHandlerContextMethod<R = void> = (this: FileHandlerContext) => R;
@@ -148,14 +178,15 @@ export default function createFileHandler<T>(
     //   throw error;
     };
     if (tracked) {
-      const config = handleCtx.config;
-      await withActivityOperation(handlerOption.name, {
-        key: JSON.stringify([localPathKey(handleCtx.fileService.workspace), localPathKey(handleCtx.fileService.baseDir),
-          config.protocol, config.host, config.port, config.username, config.remotePath, handleCtx.connectionLabel]),
-        label: handleCtx.profile || handleCtx.fileService.name || path.basename(handleCtx.fileService.workspace),
-        description: handleCtx.connectionLabel, workspace: handleCtx.fileService.workspace,
-        basePath: handleCtx.fileService.baseDir, remotePath: config.remotePath, protocol: config.protocol,
-      }, execute);
+      const paths = [target.remoteFsPath];
+      if (handlerOption.name === 'rename') {
+        const { newLocalPath, newRemotePath } = invokeOption;
+        if (newRemotePath) paths.push(newRemotePath);
+        else if (newLocalPath) paths.push(toRemotePath(newLocalPath, handleCtx.fileService.baseDir, handleCtx.config.remotePath));
+      }
+      const release = reserveRemotePaths(handleCtx, paths, false);
+      try { await withActivityOperation(handlerOption.name, activityConnection(handleCtx), execute); }
+      finally { release(); }
     } else {
       app.sftpBarItem.startSpinner();
       try { await execute(); } finally { app.sftpBarItem.stopSpinner(); }

@@ -35,7 +35,8 @@ export async function checkHostKey(
   port: number,
   keyFingerprint: string,
   promptAccept: (fp: string, host: string) => Promise<HostKeyDecision>,
-  workspace?: string
+  workspace?: string,
+  readOnly = false
 ): Promise<boolean> {
   const hostKey = makeHostKey(host, port, workspace);
   const legacyHostKey = makeHostKey(host, port);
@@ -64,8 +65,10 @@ export async function checkHostKey(
   if (legacyEntry !== undefined) {
     if (legacyEntry === keyFingerprint) {
       // Migrate to workspace-scoped key silently so existing users aren't prompted again.
-      known[hostKey] = keyFingerprint;
-      await save(known);
+      if (!readOnly) {
+        known[hostKey] = keyFingerprint;
+        await save(known);
+      }
       return true;
     }
     // Legacy key exists but doesn't match. Don't trust it for this workspace;

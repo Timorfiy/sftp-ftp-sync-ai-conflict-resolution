@@ -29,6 +29,7 @@ import {
   getRemoteBaseline,
   initRemoteBaselineStore,
   recordRemoteBaseline,
+  recordRemoteChange,
 } from '../remoteBaseline';
 import {
   acceptBatchOverwrite,
@@ -99,6 +100,30 @@ describe('upload conflict metadata comparison', () => {
 });
 
 describe('remote baseline workspace storage', () => {
+  test('automatic uploads keep a removed source retired until an explicit transfer restores it', async () => {
+    let data = {};
+    initRemoteBaselineStore({ get: () => data, update: async (_key, value) => { data = value; } } as any);
+    const config = { protocol: 'ftp', username: 'test', host: 'local', port: 21, conflictCheck: false } as any;
+    const automatic = createConflictLifecycle({ config } as any, true);
+    const explicit = createConflictLifecycle({ config } as any);
+    const src = '/site/old';
+    const dest = '/site/dir/new';
+    const metadata = { mtime: 1000, size: 2, sha256: 'a'.repeat(64) };
+    await recordRemoteBaseline(config, src, metadata);
+    await recordRemoteChange(config, src, { path: dest, metadata });
+    expect(await getRemoteBaseline(config, src)).toBeUndefined();
+    expect(await automatic.skipUpload!(src)).toBe(true);
+    expect(await automatic.skipUpload!(dest)).toBe(false);
+    expect(await automatic.skipUpload!('/site/other')).toBe(false);
+    expect(explicit.skipUpload).toBeUndefined();
+    await recordRemoteChange(config, dest);
+    expect(await automatic.skipUpload!(dest)).toBe(true);
+    await explicit.afterFileTransfer!({ transferDirection: TransferDirection.LOCAL_TO_REMOTE,
+      fileType: FileType.File, targetFsPath: dest, sourceMtime: 2000, sourceSize: 2, sha256: 'b'.repeat(64) } as any);
+    expect(await automatic.skipUpload!(dest)).toBe(false);
+    expect(await automatic.skipUpload!(src)).toBe(true);
+  });
+
   test('records and retrieves metadata scoped to the connection and remote path', async () => {
     let state = {};
     const workspaceState = {

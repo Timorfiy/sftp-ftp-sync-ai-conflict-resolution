@@ -341,6 +341,7 @@ describe('ConflictStateStore', () => {
         globalStorageRoot,
         workspaces: [workspace],
         extensionVersion: 'test',
+        now: () => new Date('2026-09-23T12:00:00.000Z'),
         processIsAlive: () => false,
       });
 

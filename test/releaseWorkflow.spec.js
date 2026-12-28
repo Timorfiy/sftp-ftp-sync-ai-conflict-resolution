@@ -35,7 +35,8 @@ function canStart(name, statuses) {
 describe('release workflow security and build-once contract', () => {
   test('quality requires every target runner and case-sensitive APFS before release', () => {
     const runners = ['windows-latest', 'ubuntu-22.04', 'ubuntu-24.04', 'ubuntu-26.04',
-      'macos-14', 'macos-15', 'macos-26', 'macos-15-intel', 'macos-26-intel'];
+      'macos-15', 'macos-26', 'macos-15-intel', 'macos-26-intel'];
+    expect(quality).not.toContain('macos-14');
     for (const runner of runners) {
       expect(quality.split(`          - ${runner}\n`).length - 1).toBe(2);
     }

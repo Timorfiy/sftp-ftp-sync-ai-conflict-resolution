@@ -1,6 +1,7 @@
 import upath from './upath';
 import * as path from 'path';
 import { PassThrough, Readable } from 'stream';
+import { createHash, randomUUID } from 'crypto';
 import { FileSystem, FileType, FileEntry } from './fs';
 import { BackupConfig } from './fileService';
 import * as fileOperations from './fileBaseOperations';
@@ -18,6 +19,14 @@ export type BackupPriority = 'normal' | 'conflict';
 
 export interface CreateBackupOptions {
   priority?: BackupPriority;
+  /** Mandatory single-file delete backup. Preserve binary data and verify the saved bytes. */
+  expectedSha256?: string;
+}
+
+export async function hashStream(input: Readable): Promise<string> {
+  const hash = createHash('sha256');
+  for await (const chunk of input) hash.update(chunk);
+  return hash.digest('hex');
 }
 
 export interface BackupStorage {
@@ -387,21 +396,38 @@ export async function createBackup(
   logger.info(`backup target path: ${backupPath}`);
 
   try {
-    const inputStream = await getBackupInput(targetPath, targetFs);
+    const inputStream = options.expectedSha256 ? await targetFs.get(targetPath) : await getBackupInput(targetPath, targetFs);
     if (!inputStream) {
       return { status: 'skipped', reason: 'binary-or-unsupported' };
     }
     await backupFs.ensureDir(backupDir);
-    await backupFs.put(inputStream, backupPath);
+    if (options.expectedSha256) {
+      if (!storage) throw new Error('Verified delete backups require private local storage.');
+      const staging = path.join(backupDir, `.sftp-sync-${randomUUID()}.tmp`);
+      try {
+        await backupFs.put(inputStream, staging, { flags: 'wx', mode: 0o600 });
+        if (await hashStream(await backupFs.get(staging)) !== options.expectedSha256) {
+          throw new Error('Delete backup did not match the checked remote file.');
+        }
+        if (await fileExists(backupFs, backupPath)) throw new Error('Delete backup path already exists.');
+        await backupFs.rename(staging, backupPath);
+      } catch (error) {
+        inputStream.destroy();
+        await backupFs.unlink(staging).catch(() => undefined);
+        throw error;
+      }
+    } else {
+      await backupFs.put(inputStream, backupPath);
+    }
     logger.info(`backup created: ${targetPath} -> ${backupPath}`);
   } catch (error) {
-    logger.warn(`failed to create backup for ${targetPath}: ${error.message}`);
+    logger.warn(options.expectedSha256 ? 'Required delete backup failed.' : `failed to create backup for ${targetPath}: ${error.message}`);
     return { status: 'failed', reason: redactedErrorMessage(error) };
   }
 
   const warnings: string[] = [];
   try {
-    await pruneBackups(targetPath, targetFs, backupConfig, remotePath, storage);
+    await pruneBackups(targetPath, targetFs, backupConfig, remotePath, storage, options.expectedSha256 ? backupPath : undefined);
   } catch (error) {
     logger.warn(`failed to prune backups for ${targetPath}: ${error.message}`);
     warnings.push(redactedErrorMessage(error));
@@ -424,13 +450,15 @@ export async function backupBeforeDelete(
   targetFs: FileSystem,
   backupConfig: BackupConfig,
   remotePath: string,
-  storage?: BackupStorage
+  storage?: BackupStorage,
+  expectedSha256?: string
 ): Promise<number> {
   if (!backupConfig.enabled || !backupConfig.onDelete || backupConfig.versions <= 0) {
     return 0;
   }
 
   const stat = await targetFs.lstat(targetPath);
+  if (expectedSha256 && stat.type !== FileType.File) throw new DeleteBackupPreflightError(0, 1);
 
   let files: string[];
   if (stat.type === FileType.Directory) {
@@ -459,7 +487,7 @@ export async function backupBeforeDelete(
 
   let backedUp = 0;
   for (const file of files) {
-    const result = await createBackup(file, targetFs, backupConfig, remotePath, storage);
+    const result = await createBackup(file, targetFs, backupConfig, remotePath, storage, { expectedSha256 });
     if (result.status !== 'created') {
       throw new DeleteBackupPreflightError(backedUp, files.length, result);
     }
@@ -506,7 +534,8 @@ export async function pruneBackups(
   targetFs: FileSystem,
   backupConfig: BackupConfig,
   remotePath: string,
-  storage?: BackupStorage
+  storage?: BackupStorage,
+  requiredCopy?: string
 ): Promise<void> {
   if (!backupConfig.enabled || backupConfig.versions <= 0) {
     logger.info(`prune skipped for ${targetPath}: enabled=${backupConfig.enabled}, versions=${backupConfig.versions}`);
@@ -556,6 +585,12 @@ export async function pruneBackups(
 
   const limit = Math.max(0, Math.floor(backupConfig.versions));
   const keep = selectBackupsToKeep(backups, limit);
+  if (requiredCopy && !keep.has(requiredCopy)) {
+    // At a limit of one, retaining only the historical anchor would immediately
+    // discard the only copy of the bytes we are about to delete.
+    if (keep.size >= limit) keep.delete([...keep].pop()!);
+    keep.add(requiredCopy);
+  }
   const toDelete = backups.filter(item => !keep.has(item.entry.fspath));
   logger.info(`will delete ${toDelete.length} old backups`);
 

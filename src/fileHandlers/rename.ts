@@ -1,6 +1,6 @@
 import { fileOperations, upath } from '../core';
 import { toRemotePath } from '../helper';
-import createFileHandler from './createFileHandler';
+import createFileHandler, { FileHandlerContext } from './createFileHandler';
 import { refreshRemoteParent, purgeRemoteExplorerCache } from './shared';
 
 interface RenameOption {
@@ -11,6 +11,15 @@ interface RenameOption {
 
   // Destination given as an already-resolved remote path. Used as-is.
   newRemotePath?: string;
+}
+
+export function refreshAfterRename(ctx: FileHandlerContext, dest: string) {
+  const src = ctx.target.remoteFsPath;
+  purgeRemoteExplorerCache(ctx.fileService, ctx.config, src);
+  refreshRemoteParent(ctx.fileService, ctx.config, src);
+  if (upath.dirname(dest) !== upath.dirname(src)) {
+    refreshRemoteParent(ctx.fileService, ctx.config, dest);
+  }
 }
 
 export const renameRemote = createFileHandler<RenameOption>({
@@ -58,11 +67,6 @@ export const renameRemote = createFileHandler<RenameOption>({
 
     // The tree caches items by remote path, so every node at or below the old
     // path is now stale.
-    purgeRemoteExplorerCache(this.fileService, this.config, src);
-
-    refreshRemoteParent(this.fileService, this.config, src);
-    if (destParent !== srcParent) {
-      refreshRemoteParent(this.fileService, this.config, dest);
-    }
+    refreshAfterRename(this, dest);
   },
 });

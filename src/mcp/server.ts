@@ -5,10 +5,14 @@ import { TextDecoder } from 'util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { version as extensionVersion } from '../../package.json';
 import { discoverExternalConnection, listExternalConnections } from './externalConnection';
+import { previewExchange } from './previewTransport';
 import { localPathKey, registerLocalPathRoot } from '../helper/localPaths';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { redactedErrorMessage } from '../security/redaction';
-import { uploadBridgeRoot, uploadInputSchemas, uploadJobSchema, uploadSession, uploadSummary, UploadJob } from './uploadContract';
+import {
+  uploadBridgeRoot, uploadInputSchemas, uploadJobSchema, uploadSession, jobSummary, UploadJob,
+  BridgeJob, fileInputSchemas, fileJobSchema, fileRequestSchema, newFileJob, FileRequest, UploadRequest,
+} from './uploadContract';
 import {
   requireSafeLocalPath,
   SafeLocalPathError,
@@ -615,26 +619,51 @@ function toolResult(value: Record<string, unknown>) {
   };
 }
 
-async function waitForUpload(
+async function submitFiles(
+  config: McpLaunchConfiguration, request: UploadRequest | FileRequest, initial: BridgeJob,
+  timeoutSeconds: number, signal: AbortSignal
+) {
+  const requests = path.join(uploadBridgeRoot(config), 'requests');
+  try { await requireSafeLocalPath(config.stateRoot, requests, { type: 'directory' }); }
+  catch { throw new ToolFailure('extension_unavailable', 'The live editor file bridge is unavailable. Reload the extension.'); }
+  if (signal.aborted) throw new ToolFailure('cancelled', 'Cancelled before submission.');
+  if (Buffer.byteLength(JSON.stringify(request)) > 512 * 1024) {
+    throw new ToolFailure('batch_too_large', 'Split this file list into smaller batches.');
+  }
+  if (request.version === 2 && request.dryRun) {
+    await previewExchange(config, request);
+  } else {
+    await atomicWriteJson(path.join(requests, `${request.operationId}.json`), request);
+  }
+  return waitForFiles(config, request.operationId, request.workspace, timeoutSeconds, signal, initial);
+}
+
+async function waitForFiles(
   config: McpLaunchConfiguration, operationId: string, workspace: string,
-  timeoutSeconds: number, signal: AbortSignal, initial?: UploadJob
+  timeoutSeconds: number, signal: AbortSignal, initial?: BridgeJob, uploadsOnly = false
 ): Promise<Record<string, unknown>> {
   const root = uploadBridgeRoot(config);
   const results = path.join(root, 'results');
   const resultFile = path.join(results, `${operationId}.json`);
   const deadline = Date.now() + timeoutSeconds * 1000;
   for (;;) {
-    if (signal.aborted) throw new ToolFailure('cancelled', 'Stopped waiting; an accepted upload may still be running.', { operationId });
+    if (signal.aborted) throw new ToolFailure('cancelled', 'Stopped waiting; an accepted operation may still be running.', { operationId });
     await requireSafeLocalPath(root, resultFile, { allowMissingLeaf: true, type: 'file' });
-    const raw = await readJson<unknown>(resultFile);
-    const job = raw ? uploadJobSchema.parse(raw) : undefined;
-    if (job && (job.operationId !== operationId || job.workspace !== workspace || job.session !== uploadSession(config))) {
-      throw new ToolFailure('invalid_response', 'The upload result does not match this operation and editor session.');
+    let raw = await readJson<unknown>(resultFile);
+    if (!raw && (initial?.version === 2 && initial.dryRun || !initial && !uploadsOnly)) {
+      raw = await previewExchange(config, { workspace, operationId });
     }
-    if (job?.terminal || (initial && job?.files.some(file => file.status === 'conflict'))) return uploadSummary(job!);
+    const job = raw ? ((raw as { version?: number }).version === 2 ? fileJobSchema : uploadJobSchema).parse(raw) : undefined;
+    if (job && ((uploadsOnly && job.version !== 1) || (initial && job.version !== initial.version))) {
+      throw new ToolFailure('invalid_response', 'Wrong type of file operation.');
+    }
+    if (job && (job.operationId !== operationId || job.workspace !== workspace || job.session !== uploadSession(config))) {
+      throw new ToolFailure('invalid_response', 'The file result does not match this operation and editor session.');
+    }
+    if (job && (job.terminal || (initial && job.version === 1 && job.files.some(file => file.status === 'conflict')))) return jobSummary(job);
     if (Date.now() >= deadline) {
-      if (!job && !initial) throw new ToolFailure('not_found', 'No upload operation exists in this editor session.');
-      return { ...uploadSummary(job || initial!), timedOut: true };
+      if (!job && !initial) throw new ToolFailure('not_found', 'No file operation exists in this editor session.');
+      return { ...jobSummary(job || initial!), timedOut: true };
     }
     await new Promise(resolve => setTimeout(resolve, 150));
   }
@@ -698,7 +727,7 @@ export function createConflictMcpServer(
   })));
 
   server.registerTool('upload_files', {
-    description: 'Upload saved files through the live extension without watcher. Honors active profile, ignores, backups and conflict checks. Returns compact results or conflict IDs; use uploads_wait for unfinished operations. Never resend a pending batch.',
+    description: 'Upload saved content changes through the live extension. After a refactor, confirm move_files or rename_files first, then upload changed content at the destination. Honors active profile, ignores, backups and conflict checks. Returns compact results or conflict IDs; use uploads_wait for unfinished operations. Never resend a pending batch.',
     inputSchema: uploadInputSchemas.upload_files,
     annotations: { destructiveHint: true, idempotentHint: false },
   }, toolHandler(async (input, signal) => {
@@ -717,19 +746,13 @@ export function createConflictMcpServer(
       const key = localPathKey(file);
       if (!keys.has(key)) { keys.add(key); paths.push(path.relative(workspace.root, file).replace(/\\/g, '/')); }
     }
-    const root = uploadBridgeRoot(config);
-    const requests = path.join(root, 'requests');
-    try { await requireSafeLocalPath(config.stateRoot, requests, { type: 'directory' }); }
-    catch { throw new ToolFailure('extension_unavailable', 'The live editor does not provide uploads. Install 0.9.2 or later and reload it.'); }
-    if (signal.aborted) throw new ToolFailure('cancelled', 'Upload was cancelled before submission.');
     const operationId = randomUUID();
-    await atomicWriteJson(path.join(requests, `${operationId}.json`), {
-      version: 1, operationId, capability: config.capability, workspace: workspace.bucket,
-      paths, createdAt: new Date().toISOString(),
-    });
     const initial: UploadJob = { version: 1, operationId, session: uploadSession(config),
       workspace: workspace.bucket, terminal: false, files: paths.map(file => ({ path: file, status: 'pending' })) };
-    return waitForUpload(config, operationId, workspace.bucket, Number(input.timeoutSeconds), signal, initial);
+    return submitFiles(config, {
+      version: 1, operationId, capability: config.capability, workspace: workspace.bucket,
+      paths, createdAt: new Date().toISOString(),
+    }, initial, Number(input.timeoutSeconds), signal);
   }));
 
   server.registerTool('uploads_wait', {
@@ -738,7 +761,40 @@ export function createConflictMcpServer(
     annotations: { readOnlyHint: true },
   }, toolHandler(async (input, signal) => {
     const config = configuration(String(input.workspace));
-    return waitForUpload(config, String(input.operationId), config.workspaces[0].bucket, Number(input.timeoutSeconds), signal);
+    return waitForFiles(config, String(input.operationId), config.workspaces[0].bucket, Number(input.timeoutSeconds), signal, undefined, true);
+  }));
+
+  const descriptions = {
+    delete_files: 'Delete explicitly listed remote files only. Missing files are safe. Honors required delete backups.',
+    rename_files: 'Rename remote files in the same directory, including case-only changes. Supply full from/to paths.',
+    move_files: 'Move remote files within one project, optionally renaming them. Creates missing destination directories. Upload changed content separately after confirmation.',
+  };
+  for (const kind of Object.keys(descriptions) as (keyof typeof descriptions)[]) {
+    server.registerTool(kind, {
+      description: descriptions[kind] + ' Select a conflicts_workspaces bucket. Use relative or absolute local paths, even after local changes. No local edits, directories, patterns, links or destination overwrite. Optional dryRun. If unfinished call files_wait, never resubmit.',
+      inputSchema: fileInputSchemas[kind],
+      annotations: { destructiveHint: true, idempotentHint: false },
+    }, toolHandler(async (input, signal) => {
+      const selected = String(input.workspace);
+      const config = configuration(selected);
+      if (config.workspaces.length !== 1 || (selected !== config.workspaces[0].bucket && !path.isAbsolute(selected))) {
+        throw new ToolFailure('workspace_required', 'Select one workspace bucket or absolute root.');
+      }
+      const request = fileRequestSchema.parse({
+        version: 2, operationId: randomUUID(), capability: config.capability, workspace: config.workspaces[0].bucket,
+        createdAt: new Date().toISOString(), kind, dryRun: input.dryRun,
+        files: 'paths' in input ? input.paths.map(path => ({ path })) : input.files,
+      });
+      return submitFiles(config, request, newFileJob(config, request), Number(input.timeoutSeconds), signal);
+    }));
+  }
+  server.registerTool('files_wait', {
+    description: 'Wait for delete_files, rename_files, move_files or upload_files by operationId in the same workspace and session. Check terminal and every status. Timeouts and unknown outcomes never authorize automatic retries.',
+    inputSchema: uploadInputSchemas.uploads_wait,
+    annotations: { readOnlyHint: true },
+  }, toolHandler(async (input, signal) => {
+    const config = configuration(String(input.workspace));
+    return waitForFiles(config, String(input.operationId), config.workspaces[0].bucket, Number(input.timeoutSeconds), signal);
   }));
 
   server.registerTool(

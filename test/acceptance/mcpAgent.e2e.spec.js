@@ -16,7 +16,7 @@ jest.mock('vscode', () => ({
     toString() { return this.fsPath || this.authority; }
   },
   commands: { executeCommand: jest.fn(async () => undefined) },
-  workspace: { textDocuments: [] },
+  workspace: { textDocuments: [], getWorkspaceFolder: () => ({ uri: { fsPath: uploadService.workspace } }) },
   window: {
     showErrorMessage: jest.fn(async () => undefined),
     createOutputChannel: jest.fn(() => ({
@@ -98,7 +98,9 @@ jest.mock('../../src/fileHandlers/diff', () => ({
   diff: jest.fn(async () => undefined),
 }));
 jest.mock('../../src/modules/serviceManager', () => ({ getFileService: jest.fn(() => uploadService) }));
-jest.mock('../../src/fileHandlers/shared', () => ({ refreshRemoteExplorer: jest.fn() }));
+jest.mock('../../src/fileHandlers/shared', () => ({
+  refreshRemoteExplorer: jest.fn(), refreshRemoteParent: jest.fn(), purgeRemoteExplorerCache: jest.fn(),
+}));
 jest.mock('../../src/modules/remoteBackups', () => ({ remoteBackupsProvider: { refresh: jest.fn() } }));
 
 const startFTPServer = require('../fixtures/ftpServer');
@@ -643,3 +645,385 @@ for (const protocol of ['ftp', 'sftp']) {
     }
   }, 45_000);
 }
+
+// Real SDK stdio, FileService connection cache, filesystem and socket protocols.
+// The editor, host trust prompt and secret storage are stubbed in this suite.
+const { runMcpFiles } = require('../../src/mcp/fileRunner');
+const { activityStore } = require('../../src/modules/activity');
+const { recordRemoteBaseline, getRemoteBaseline, wasRemoteRemoved } = require('../../src/fileHandlers/transfer/remoteBaseline');
+const { createHash } = require('crypto');
+
+async function fileSession(protocol, options, run) {
+  const temp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sftp-files-'));
+  const root = path.join(temp, 'project');
+  const second = path.join(temp, 'second');
+  await Promise.all([root, second].map(dir => fs.promises.mkdir(dir)));
+  const secure = protocol === 'ftps' ? true : protocol === 'implicit' ? 'implicit' : false;
+  const server = protocol === 'sftp' ? await startSFTPServer() : await startFTPServer({ secure });
+  const sandbox = server.sandbox;
+  const config = {
+    ...serviceConfig(protocol === 'sftp' ? protocol : 'ftp', server.port),
+    connectTimeout: 2500, remotePath: '/site', secure, secureOptions: { rejectUnauthorized: false },
+    ignore: ['ignored/**'], ...options,
+  };
+  const service = new FileService(root, root, config);
+  const state = memoryMemento();
+  const client = new Client({ name: 'file-test', version: '1' });
+  let bridge;
+  try {
+    await sandbox.mkdir('/site');
+    initRemoteBaselineStore(state);
+    activityStore.reset();
+    await initializeConflictBridge([root, second], '0.10.0', { globalStorageRoot: path.join(temp, 'global'), notifications: false });
+    const connection = getConflictMcpConfiguration('0.10.0', new Map());
+    uploadService = service;
+    bridge = await initializeUploadBridge(connection, runMcpUpload, runMcpFiles);
+    const transport = new StdioClientTransport({
+      command: process.execPath, args: [path.resolve(__dirname, '../../dist/mcp-server.js')],
+      env: { ...process.env, [MCP_CONFIG_ENV]: JSON.stringify(connection) }, stderr: 'pipe',
+    });
+    await client.connect(transport);
+    const workspaces = structured(await client.callTool({ name: 'conflicts_workspaces', arguments: {} })).workspaces;
+    const workspace = workspaces.find(w => w.root === root).bucket;
+    const call = (name, args) => client.callTool({ name, arguments: { workspace, ...args } }).then(structured);
+    const seed = async (name, content = Buffer.from('file:' + name)) => {
+      const remote = '/site/' + name;
+      await sandbox.seed(remote, content);
+      const stat = await sandbox.stat(remote);
+      await recordRemoteBaseline(service.getConfig(), remote, {
+        mtime: stat.mtimeMs, size: stat.size, sha256: createHash('sha256').update(content).digest('hex'),
+      });
+    };
+    await run({ root, second, call, server, sandbox, seed, service, config, workspaces, client, workspace, state, connection });
+  } finally {
+    bridge?.dispose();
+    await client.close();
+    service.clearRemoteFileSystem(service.getConfig());
+    uploadService = undefined;
+    await disposeConflictBridge();
+    await server.close();
+    await fs.promises.rm(temp, { force: true, recursive: true });
+  }
+}
+
+for (const protocol of ['ftp', 'sftp', 'ftps', 'implicit']) {
+  test(protocol + ' MCP file operations use native rename, verify outcomes and preserve edited local bytes', async () => {
+    await fileSession(protocol, {}, async ({ root, call, sandbox, seed, service, state, connection }) => {
+      const source = 'папка/Файл #1 + (2).css';
+      const dest = 'assets/deep/css/new.css';
+      await seed(source);
+      await seed('second.txt');
+      await sandbox.mkdir('/site/existing');
+      const local = path.join(root, dest);
+      await fs.promises.mkdir(path.dirname(local), { recursive: true });
+      await fs.promises.writeFile(local, 'edited bytes');
+      const files = [{ from: path.join(root, source), to: dest.replace(/\//g, '\\') },
+        { from: 'second.txt', to: 'existing/second.txt' }];
+      const original = await sandbox.snapshot();
+      const saved = JSON.stringify(state.get());
+      const preview = await call('move_files', { files, dryRun: true });
+      expect(preview).toMatchObject({ ok: true, terminal: true, moved: 0, ready: 2,
+        files: [{ status: 'ready', directoriesNeeded: ['assets', 'assets/deep', 'assets/deep/css'] },
+          { status: 'ready', directoriesNeeded: [] }] });
+      expect(await sandbox.snapshot()).toEqual(original);
+      expect(JSON.stringify(state.get())).toBe(saved);
+      expect(await call('files_wait', { operationId: preview.operationId })).toEqual(preview);
+      const bridge = require('../../src/mcp/uploadContract').uploadBridgeRoot(connection);
+      for (const dir of ['requests', 'results']) expect(await fs.promises.readdir(path.join(bridge, dir))).toEqual([]);
+      sandbox.clearOperations();
+      expect(await call('move_files', { files })).toMatchObject({ ok: true, terminal: true, moved: 2,
+        files: [{ status: 'moved', directoriesCreated: true }, { status: 'moved', directoriesCreated: false }] });
+      expect(sandbox.operations.filter(o => ['RNTO', 'RENAME'].includes(o.operation))).toHaveLength(2);
+      expect(sandbox.operations.some(o => ['STOR', 'OPEN_WRITE', 'REMOVE', 'DELE'].includes(o.operation))).toBe(false);
+      expect((await sandbox.read('/site/' + dest)).toString()).toBe('file:' + source);
+      expect(await fs.promises.readFile(local, 'utf8')).toBe('edited bytes');
+      expect(await call('move_files', { files })).toMatchObject({ ok: true, alreadyMoved: 2 });
+      expect(await wasRemoteRemoved(service.getConfig(), '/site/' + source)).toBe(true);
+      expect(await call('upload_files', { paths: [dest] })).toMatchObject({ uploaded: 1, terminal: true });
+      expect((await sandbox.read('/site/' + dest)).toString()).toBe('edited bytes');
+      expect((await getRemoteBaseline(service.getConfig(), '/site/' + dest)).previousPaths).toContain('/site/' + source);
+      expect(await call('move_files', { files: [files[0]] })).toMatchObject({ ok: false, files: [{ status: 'targetExists' }] });
+      const rename = [{ from: dest, to: 'assets/deep/css/NEW.css' }];
+      await fs.promises.rename(local, path.join(root, rename[0].to));
+      expect(await call('rename_files', { files: rename, dryRun: true })).toMatchObject({ ready: 1, renamed: 0 });
+      expect(await call('rename_files', { files: rename })).toMatchObject({ ok: true, renamed: 1 });
+      expect(await call('rename_files', { files: rename })).toMatchObject({ alreadyMoved: 1 });
+      await sandbox.seed('/site/assets/deep/css/NEW.css', 'other author');
+      expect(await call('rename_files', { files: rename })).toMatchObject({ ok: false, files: [{ status: 'targetExists' }] });
+      const named = [{ from: 'existing/second.txt', to: 'existing/renamed.txt' }];
+      expect(await call('rename_files', { files: named })).toMatchObject({ renamed: 1 });
+      const paths = [path.join(root, named[0].to), 'missing.txt'];
+      expect(await call('delete_files', { paths, dryRun: true })).toMatchObject({ ok: true, ready: 1, notFound: 1, deleted: 0 });
+      expect(await call('delete_files', { paths })).toMatchObject({ ok: true, deleted: 1, notFound: 1 });
+      expect(await call('delete_files', { paths })).toMatchObject({ ok: true, deleted: 0, notFound: 2 });
+      expect(await fs.promises.readFile(path.join(root, rename[0].to), 'utf8')).toBe('edited bytes');
+    });
+  }, 90000);
+}
+
+for (const protocol of ['ftp', 'sftp']) {
+  test(protocol + ' rejects unsafe paths, concurrent changes, links, directories, collisions and permission errors', async () => {
+    await fileSession(protocol, {}, async ({ root, second, call, sandbox, seed, workspaces, client, workspace, service }) => {
+      await seed('a.txt', 'original');
+      await seed('b.txt');
+      await seed('folder/c.txt');
+      await sandbox.seed('/site/a.txt', 'modified'); // same size and timestamp
+      const original = await sandbox.snapshot();
+      const names = ['a.txt', 'folder', 'ignored/name', '../outside', root, 'dir\\..\\b.txt', '*.txt', '[ab].txt',
+        'test/{1,2}', 'test\r\nDELE /site/b.txt', '.vscode/sftp.json', 'nested/.git/config', '.ssh/id_rsa', 'secret.pem',
+        '.kent-tmp/sftp-conflicts/state', path.join(second, 'other'), '.env', 'folder/sftp.json', 'id_ed25519'];
+      const denied = await call('delete_files', { paths: names });
+      expect(denied.ok).toBe(false);
+      expect(denied.files.map(f => f.status)).toEqual(['conflict', 'blocked', 'excluded', ...Array(names.length - 3).fill('blocked')]);
+      expect(denied.files[0].reason).toBe('remote-changed');
+      const pairs = [
+        ['rename_files', 'a.txt', 'c.txt', 'conflict'], ['move_files', 'a.txt', 'dir/c.txt', 'conflict'],
+        ['move_files', 'b.txt', 'a.txt', 'targetExists'], ['rename_files', 'no.txt', 'a.txt', 'targetExists'],
+        ['move_files', 'b.txt', '.git/config', 'blocked'], ['move_files', 'b.txt', 'ignored/x', 'excluded'],
+        ['rename_files', 'b.txt', 'dir/c.txt', 'blocked'], ['move_files', 'folder', 'dir', 'blocked'],
+        ['move_files', 'b.txt', path.join(second, 'b.txt'), 'blocked'], ['rename_files', 'b.txt', 'b.txt', 'blocked'],
+        ['move_files', 'missing', 'new/file', 'notFound'],
+      ];
+      for (const [tool, from, to, status] of pairs) {
+        expect(await call(tool, { files: [{ from, to }] })).toMatchObject({ ok: false, files: [{ status }] });
+      }
+      expect(await call('delete_files', { paths: ['b.txt', path.join(root, 'b.txt')] })).toMatchObject({ failed: 2 });
+      for (const files of [
+        [{ from: 'a.txt', to: 'b.txt' }, { from: 'b.txt', to: 'a.txt' }],
+        [{ from: 'b.txt', to: 'new' }, { from: 'folder/c.txt', to: 'new/child' }],
+        [{ from: 'b.txt', to: 'new' }, { from: 'folder/c.txt', to: 'NEW' }],
+      ]) {
+        expect((await call('move_files', { files })).files.map(f => f.status)).toEqual(['blocked', 'blocked']);
+      }
+      expect(await call('delete_files', { workspace: 'bad', paths: ['b.txt'] })).toMatchObject({ ok: false });
+      expect(await call('delete_files', { workspace: workspaces.find(w => w.root === second).bucket,
+        paths: ['b.txt'] })).toMatchObject({ ok: false, files: [{ status: 'blocked' }] });
+      expect((await client.callTool({ name: 'delete_files', arguments: { workspace, paths: ['b.txt'], force: true } })).isError).toBe(true);
+      await sandbox.seed('/site/untracked', 'unreviewed');
+      expect(await call('delete_files', { paths: ['untracked'] })).toMatchObject({ files: [{ status: 'conflict', reason: 'baseline-missing' }] });
+      await recordRemoteBaseline(service.getConfig(), '/site/untracked', { mtime: (await sandbox.stat('/site/untracked')).mtimeMs, size: 10 });
+      expect(await call('delete_files', { paths: ['untracked'] })).toMatchObject({ deleted: 1 });
+      sandbox.denyWrite('/site/b.txt');
+      expect(await call('delete_files', { paths: ['b.txt'] })).toMatchObject({ ok: false, files: [{ status: 'failed' }] });
+      expect(await sandbox.snapshot()).toEqual(original);
+
+      const link = async (target, name) => fs.promises.symlink(target, name, process.platform === 'win32' ? 'junction' : 'dir');
+      await link(second, path.join(root, 'local-link'));
+      await sandbox.mkdir('/outside');
+      await link(sandbox.assertAllowed('/outside'), sandbox.assertAllowed('/site/link'));
+      const linked = await call('delete_files', { paths: ['local-link/test', 'link/test', 'link'] });
+      expect(linked.files.map(f => f.status)).toEqual(['blocked', 'blocked', 'blocked']);
+      expect(await call('move_files', { files: [{ from: 'folder/c.txt', to: 'link/rejected' }] })).toMatchObject({ files: [{ status: 'blocked' }] });
+      expect(await sandbox.exists('/outside/rejected')).toBe(false);
+    });
+  }, 90000);
+
+  test(protocol + ' backs up binary deletes byte-for-byte, rejects failed backups and leaves local files untouched', async () => {
+    const settings = { enabled: true, location: 'local', folder: '.vscode/sftp-backup', versions: 1, onDelete: true };
+    await fileSession(protocol, { backup: settings }, async ({ root, call, sandbox, seed }) => {
+      const binaries = ['photo.jpg', 'doc.pdf', 'font.woff2', 'image.png', 'big.bin'];
+      // The release check can supply actual media without committing third-party
+      // photos or fonts. The default CI run still verifies opaque binary bytes.
+      const data = await Promise.all(binaries.map((name, i) => {
+        if (name === 'big.bin') return Buffer.alloc(32 * 1024 * 1024, i);
+        if (name === 'image.png') return fs.promises.readFile(path.join(__dirname, '../../resources/icon.png'));
+        if (process.env.SFTP_TEST_BINARY_DIR) return fs.promises.readFile(path.join(process.env.SFTP_TEST_BINARY_DIR, name));
+        return Buffer.from([0, 0xff, i, 0x80, 0x0d, 0x0a, 0, 0xfe]);
+      }));
+      for (const [i, name] of binaries.entries()) await seed(name, data[i]);
+      const dir = path.join(root, settings.folder);
+      const local = path.join(root, binaries[0]);
+      await fs.promises.writeFile(local, 'local only');
+      expect(await call('delete_files', { paths: [binaries[0]], dryRun: true })).toMatchObject({ ready: 1, files: [{ backupRequired: true }] });
+      expect(fs.existsSync(dir)).toBe(false);
+      expect(await call('delete_files', { paths: binaries, timeoutSeconds: 55 })).toMatchObject({
+        deleted: 5, files: binaries.map(() => ({ backupCreated: true })),
+      });
+      const copies = await fs.promises.readdir(dir);
+      for (const [i, name] of binaries.entries()) {
+        const file = copies.find(s => s.startsWith(name + '.'));
+        expect(file).toBeDefined();
+        expect((await fs.promises.readFile(path.join(dir, file))).equals(data[i])).toBe(true);
+        expect(await sandbox.exists('/site/' + name)).toBe(false);
+      }
+      expect(await fs.promises.readFile(local, 'utf8')).toBe('local only');
+      await seed('denied.txt');
+      const write = jest.spyOn(localFs, 'put').mockRejectedValueOnce(new Error('password=backup-canary'));
+      try {
+        const failed = await call('delete_files', { paths: ['denied.txt'] });
+        expect(failed).toMatchObject({ ok: false, files: [{ status: 'failed', backupCreated: false }] });
+        expect(JSON.stringify(failed)).not.toContain('backup-canary');
+        expect(await sandbox.exists('/site/denied.txt')).toBe(true);
+      } finally { write.mockRestore(); }
+      settings.location = 'remote';
+      expect(await call('delete_files', { paths: ['denied.txt'] })).toMatchObject({ files: [{ status: 'blocked' }] });
+      expect(await sandbox.exists('/site/.vscode')).toBe(false);
+    });
+  }, 90000);
+}
+
+for (const protocol of ['ftp', 'sftp']) {
+  test(protocol + ' reconnects to inspect lost replies, never replays a mutation and refuses ambiguous success', async () => {
+    await fileSession(protocol, {}, async ({ call, sandbox, seed }) => {
+      const rm = protocol === 'ftp' ? 'DELE' : 'REMOVE';
+      const rename = protocol === 'ftp' ? 'RNTO' : 'RENAME';
+      await seed('old');
+      await seed('edit');
+      await seed('gone');
+      await seed('unknown');
+      const attempts = cmd => sandbox.operations.filter(o => o.operation === cmd).length;
+      sandbox.disconnect('after-' + rename);
+      expect(await call('rename_files', { files: [{ from: 'old', to: 'new' }] })).toMatchObject({ renamed: 1 });
+      expect(attempts(rename)).toBe(1);
+      sandbox.disconnect('after-' + rename);
+      expect(await call('move_files', { files: [{ from: 'edit', to: 'assets/moved' }] })).toMatchObject({ moved: 1 });
+      expect(attempts(rename)).toBe(2);
+      sandbox.disconnect('after-' + rm);
+      expect(await call('delete_files', { paths: ['gone'] })).toMatchObject({ deleted: 1 });
+      expect(attempts(rm)).toBe(1);
+      sandbox.disconnect('before-' + rm);
+      const lost = await call('delete_files', { paths: ['unknown'] });
+      expect(lost).toMatchObject({ ok: false, deleted: 0, unknown: 1 });
+      expect(attempts(rm)).toBe(2);
+      expect(await sandbox.exists('/site/unknown')).toBe(true);
+      expect(sandbox.connectionCount).toBe(5);
+    });
+  }, 45000);
+}
+
+test('idle FTP control reset during PWD reconnects before uploading and runs STOR once', async () => {
+  await fileSession('ftp', {}, async ({ root, call, sandbox, service }) => {
+    const remote = await service.getRemoteFileSystem(service.getConfig());
+    await remote.list('/site');
+    const socket = remote.getClient().getFsClient().ftp.socket;
+    let reset;
+    socket.once('error', error => { reset = { code: error.code, message: error.message }; });
+    await fs.promises.writeFile(path.join(root, 'idle.txt'), 'after idle');
+    await new Promise(resolve => setTimeout(resolve, 15100));
+    sandbox.clearOperations();
+    sandbox.disconnect('before-PWD');
+    const uploaded = await call('upload_files', { paths: ['idle.txt'] });
+    expect(uploaded).toMatchObject({ terminal: true, uploaded: 1 });
+    expect(sandbox.operations[0].operation).toBe('PWD');
+    expect(reset).toMatchObject({ code: 'ECONNRESET', message: expect.stringContaining('ECONNRESET') });
+    expect(remote.getClient().isClosed()).toBe(true);
+    expect(sandbox.connectionCount).toBe(2);
+    expect((await sandbox.read('/site/idle.txt')).toString()).toBe('after idle');
+    expect(sandbox.operations.filter(o => o.operation === 'STOR')).toHaveLength(1);
+    expect(await call('delete_files', { paths: ['idle.txt'] })).toMatchObject({ deleted: 1 });
+    expect(sandbox.connectionCount).toBe(2);
+  });
+}, 45000);
+
+test('queued MCP changes time out without success, are cancellable in Activity and wait in the selected workspace', async () => {
+  await fileSession('ftp', {}, async ({ call, service, seed, sandbox, workspaces, workspace }) => {
+    await seed('a');
+    await seed('b');
+    const remote = await service.getRemoteFileSystem(service.getConfig());
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const read = remote.get.bind(remote);
+    const hold = jest.spyOn(remote, 'get').mockImplementationOnce(async name => { await gate; return read(name); });
+    try {
+      const pending = await call('delete_files', { paths: ['a'], timeoutSeconds: 1 });
+      expect(pending).toMatchObject({ ok: false, terminal: false, timedOut: true, deleted: 0 });
+      const { removeRemote } = require('../../src/fileHandlers/remove');
+      await expect(removeRemote(require('vscode').Uri.file(path.join(service.baseDir, 'a')))).rejects.toThrow('Another transfer');
+      const second = await call('delete_files', { paths: ['b'], timeoutSeconds: 1 });
+      expect(second).toMatchObject({ terminal: false, timedOut: true, deleted: 0 });
+      const groups = [...activityStore.groups.values()];
+      expect(groups).toHaveLength(2);
+      expect([...groups[1].items.values()][0].status).toBe('pending');
+      activityStore.cancel(groups[1].id);
+      release();
+      expect(await call('files_wait', { operationId: pending.operationId })).toMatchObject({ ok: true, deleted: 1 });
+      expect(await call('files_wait', { operationId: second.operationId })).toMatchObject({ ok: false, cancelled: 1, terminal: true });
+      expect(await call('files_wait', { workspace: workspaces.find(w => w.bucket !== workspace).bucket, operationId: pending.operationId })).toMatchObject({ ok: false });
+      expect(sandbox.operations.filter(o => o.operation === 'DELE')).toHaveLength(1);
+      expect(await sandbox.exists('/site/b')).toBe(true);
+      const raced = await Promise.all([call('delete_files', { paths: ['b'] }), call('delete_files', { paths: ['b'] })]);
+      expect(raced.map(r => r.files[0].status).sort()).toEqual(['deleted', 'notFound']);
+      expect(sandbox.operations.filter(o => o.operation === 'DELE')).toHaveLength(2);
+    } finally { release(); hold.mockRestore(); }
+  });
+}, 30000);
+
+test('relative FTP root, active profile, inactive keys and existing Delete/Rename Remote handlers', async () => {
+  const app = require('../../src/app').default;
+  const { removeRemote } = require('../../src/fileHandlers/remove');
+  const { renameRemote } = require('../../src/fileHandlers/rename');
+  const { Uri } = require('vscode');
+  const config = {
+    conflictCheck: false, remotePath: '/unused',
+    profiles: { active: { remotePath: 'site', ignore: ['profile-ignore/**'] }, other: { privateKeyPath: 'keys/custom' } },
+  };
+  await fileSession('ftp', config, async ({ root, service, call, sandbox }) => {
+    app.state.profile = 'active';
+    try {
+      await sandbox.seed('/site/name.txt', 'works without a local file');
+      await sandbox.seed('/unused/name.txt', 'other deployment');
+      expect(await call('delete_files', { paths: ['keys/custom', 'profile-ignore/item'] })).toMatchObject({
+        files: [{ status: 'blocked' }, { status: 'excluded' }],
+      });
+      const files = [{ from: 'name.txt', to: 'new/directory/main.txt' }];
+      expect(await call('move_files', { files })).toMatchObject({ moved: 1 });
+      await fs.promises.mkdir(path.join(root, 'new/directory'), { recursive: true });
+      const file = path.join(root, files[0].to);
+      await fs.promises.writeFile(file, 'after migration');
+      expect(await call('upload_files', { paths: [file] })).toMatchObject({ uploaded: 1 });
+      expect((await sandbox.read('/site/' + files[0].to)).toString()).toBe('after migration');
+      const final = path.join(root, 'new/directory/final.txt');
+      await renameRemote(Uri.file(file), { newLocalPath: final });
+      expect(await sandbox.exists('/site/new/directory/final.txt')).toBe(true);
+      await removeRemote(Uri.file(final));
+      expect(await sandbox.exists('/site/new/directory/final.txt')).toBe(false);
+      expect((await sandbox.read('/unused/name.txt')).toString()).toBe('other deployment');
+    } finally {
+      service.clearRemoteFileSystem(service.getConfig());
+      app.state.profile = undefined;
+    }
+  });
+}, 30000);
+
+test('rechecks the destination after hashing, fails closed on a linked backup directory and never follows a linked remote root', async () => {
+  const backup = { enabled: true, location: 'local', folder: '.vscode/sftp-backup', versions: 100, onDelete: true };
+  await fileSession('ftp', { backup }, async ({ root, second, call, sandbox, seed, service }) => {
+    const link = (target, name) => fs.promises.symlink(target, name, process.platform === 'win32' ? 'junction' : 'dir');
+    await seed('a.txt');
+    const remote = await service.getRemoteFileSystem(service.getConfig());
+    const read = remote.get.bind(remote);
+    const race = jest.spyOn(remote, 'get').mockImplementationOnce(read).mockImplementationOnce(async name => {
+      await sandbox.seed('/site/appeared.txt', 'other user');
+      return read(name);
+    });
+    try {
+      expect(await call('rename_files', { files: [{ from: 'a.txt', to: 'appeared.txt' }] }))
+        .toMatchObject({ files: [{ status: 'targetExists' }] });
+      expect((await sandbox.read('/site/appeared.txt')).toString()).toBe('other user');
+    } finally { race.mockRestore(); }
+    await link(second, path.join(root, '.vscode'));
+    expect(await call('delete_files', { paths: ['a.txt'] })).toMatchObject({ files: [{ status: 'blocked' }] });
+    expect(await fs.promises.readdir(second)).toEqual([]);
+    await fs.promises.rename(sandbox.assertAllowed('/site'), sandbox.assertAllowed('/real-site'));
+    await link(sandbox.assertAllowed('/real-site'), sandbox.assertAllowed('/site'));
+    expect(await call('rename_files', { files: [{ from: 'a.txt', to: 'new.txt' }] }))
+      .toMatchObject({ files: [{ status: 'blocked' }] });
+    expect(sandbox.operations.some(o => o.operation === 'DELE' || o.operation === 'RNTO')).toBe(false);
+  });
+}, 30000);
+
+test('preflight reconnect retains conflict checks and the mandatory backup before exactly one delete', async () => {
+  const backup = { enabled: true, location: 'local', folder: '.vscode/sftp-backup', versions: 1, onDelete: true };
+  await fileSession('ftp', { backup }, async ({ call, seed, root, sandbox }) => {
+    await seed('changed', 'old');
+    await sandbox.seed('/site/changed', 'new');
+    await seed('allowed');
+    sandbox.disconnect('before-RETR');
+    const outcome = await call('delete_files', { paths: ['changed', 'allowed'] });
+    expect(outcome).toMatchObject({ ok: false, conflicts: 1, deleted: 1,
+      files: [{ status: 'conflict' }, { status: 'deleted', backupCreated: true }] });
+    expect(sandbox.connectionCount).toBe(2);
+    expect((await fs.promises.readdir(path.join(root, backup.folder)))).toHaveLength(1);
+    expect(sandbox.operations.filter(o => o.operation === 'DELE').map(o => o.target)).toEqual(['/site/allowed']);
+  });
+}, 30000);

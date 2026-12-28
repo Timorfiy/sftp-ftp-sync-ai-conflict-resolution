@@ -1,6 +1,6 @@
 import { Readable } from 'stream';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { FileSystem, FileType } from './fs';
 import { ERROR_MSG_STREAM_INTERRUPT } from './fs/fileSystem';
 import { Task } from './scheduler';
@@ -66,7 +66,7 @@ export interface TransferOption {
   remotePath?: string;
   localBasePath?: string;
   backupPriority?: BackupPriority;
-  onTransferSuccess?: () => Promise<void>;
+  onTransferSuccess?: (sha256?: string) => Promise<void>;
   onTransferError?: (error: unknown) => Promise<void>;
 }
 
@@ -84,6 +84,7 @@ export default class TransferTask implements Task {
   private readonly _transferDirection: TransferDirection;
   private readonly _TransferOption: TransferOption;
   private _handle: Readable;
+  private _sha256?: string;
   private _cancelled: boolean;
   private readonly _warnings: TransferWarning[] = [];
   // private _fileStatus: FileStatus;
@@ -166,7 +167,7 @@ export default class TransferTask implements Task {
       }
 
       if (this._TransferOption.onTransferSuccess) {
-        await this._TransferOption.onTransferSuccess();
+        await this._TransferOption.onTransferSuccess(this._sha256);
       }
     } catch (error) {
       if (this._TransferOption.onTransferError) {
@@ -367,6 +368,10 @@ export default class TransferTask implements Task {
       if (useTempFile) {
         logger.info("uploading temp file: " + uploadTarget);
       }
+      // Observe bytes on the original stream. Leave it paused until put()
+      // attaches the writer, including when opening a descriptor is async.
+      const digest = this._TransferOption.onTransferSuccess ? createHash('sha256') : undefined;
+      if (digest) this._handle.pause().on('data', chunk => digest.update(chunk));
       await this._target(() =>
         targetFs.put(this._handle, uploadTarget, {
           mode,
@@ -374,6 +379,7 @@ export default class TransferTask implements Task {
           autoClose: false,
         })
       );
+      this._sha256 = digest?.digest('hex');
       if (atime && mtime) {
         try {
           await this._target(() =>

@@ -118,6 +118,7 @@ describe('conflict MCP server contract', () => {
         'conflicts_workspaces',
         'upload_files',
         'uploads_wait',
+        'delete_files', 'rename_files', 'move_files', 'files_wait',
         'conflicts_list',
         'conflicts_get',
         'conflicts_read',

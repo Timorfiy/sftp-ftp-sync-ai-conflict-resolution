@@ -272,13 +272,17 @@ class Journey {
     if (this.info.editor !== 'Cursor') {
       const startup = await this.start('workbench.mcp.startServer', ['*', { waitForLiveTools: true }]);
       await waitFor(async () => {
-        const tools = (await this.probe({ op: 'tools' })).filter(tool => /_conflicts_/.test(tool.name));
-        return tools.length === 8 && tools;
-      }, 'eight automatically registered MCP tools');
+        const tools = await this.probe({ op: 'tools' });
+        const workspace = tools.find(tool => tool.name.endsWith('conflicts_workspaces'));
+        if (!workspace) return false;
+        const prefix = workspace.name.slice(0, -'conflicts_workspaces'.length);
+        const registered = tools.filter(tool => tool.name.startsWith(prefix));
+        return registered.length === 15 && registered;
+      }, '15 automatically registered MCP tools');
       await this.done(startup);
     }
     this.agentClient = await require('./fake-agent').connectAgent(this.info);
-    await this.record('mcp-registration', 'Actual editor starts packaged stdio MCP; eight tools are available',
+    await this.record('mcp-registration', 'Actual editor starts packaged stdio MCP; 15 tools are available',
       { tools: this.agentClient.names, registration: 'normal installed extension',
         transport: 'official SDK / identical installed stdio / live editor bridge',
         editorLaunchedMcpPid: this.agentClient.editorMcpPid });

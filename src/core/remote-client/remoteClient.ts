@@ -68,6 +68,7 @@ export default abstract class RemoteClient {
   protected abstract _initClient(): any;
 
   abstract isClosed(): boolean;
+  checkReuse?(): Promise<void> | undefined;
 
   async connect(connectOption: ConnectOption, config: Config) {
     if (this._hasProvideAuth(connectOption)) {

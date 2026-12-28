@@ -14,7 +14,7 @@ import {
 } from '../../core/transferOperation';
 import { reportError } from '../../helper';
 import { TypedFailure } from '../../errors/actionable';
-import { activityPrepared } from '../../modules/activity';
+import { activityPrepared, currentActivity } from '../../modules/activity';
 
 export { createTransferRetryOptions } from './retryOptions';
 
@@ -67,7 +67,7 @@ function createTransferHandle(direction: TransferDirection) {
     const isUpload = direction === TransferDirection.LOCAL_TO_REMOTE;
     const preHook = isUpload ? 'preUpload' : 'preDownload';
     const postHook = isUpload ? 'postUpload' : 'postDownload';
-    const lifecycle = createConflictLifecycle(this);
+    const lifecycle = createConflictLifecycle(this, currentActivity()?.origin === 'watcher');
     const operation = new TransferOperation();
 
     await runHook(preHook, hooks, hookCtx, workspacePath);
@@ -176,7 +176,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
 
     option.filePerm = this.config.filePerm;
     option.dirPerm = this.config.dirPerm;
-    const lifecycle = createConflictLifecycle(this);
+    const lifecycle = createConflictLifecycle(this, true);
     const operation = new TransferOperation();
 
     let result: TransferOperationResult;
@@ -266,7 +266,7 @@ export const sync2Local = createFileHandler<SyncOption>({
       protocol: this.config.protocol,
     };
     const workspacePath = this.fileService.workspace;
-    const lifecycle = createConflictLifecycle(this);
+    const lifecycle = createConflictLifecycle(this, true);
     const operation = new TransferOperation();
 
     await runHook('preSync', hooks, hookCtx, workspacePath);

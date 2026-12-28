@@ -18,6 +18,7 @@ import Ignore from './ignore';
 import { FileSystem } from './fs';
 import Scheduler from './scheduler';
 import { createRemoteIfNoneExist, removeRemoteFs } from './remoteFs';
+import { localPathContains } from '../helper/localPaths';
 import TransferTask from './transferTask';
 import {
   TransferBatchFailure,
@@ -250,7 +251,8 @@ function getHostInfo(config) {
 
 export async function prepareRemoteConnectionOption(
   config: ServiceConfig,
-  workspace: string
+  workspace: string,
+  unattended = false
 ): Promise<any> {
   const hostInfo = getHostInfo(config) as any;
   const credentialEndpoint = createCredentialEndpoint(hostInfo);
@@ -262,7 +264,7 @@ export async function prepareRemoteConnectionOption(
 
   if (passwordIsPlaintext) {
     const extConfig = getUserSetting(EXTENSION_NAME);
-    if (!extConfig.get<boolean>('suppressPlaintextPasswordWarning', false)) {
+    if (!unattended && !extConfig.get<boolean>('suppressPlaintextPasswordWarning', false)) {
       const result = await showWarningMessage(
         'Security warning: this endpoint has a plaintext password in sftp.json. ' +
         `Use \`"password": null\` and store credentials via "SFTP: Delete Saved Password" / Secret Storage instead.`,
@@ -744,9 +746,9 @@ export default class FileService {
     return localFs;
   }
 
-  async getRemoteFileSystem(config: ServiceConfig): Promise<FileSystem> {
-    const hostInfo = await prepareRemoteConnectionOption(config, this.workspace);
-    return createRemoteIfNoneExist(hostInfo);
+  async getRemoteFileSystem(config: ServiceConfig, unattended = false): Promise<FileSystem> {
+    const hostInfo = await prepareRemoteConnectionOption(config, this.workspace, unattended);
+    return unattended ? createRemoteIfNoneExist(hostInfo, true) : createRemoteIfNoneExist(hostInfo);
   }
 
   clearRemoteFileSystem(config: ServiceConfig): void {
@@ -796,6 +798,15 @@ export default class FileService {
   getAllConfig(): Array<ServiceConfig> {
     const profiles = this._config.profiles;
     return profiles ? Object.keys(profiles).map(p => this.getConfig(p)) : [];
+  }
+
+  isConnectionFile(file: string, active: ServiceConfig): boolean {
+    const profiles = [active, this._config, ...Object.values(this._config.profiles || {})];
+    return profiles.some(profile => {
+      const hops = Array.isArray(profile.hop) ? profile.hop : [profile.hop];
+      return [profile, ...hops].some(c => [c?.privateKeyPath, c?.sshConfigPath].some(key =>
+        key && path.relative(resolvePath(this.workspace, key), file) === ''));
+    });
   }
 
   getCredentialMigrationCandidates(): CredentialMigrationCandidate[] {
@@ -869,7 +880,7 @@ export default class FileService {
         return true;
       }
       let relativePath;
-      if (normalizedPath.indexOf(localContext) === 0) {
+      if (localPathContains(localContext, normalizedPath)) {
         // local path
         relativePath = path.relative(localContext, fsPath);
       } else {

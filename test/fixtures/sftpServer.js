@@ -197,7 +197,8 @@ module.exports = async function startSFTPServer({
             sftp.on(event, async (reqid, remotePath) => {
               sandbox.noteOperation(event, remotePath);
               try {
-                sftp.attrs(reqid, attrs(await fs.promises.stat(sandbox.assertAllowed(remotePath))));
+                const stat = event === 'LSTAT' ? fs.promises.lstat : fs.promises.stat;
+                sftp.attrs(reqid, attrs(await stat(sandbox.assertAllowed(remotePath))));
               } catch (error) {
                 status(reqid, error);
               }
@@ -230,7 +231,7 @@ module.exports = async function startSFTPServer({
               opened.sent = true;
               const entries = await fs.promises.readdir(opened.localPath);
               const names = await Promise.all(entries.map(async filename => {
-                const stat = await fs.promises.stat(path.join(opened.localPath, filename));
+                const stat = await fs.promises.lstat(path.join(opened.localPath, filename));
                 return { filename, longname: filename, attrs: attrs(stat) };
               }));
               sftp.name(reqid, names);
@@ -347,7 +348,9 @@ module.exports = async function startSFTPServer({
             sftp.on(event, async (reqid, ...args) => {
               sandbox.noteOperation(event, args[0]);
               try {
+                if (sandbox.consumeDisconnect('before-' + event)) return disconnectClient(client);
                 await operation(...args);
+                if (sandbox.consumeDisconnect('after-' + event)) return disconnectClient(client);
                 sftp.status(reqid, STATUS_CODE.OK);
               } catch (error) {
                 status(reqid, error);
@@ -355,11 +358,11 @@ module.exports = async function startSFTPServer({
             });
           };
           simple('MKDIR', remotePath => fs.promises.mkdir(sandbox.assertAllowed(remotePath)));
-          simple('REMOVE', remotePath => fs.promises.unlink(sandbox.assertAllowed(remotePath)));
+          simple('REMOVE', remotePath => fs.promises.unlink(sandbox.assertWritable(remotePath)));
           simple('RMDIR', remotePath => fs.promises.rmdir(sandbox.assertAllowed(remotePath)));
           simple('RENAME', (from, to) => fs.promises.rename(
-            sandbox.assertAllowed(from),
-            sandbox.assertAllowed(to)
+            sandbox.assertWritable(from),
+            sandbox.assertWritable(to)
           ));
           sftp.on('EXTENDED', async (reqid, extension, ...args) => {
             sandbox.noteOperation(`EXTENDED:${extension}`, args[0]);

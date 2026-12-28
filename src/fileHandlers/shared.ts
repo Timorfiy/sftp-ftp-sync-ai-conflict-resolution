@@ -24,7 +24,7 @@ export function refreshRemoteParent(
   config: ServiceConfig,
   remoteFsPath: string
 ) {
-  app.remoteExplorer.refresh({
+  app.remoteExplorer?.refresh({
     resource: makeRemoteResource(fileService, config, remoteFsPath),
     isDirectory: false,
   });
@@ -38,7 +38,7 @@ export function purgeRemoteExplorerCache(
   config: ServiceConfig,
   remoteFsPath: string
 ) {
-  app.remoteExplorer.purge(makeRemoteResource(fileService, config, remoteFsPath).uri);
+  app.remoteExplorer?.purge(makeRemoteResource(fileService, config, remoteFsPath).uri);
 }
 
 // NEED_VSCODE_UPDATE: detect explorer view visible
@@ -55,7 +55,7 @@ export async function refreshRemoteExplorer(target: UResource, isDirectory: File
     isDirectory = fileEntry.type === FileType.Directory;
   }
 
-  app.remoteExplorer.refresh({
+  app.remoteExplorer?.refresh({
     resource: UResource.makeResource(target.remoteUri),
     isDirectory,
   });

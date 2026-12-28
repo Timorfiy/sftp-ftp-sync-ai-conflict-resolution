@@ -1,0 +1,264 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import { backup, fileOperations, FileSystem, FileType, FTPFileSystem } from '../core';
+import { activityConnection, reserveRemotePaths } from '../fileHandlers/createFileHandler';
+import { backupFilesBeingDeleted } from '../fileHandlers/remove';
+import { refreshAfterRename } from '../fileHandlers/rename';
+import { refreshRemoteParent } from '../fileHandlers/shared';
+import { sameMetadata } from '../fileHandlers/transfer/conflictCheck';
+import { getRemoteBaseline, recordRemoteChange, wasRemoteRemoved } from '../fileHandlers/transfer/remoteBaseline';
+import { isConnectionError } from '../helper/error';
+import { requireSafeLocalPath, SafeLocalPathError } from '../helper/safeLocalPath';
+import { localPathContains } from '../helper/localPaths';
+import { withRetry } from '../helper/retry';
+import logger from '../logger';
+import { activityStore, ActivityConnection } from '../modules/activity';
+import { remoteBackupsProvider } from '../modules/remoteBackups';
+import { suppressWatcherFor } from '../modules/watcherSuppression';
+import { checkLocal, FileCheckError, FilePlan, inspectRemote, planFiles } from './filePaths';
+import type { RemoteFileRunner } from './uploadBridge';
+import type { FileJob, FileOutcome } from './uploadContract';
+
+const posix = path.posix;
+const unknown: FileOutcome = {
+  status: 'unknown', message: 'Cannot verify the outcome. Inspect both remote paths before taking further action.',
+};
+
+async function checkBackup(plan: FilePlan): Promise<boolean> {
+  const { config, fileService } = plan.ctx;
+  const settings = config.backup;
+  if (!settings?.enabled || !settings.onDelete || settings.versions <= 0) return false;
+  // Remote backup folders are rooted under remotePath. We cannot prove that
+  // a web server won't serve them. Never silently change the storage location.
+  if (settings.location !== 'local' || !settings.folder || path.isAbsolute(settings.folder) ||
+    settings.folder.split(/[\\/]/).includes('..')) {
+    throw new FileCheckError('Required backup has no verifiable private local location. Nothing deleted.');
+  }
+  const root = path.join(fileService.baseDir, settings.folder);
+  const dir = backup.getBackupDirForTarget(plan.from, settings.folder, config.remotePath, root, path);
+  if (!localPathContains(root, dir) || root === fileService.baseDir) {
+    throw new FileCheckError('Invalid delete backup path.');
+  }
+  await requireSafeLocalPath(fileService.workspace, dir, { type: 'directory', allowMissingLeaf: true });
+  return true;
+}
+
+async function sourceConflict(plan: FilePlan, stat: { mtime: number; size: number }, sha256: string) {
+  const { ctx, from, localTo } = plan;
+  const baseline = await getRemoteBaseline(ctx.config, from);
+  if (baseline) {
+    if (baseline.sha256) return baseline.sha256 !== sha256 ? 'remote-changed' : undefined;
+    if (stat.mtime <= 0 || !Number.isFinite(stat.mtime)) return 'timestamp-unavailable';
+    return sameMetadata(stat, baseline) ? undefined : 'remote-changed';
+  }
+  if (await wasRemoteRemoved(ctx.config, from)) return 'remote-recreated';
+  if (!ctx.config.conflictCheck) return;
+  // A pre-existing project may have no transfer history. Identical saved
+  // bytes at either local name are proof even after a local rename.
+  for (const file of [ctx.target.localFsPath, localTo]) {
+    if (!file) continue;
+    const local = await requireSafeLocalPath(ctx.fileService.workspace, file, { type: 'file', allowMissingLeaf: true });
+    if (local?.size === stat.size && await backup.hashStream(fs.createReadStream(file)) === sha256) return;
+  }
+  return 'baseline-missing';
+}
+
+async function inspect(plan: FilePlan, remote: FileSystem) {
+  const { ctx, from, to, caseOnly } = plan;
+  const root = ctx.config.remotePath;
+  const source = await inspectRemote(remote, root, from, caseOnly ? to : undefined);
+  const target = to ? await inspectRemote(remote, root, to, caseOnly ? from : undefined) : undefined;
+  return { source, target };
+}
+
+async function preflight(plan: FilePlan, remote: FileSystem): Promise<FileOutcome & { sha256?: string }> {
+  const { ctx, from, to } = plan;
+  const { source, target } = await inspect(plan, remote);
+  if (to && target?.stat) {
+    if (!source.stat) {
+      const known = await getRemoteBaseline(ctx.config, to);
+      if (known?.previousPaths?.[0] === from && known.sha256 && known.sha256 === known.movedSha256 &&
+        known.sha256 === await backup.hashStream(await remote.get(to))) return { status: 'alreadyMoved' };
+    }
+    return { status: 'targetExists', message: 'The destination exists. No file was overwritten.' };
+  }
+  if (!source.stat) return { status: 'notFound', message: 'Source file not found on the server.' };
+  const sha256 = await backup.hashStream(await remote.get(from));
+  const reason = await sourceConflict(plan, source.stat, sha256);
+  if (reason) return { status: 'conflict', reason,
+    message: 'Review the remote file and reconcile the source using the extension before retrying. Never force overwrite.' };
+  const details = to ? {
+    directoriesNeeded: target!.missing.map(dir => posix.relative(ctx.config.remotePath, dir)),
+  } : { backupRequired: await checkBackup(plan) };
+  return { status: 'ready', sha256, ...details };
+}
+
+function connectionLost(error: unknown): boolean {
+  return isConnectionError(error) || /timeout|timed out|socket hang up|no response|channel closed/i.test(String(error));
+}
+
+async function executeFile(plan: FilePlan, job: FileJob, cancelled: () => boolean): Promise<FileOutcome> {
+  const { ctx, from, to } = plan;
+  const { fileService, config } = ctx;
+  const connect = () => fileService.getRemoteFileSystem(config, true);
+  const reconnect = () => fileService.clearRemoteFileSystem(config);
+  const checkCancelled = () => {
+    if (cancelled()) throw new FileCheckError('Operation cancelled before dispatch.', 'cancelled');
+  };
+  checkCancelled();
+  const { remote, result } = await withRetry(async () => {
+    checkCancelled();
+    await checkLocal(plan);
+    const remote = await connect();
+    return { remote, result: await preflight(plan, remote) };
+  }, { maxAttempts: 2, shouldRetry: connectionLost, onRetry: reconnect });
+  const { sha256, ...outcome } = result;
+  checkCancelled();
+  if (job.dryRun) return outcome;
+  if (!to && outcome.status === 'notFound') await recordRemoteChange(config, from);
+  if (!sha256 || outcome.status !== 'ready') return outcome;
+
+  const details: Partial<FileOutcome> = {};
+  if (to) {
+    details.directoriesCreated = false;
+    for (const dir of outcome.directoriesNeeded || []) {
+      checkCancelled();
+      const parent = posix.join(config.remotePath, dir);
+      if (remote instanceof FTPFileSystem) await remote.mkdirSingle(parent);
+      else await fileOperations.createDir(parent, remote, {});
+      const created = await remote.lstat(parent);
+      if (created.type !== FileType.Directory || created.target) throw new FileCheckError('Unsafe destination directory.');
+      details.directoriesCreated = true;
+    }
+  } else {
+    details.backupCreated = false;
+    if (outcome.backupRequired) {
+      try {
+        const count = await backupFilesBeingDeleted(ctx, from, remote, sha256);
+        if (count !== 1) throw new Error('Backup missing.');
+        details.backupCreated = true;
+      } catch {
+        return { status: 'failed', backupCreated: false, message: 'Required delete backup failed. Nothing deleted.' };
+      }
+    }
+  }
+
+  // Recheck both paths after potentially slow directory creation or backup.
+  await checkLocal(plan);
+  const sourceCheck = await inspectRemote(remote, config.remotePath, from, plan.caseOnly ? to : undefined);
+  if (!sourceCheck.stat || await backup.hashStream(await remote.get(from)) !== sha256) {
+    return { status: 'conflict', reason: 'remote-changed', message: 'Source changed during preflight.', ...details };
+  }
+  const before = await inspect(plan, remote);
+  if (before.target?.stat) return { status: 'targetExists', ...details };
+  if (before.target?.missing.length) throw new FileCheckError('Destination directory disappeared.');
+  if (!before.source.stat || !sameMetadata(before.source.stat, sourceCheck.stat)) {
+    return { status: 'conflict', reason: 'remote-changed', message: 'Source changed during verification.', ...details };
+  }
+  checkCancelled();
+  let verify: FileSystem | undefined = remote;
+  let rejected = false;
+  try {
+    if (to) await fileOperations.rename(from, to, remote);
+    else await fileOperations.removeFile(from, remote, {});
+  } catch (error) {
+    if (!connectionLost(error) && typeof error?.code === 'number') rejected = true;
+    else {
+      // The command may have committed even if the reply was lost.
+      // Reconnect only to observe. Never replay a mutation.
+      reconnect();
+      try { verify = await connect(); } catch { return { ...unknown, ...details }; }
+    }
+  }
+  try {
+    // A socket can also disappear between the success reply and the first
+    // verification read. Only the read phase may be repeated.
+    const { source, target, digest } = await withRetry(async () => {
+      if (!verify) verify = await connect();
+      const state = await inspect(plan, verify);
+      const digest = to && state.target?.stat && !state.source.stat
+        ? await backup.hashStream(await verify.get(to)) : undefined;
+      return { ...state, digest };
+    }, {
+      maxAttempts: 2, shouldRetry: connectionLost,
+      onRetry: () => { reconnect(); verify = undefined; },
+    });
+    if (source.stat || source.missing.length) {
+      if (source.stat && target?.stat) return { status: 'targetExists', ...details };
+      if (!rejected) return { ...unknown, ...details };
+      return { status: 'failed', ...details, message: 'Server rejected the operation. Check permissions and server support.' };
+    }
+    if (rejected || (to && digest !== sha256)) {
+      return { ...unknown, ...details };
+    }
+    await recordRemoteChange(config, from, to && target?.stat
+      ? { path: to, metadata: { ...target.stat, sha256 } } : undefined);
+  } catch { return { ...unknown, ...details }; }
+
+  suppressWatcherFor(ctx.target.localFsPath);
+  if (plan.localTo) suppressWatcherFor(plan.localTo);
+  try {
+    if (to) refreshAfterRename(ctx, to);
+    else refreshRemoteParent(fileService, config, from);
+    remoteBackupsProvider.refresh();
+  } catch { logger.debug('Remote file changed. Explorer refresh unavailable.'); }
+  return { status: to ? job.kind === 'rename_files' ? 'renamed' : 'moved' : 'deleted', ...details };
+}
+
+function failure(error: unknown): FileOutcome {
+  if (error instanceof FileCheckError) return { status: error.status, message: error.message };
+  if (error instanceof SafeLocalPathError) return { status: 'blocked', message: 'Unsafe local component: ' + error.reason };
+  if (connectionLost(error)) return { status: 'failed', message: 'Connection lost before dispatch. Check connectivity.' };
+  return { status: 'failed', message: 'Cannot verify or prepare this file. Check permissions, credentials, trusted host key and server support.' };
+}
+
+export const runMcpFiles: RemoteFileRunner = async (workspace, job, save, signal, ready) => {
+  const plans = planFiles(workspace, job);
+  const connections = plans.map(plan => plan && activityConnection(plan.ctx));
+  const fallback: ActivityConnection = { key: workspace, label: path.basename(workspace),
+    workspace, basePath: workspace, remotePath: '', protocol: '' };
+  const label = 'MCP ' + job.kind + (job.dryRun ? ' (dry run)' : '');
+  const group = activityStore.begin(label, 'manual', connections.find(Boolean) || fallback, true);
+  group.entered = true;
+  const cancel = () => activityStore.cancel(group.id);
+  signal.addEventListener('abort', cancel, { once: true });
+  const items = job.files.map((file, i) => {
+    const plan = plans[i];
+    const local = plan?.ctx.target.localFsPath || path.join(workspace, 'Request ' + (i + 1));
+    const item = activityStore.discover(group, connections[i] || fallback, 'path' in file ? 'delete' : 'rename',
+      local, plan ? [plan.from, plan.to].filter(Boolean).join(' → ') : '', i);
+    let stopped = false;
+    item.cancel = () => { stopped = true; };
+    return { item, cancelled: () => stopped || group.cancelRequested || signal.aborted };
+  });
+  try {
+    await ready;
+    for (const [i, file] of job.files.entries()) {
+      const { item, cancelled } = items[i];
+      const plan = plans[i];
+      if (cancelled()) file.status = 'cancelled';
+      if (plan && file.status === 'pending') {
+        activityStore.update(item, { status: 'running', attempts: 1 });
+        let release: (() => void) | undefined;
+        try {
+          release = reserveRemotePaths(plan.ctx, plan.to ? [plan.from, plan.to] : [plan.from], true);
+          Object.assign(file, await executeFile(plan, job, cancelled));
+        } catch (error) {
+          Object.assign(file, release ? failure(error) : { status: 'blocked', message: 'Another operation is using this path.' });
+        } finally { release?.(); }
+      }
+      const completed = ['deleted', 'moved', 'renamed', 'alreadyMoved', 'ready'].includes(file.status) ||
+        (job.kind === 'delete_files' && file.status === 'notFound');
+      activityStore.update(item, {
+        status: completed ? 'completed' : file.status === 'cancelled' ? 'cancelled' : 'failed',
+        outcome: file.status, warnings: completed || !file.message ? [] : [file.message],
+      });
+      logger.info(`${label} ${job.operationId} [${i + 1}/${job.files.length}] ${file.status}`);
+      await save();
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    group.owners--;
+    activityStore.finish(group);
+  }
+};

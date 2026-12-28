@@ -4,6 +4,7 @@
 import * as vscode from 'vscode';
 import { initializeUploadBridge } from './mcp/uploadBridge';
 import { runMcpUpload } from './mcp/uploadRunner';
+import { runMcpFiles } from './mcp/fileRunner';
 import { getConflictMcpConfiguration } from './fileHandlers/transfer/conflictBridge';
 import app from './app';
 import initCommands from './initCommands';
@@ -95,7 +96,7 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(registerConflictMcpProvider(context, workspaceFolders));
   context.subscriptions.push(await initializeUploadBridge(
     getConflictMcpConfiguration(String(context.extension.packageJSON.version), new Map()),
-    runMcpUpload
+    runMcpUpload, runMcpFiles
   ));
   initializeActivityUi(context);
   for (const record of await listConflictState(workspaceFolders.map(folder => folder.uri.fsPath))) {

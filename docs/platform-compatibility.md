@@ -7,7 +7,7 @@ preliminary until the installed editors have been checked manually.
 | Target | Automated runner coverage |
 | --- | --- |
 | Ubuntu Desktop 22.04/24.04/26.04 LTS x64 | Ubuntu 22.04/24.04/26.04 hosted runners |
-| macOS 14, Apple Silicon | macOS 14 ARM64 |
+| macOS 14, Apple Silicon | Historical checks only. GitHub retired the macOS 14 runner on November 2, 2026. |
 | macOS 15/26, Intel and Apple Silicon | Separate Intel and ARM64 runners |
 | macOS 14, Intel | No runner in this matrix; not manually verified |
 | Windows 10/11 | Existing Windows runner; no new claim of Windows 10/editor UI qualification |
