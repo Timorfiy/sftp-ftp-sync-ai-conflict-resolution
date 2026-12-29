@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { Memento } from 'vscode';
 import type { ServiceConfig } from '../core/fileService';
 import { localPathKey } from '../helper/localPaths';
+import { absolutePath, customActions } from '../ssh/actionSettings';
 import { codeError, digest, readPrivate, SerialWrites, writePrivate } from './storage';
 
 const name = z.string().min(1).max(512).regex(/^[^\p{Cc}]+$/u);
@@ -38,6 +39,9 @@ export const policySchema = z.strictObject({
   environment: z.enum(['DEV', 'PROD', 'unknown']),
   connectionMode: z.enum(['automatic', 'manual']),
   aiAccess: z.enum(['disabled', 'manual', 'onConnect']).optional(),
+  // Only a private, exact prior grant can take this branch. 0.10.0 itself
+  // did not emit such evidence, so installing it is never sufficient.
+  legacyFileGrant: z.strictObject({ targetId: hash, bucket: hash, version: z.literal('0.10.0') }).optional(),
   revoked: z.boolean(),
   automationConfirmed: z.boolean(),
   files: z.array(z.strictObject({ path: name, actions: z.array(z.enum(fileActions)) })),
@@ -51,6 +55,9 @@ export const policySchema = z.strictObject({
   privateBackupFolder: name.optional(),
   directOverwrite: z.boolean(),
   actions: z.record(z.string(), hash),
+  actionPins: z.record(z.string(), hash).optional(),
+  errorLog: absolutePath.optional(),
+  customActions: customActions.optional(),
   databases: z.array(database),
   tunnels: z.array(tunnel),
   timeoutSeconds: z.number().int().min(1).max(86400),

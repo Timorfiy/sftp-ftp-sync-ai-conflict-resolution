@@ -112,3 +112,5 @@ export const COMMAND_CLEAR_EMERGENCY_BLOCK = command('clearEmergencyBlock');
 export const COMMAND_ACTIVITY_HISTORY = command('activity.history');
 export const COMMAND_ACTIVITY_CLEAR_COMPLETED = command('activity.clearCompleted');
 export const COMMAND_REMOTE_BACKUPS_DELETED = command('remoteBackups.deleted');
+
+export const COMMAND_MANAGE_SSH_ACTIONS = command('manageSshActions');

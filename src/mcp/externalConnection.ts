@@ -1,95 +1,125 @@
-import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { localPathKey } from '../helper/localPaths';
-import { McpLaunchConfiguration, mcpLaunchConfigurationSchema } from './conflictContract';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { z } from 'zod';
+import { Address, addressSchema, Launch, launchSchema } from './ipc';
+import { OperationError } from './operationContext';
 
-const MAX_AGE_MS = 45_000;
-const MAX_BYTES = 128 * 1024;
+const MAX_AGE_MS = 45000;
+const descriptor = addressSchema.extend({ processId:z.number().int().positive(), updatedAt:z.number().int().positive() });
+const limit = 1024;
+const run = promisify(execFile);
 
-interface Connection {
-  version: 1;
-  processId: number;
-  updatedAt: number;
-  serverPath: string;
-  configuration: McpLaunchConfiguration;
+function privateDir(dir: string) {
+  const stat = fs.lstatSync(dir);
+  if (!stat.isDirectory() || stat.isSymbolicLink() ||
+    (process.platform !== 'win32' && (stat.uid !== process.getuid!() || (stat.mode & 0o077)))) {
+    throw new OperationError('ipc_permissions','Use a private editor directory without links.', 'blocked');
+  }
 }
-
-function key(value: string): string {
-  return localPathKey(value);
+function regular(file: string) {
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > limit || stat.nlink !== 1 ||
+    (process.platform !== 'win32' && (stat.uid !== process.getuid!() || (stat.mode & 0o077)))) {
+    throw new OperationError('ipc_permissions','The private file cannot be verified.', 'blocked');
+  }
+  return fs.readFileSync(file, 'utf8');
 }
-
-function alive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+function alive(pid: number) {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
+const authDir = (directory: string, instance: string) => path.join(path.dirname(directory),'access-v1','ipc',instance);
+const authFile = (directory: string, instance: string) => path.join(authDir(directory,instance),'exchange.key');
 
-/** Opt-in, local-user-only discovery. Never put session capabilities in a project. */
-export function publishExternalConnection(
-  globalStorage: string,
-  configuration: McpLaunchConfiguration,
-  serverPath: string
-): { dispose(): void } {
-  const directory = path.join(globalStorage, 'external-mcp');
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  if (fs.lstatSync(directory).isSymbolicLink()) throw new Error('External MCP storage must not be a link.');
-  const filename = path.join(directory, `${process.pid}-${randomUUID()}.json`);
-  const write = () => {
-    const value: Connection = { version: 1, processId: process.pid, updatedAt: Date.now(), serverPath, configuration };
-    const temporary = `${filename}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
-    try { fs.renameSync(temporary, filename); }
-    finally { fs.rmSync(temporary, { force: true }); }
-  };
-  write();
-  let disposed = false;
-  const timer = setInterval(() => {
-    try { write(); } catch { dispose(); }
-  }, 10_000);
-  timer.unref();
-  function dispose() {
-    if (disposed) return;
-    disposed = true;
-    clearInterval(timer);
-    try { fs.rmSync(filename, { force: true }); } catch { /* Expiry revokes an undeletable record. */ }
-  }
-  return { dispose };
+/** Called only for a newly generated, empty private directory, before its first write. */
+async function restrictWindows(dir: string) {
+  if (process.platform !== 'win32') return;
+  const system = path.join(process.env.SystemRoot || 'C:\\Windows','System32');
+  const options = {windowsHide:true,timeout:5000,encoding:'utf8' as const};
+  const identity = await run(path.join(system,'whoami.exe'),['/user','/fo','csv','/nh'],options);
+  const sid = identity.stdout.match(/S-1-\d+(?:-\d+)+/)?.[0];
+  if (!sid) throw new Error('Current Windows identity is unavailable.');
+  await run(path.join(system,'icacls.exe'),[dir,'/inheritance:r','/grant:r','*' + sid + ':(OI)(CI)F'],options);
 }
 
-/** Refreshed for every MCP call so an editor reload cannot retain old authority. */
-export function listExternalConnections(directory: string): Connection[] {
-  if (!fs.existsSync(directory)) throw new Error('No external SFTP MCP connection. Enable sftp.externalMcp.enable in the editor and reload its window.');
-  if (fs.lstatSync(directory).isSymbolicLink()) throw new Error('External MCP storage must not be a link.');
-  const found: Connection[] = [];
+export async function publishExternalConnection(storage: string, info: Address, key: string, revoke: () => void) {
+  const address = addressSchema.parse(info);
+  const directory = path.join(storage,'external-mcp');
+  const folder = authDir(directory,address.instance);
+  const keyFile = authFile(directory,address.instance);
+  const file = path.join(directory,address.instance + '.json');
+  const temp = file + '.tmp';
+  fs.mkdirSync(directory,{recursive:true, mode:0o700});
+  privateDir(directory);
+  fs.mkdirSync(path.dirname(folder),{recursive:true,mode:0o700});
+  privateDir(path.dirname(folder));
+  fs.mkdirSync(folder,{mode:0o700});
+  let timer: NodeJS.Timeout | undefined;
+  let closed = false;
+  function dispose() {
+    if (closed) return;
+    closed = true;
+    clearInterval(timer);
+    for (const owned of [file,temp,keyFile]) {
+      try { fs.unlinkSync(owned); } catch { /* An expired record cannot authorize a socket. */ }
+    }
+    try { fs.rmdirSync(folder); } catch { /* Never remove unexpected contents. */ }
+  }
+  function update() {
+    const value = {...address,processId:process.pid,updatedAt:Date.now()};
+    fs.writeFileSync(temp, JSON.stringify(value), {flag:'wx',mode:0o600});
+    fs.renameSync(temp,file);
+  }
+  try {
+    await restrictWindows(folder);
+    privateDir(folder);
+    fs.writeFileSync(keyFile,key,{flag:'wx',mode:0o600});
+    update();
+    timer = setInterval(()=>{
+      try { update(); }
+      catch { revoke(); dispose(); }
+    },10000);
+    timer.unref();
+    return {dispose};
+  } catch {
+    dispose();
+    throw new OperationError('ipc_permissions','External discovery cannot protect its credentials. Check the user data directory.', 'blocked');
+  }
+}
+
+export function listExternalConnections(directory: string): Address[] {
+  if (!path.isAbsolute(directory) || /^(?:\\\\|\/\/)/.test(directory)) {
+    throw new OperationError('ipc_permissions','Choose a local absolute discovery directory.', 'blocked');
+  }
+  if (!fs.existsSync(directory)) return [];
+  privateDir(directory);
+  const found: Address[] = [];
+  let incompatible = false;
   for (const name of fs.readdirSync(directory)) {
     if (!name.endsWith('.json')) continue;
-    const filename = path.join(directory, name);
     try {
-      const stat = fs.lstatSync(filename);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_BYTES) continue;
-      const value = JSON.parse(fs.readFileSync(filename, 'utf8')) as Connection;
-      if (value.version !== 1 || !Number.isFinite(value.updatedAt) || value.updatedAt > Date.now() + 5_000 || Date.now() - value.updatedAt > MAX_AGE_MS || !alive(value.processId)) continue;
-      value.configuration = mcpLaunchConfigurationSchema.parse(value.configuration);
-      if (!path.isAbsolute(value.serverPath) || !fs.statSync(value.serverPath).isFile()) continue;
-      found.push(value);
-    } catch { /* Incomplete or invalid sessions never grant access. */ }
+      const file = path.join(directory,name);
+      if (!/^[\da-f-]{36}\.json$/i.test(name)) {
+        if (/^\d+-[\da-f-]{36}\.json$/i.test(name)) incompatible = true;
+        continue;
+      }
+      const raw = JSON.parse(regular(file));
+      if (raw?.version !== 2) { incompatible = true; continue; }
+      const data = descriptor.parse(raw);
+      const age = Date.now() - data.updatedAt;
+      if (name !== data.instance + '.json' || age > MAX_AGE_MS || age < -5000 || !alive(data.processId)) continue;
+      found.push({version:data.version,instance:data.instance});
+    } catch { /* An unreadable or incomplete record grants nothing. */ }
   }
+  if (!found.length && incompatible) throw new OperationError('protocol_mismatch','Restart the editor and your MCP connection.', 'blocked');
   return found;
 }
 
-/** Never infer another project when the caller explicitly selects a workspace. */
-export function discoverExternalConnection(directory: string, workspace?: string): Connection {
-  const found = listExternalConnections(directory);
-  const candidates = workspace
-    ? found.filter(value => value.configuration.workspaces.some(w => w.bucket === workspace || key(w.root) === key(workspace)))
-    : found;
-  if (candidates.length !== 1) throw new Error(candidates.length
-    ? 'Multiple SFTP editor sessions. Call conflicts_workspaces and pass workspace explicitly.'
-    : 'No live external SFTP MCP session for this workspace. Open the project in the editor.');
-  const selected = candidates[0];
-  const workspaces = workspace
-    ? selected.configuration.workspaces.filter(w => w.bucket === workspace || key(w.root) === key(workspace))
-    : selected.configuration.workspaces;
-  if (!workspace && workspaces.length !== 1) throw new Error('Multiple SFTP workspaces. Call conflicts_workspaces and pass workspace explicitly.');
-  return { ...selected, configuration: { ...selected.configuration, workspaces } };
+export function readExternalKey(directory: string, address: Address): Launch {
+  const {instance} = addressSchema.parse(address);
+  const folder = authDir(directory,instance);
+  privateDir(path.dirname(folder));
+  privateDir(folder);
+  return launchSchema.parse({...address,key:regular(authFile(directory,instance))});
 }

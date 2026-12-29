@@ -76,13 +76,15 @@ import * as fileOperations from '../../../core/fileBaseOperations';
 import { FileType } from '../../../core/fs/fileSystem';
 import { TransferDirection } from '../../../core/transferTask';
 import { RedactionScope } from '../../../security/redaction';
+import { activeScope, inScope } from '../../../access/scope';
 import {
   acceptBatchOverwrite,
   showConflictActions,
   atomicWriteJson,
   captureConflict,
   disposeConflictBridge,
-  getConflictMcpConfiguration,
+  applyConflictRequest,
+  ConflictRequest,
   initializeConflictBridge,
   isConflictPathActive,
   markConflictFailed,
@@ -99,31 +101,12 @@ function delay(milliseconds: number) {
   return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
-async function waitForJson(file: string): Promise<any> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (fs.existsSync(file)) {
-      return JSON.parse(await fs.promises.readFile(file, 'utf8'));
-    }
-    await delay(20);
-  }
-  throw new Error(`Timed out waiting for ${path.basename(file)}`);
-}
-
 async function sendRequest(
-  session: any,
-  capability: string,
-  request: Record<string, unknown>
+  session: any, request: Record<string, unknown>, check: () => void = () => {}
 ): Promise<any> {
-  const requestId = randomUUID();
-  const directory = path.dirname(session.record.reportFile);
-  await atomicWriteJson(path.join(directory, 'requests', `${requestId}.json`), {
-    version: 3,
-    requestId,
-    capability,
-    createdAt: new Date().toISOString(),
-    ...request,
+  return applyConflictRequest(session, { requestId: randomUUID(), ...request } as ConflictRequest, {
+    check, beforeSend: async () => {}, confirmed: async () => {}, refused: async () => {},
   });
-  return waitForJson(path.join(directory, 'responses', `${requestId}.json`));
 }
 
 async function fixture(localRelative = 'local.txt') {
@@ -281,45 +264,23 @@ describe('Conflict bridge coordinator', () => {
     const decisionPromise = waitForConflictDecision(session, data.context);
     void showConflictActions(session.record.id);
     await delay(20);
-    const capability = getConflictMcpConfiguration(
-      '3.5.0-test',
-      new Map()
-    ).capability;
-    const requests = path.join(path.dirname(session.record.reportFile), 'requests');
-    const responses = path.join(path.dirname(session.record.reportFile), 'responses');
-    const acknowledgeId = randomUUID();
-    await atomicWriteJson(path.join(requests, `${acknowledgeId}.json`), {
-      version: 3,
-      requestId: acknowledgeId,
-      capability,
+    const acknowledge = await sendRequest(session, {
       kind: 'acknowledge_local',
       expectedRevision: 1,
       expectedLocalSha256: session.record.local.sha256,
-      createdAt: new Date().toISOString(),
     });
-    const acknowledge = await waitForJson(path.join(responses, `${acknowledgeId}.json`));
     expect(acknowledge.accepted).toBe(true);
-
-    const requestId = randomUUID();
-    await atomicWriteJson(path.join(requests, `${requestId}.json`), {
-      version: 3,
-      requestId,
-      capability,
+    const response = await sendRequest(session, {
       kind: 'resolve',
       expectedRevision: acknowledge.revision,
       action: 'upload',
-      createdAt: new Date().toISOString(),
     });
-
     await expect(decisionPromise).resolves.toBe('overwrite');
     expect(mockQuickPicks[0].hide).toHaveBeenCalledTimes(1);
-    const response = JSON.parse(
-      await fs.promises.readFile(
-        path.join(path.dirname(session.record.reportFile), 'responses', `${requestId}.json`),
-        'utf8'
-      )
-    );
     expect(response.accepted).toBe(true);
+    const names = await fs.promises.readdir(path.dirname(session.record.reportFile));
+    expect(names).not.toContain('requests');
+    expect(names).not.toContain('responses');
 
     const reference = await markConflictUploading(session);
     let record = JSON.parse(await fs.promises.readFile(session.record.reportFile, 'utf8'));
@@ -342,11 +303,10 @@ describe('Conflict bridge coordinator', () => {
       'remote-changed',
       data.remote
     );
-    const capability = getConflictMcpConfiguration('3.5.0-test', new Map()).capability;
     const decisionPromise = waitForConflictDecision(session, data.context);
     await delay(20);
 
-    const missingCandidate = await sendRequest(session, capability, {
+    const missingCandidate = await sendRequest(session, {
       kind: 'resolve',
       expectedRevision: 1,
       action: 'upload',
@@ -357,7 +317,7 @@ describe('Conflict bridge coordinator', () => {
       revision: 1,
     });
 
-    const submitted = await sendRequest(session, capability, {
+    const submitted = await sendRequest(session, {
       kind: 'submit_local',
       expectedRevision: 1,
       expectedLocalSha256: session.record.local.sha256,
@@ -371,7 +331,7 @@ describe('Conflict bridge coordinator', () => {
     expect(await fs.promises.readFile(session.record.localSnapshot!)).toEqual(beforeLocal);
     expect(await fs.promises.readFile(data.remoteFile)).toEqual(beforeRemote);
 
-    const resolved = await sendRequest(session, capability, {
+    const resolved = await sendRequest(session, {
       kind: 'resolve',
       expectedRevision: 2,
       action: 'upload',
@@ -383,7 +343,7 @@ describe('Conflict bridge coordinator', () => {
     expect(isConflictPathActive(data.localFile)).toBe(false);
   });
 
-  test('dirty buffers, bad capabilities, and recovery budget exhaustion reject submission', async () => {
+  test('dirty buffers, revoked sessions, and recovery budget exhaustion reject submission', async () => {
     const data = await fixture();
     const session = await captureConflict(
       data.workspace,
@@ -392,24 +352,22 @@ describe('Conflict bridge coordinator', () => {
       'remote-changed',
       data.remote
     );
-    const capability = getConflictMcpConfiguration('3.5.0-test', new Map()).capability;
     const decisionPromise = waitForConflictDecision(session, data.context);
     await delay(20);
 
-    const unauthorized = await sendRequest(session, `${capability}x`, {
+    await expect(sendRequest(session, {
       kind: 'submit_local',
       expectedRevision: 1,
       expectedLocalSha256: session.record.local.sha256,
       content: 'blocked',
-    });
-    expect(unauthorized).toMatchObject({ accepted: false, error: 'unauthorized' });
+    }, () => { throw new Error('session_revoked'); })).rejects.toThrow('session_revoked');
 
     (vscode.workspace.textDocuments as any[]).push({
       isClosed: false,
       isDirty: true,
       uri: { fsPath: data.localFile },
     });
-    const dirty = await sendRequest(session, capability, {
+    const dirty = await sendRequest(session, {
       kind: 'submit_local',
       expectedRevision: 1,
       expectedLocalSha256: session.record.local.sha256,
@@ -418,7 +376,7 @@ describe('Conflict bridge coordinator', () => {
     expect(dirty).toMatchObject({ accepted: false, error: 'dirty_buffer' });
     (vscode.workspace.textDocuments as any[]).length = 0;
 
-    const cancelled = await sendRequest(session, capability, {
+    const cancelled = await sendRequest(session, {
       kind: 'resolve',
       expectedRevision: 1,
       action: 'cancel',
@@ -437,20 +395,16 @@ describe('Conflict bridge coordinator', () => {
       'remote-changed',
       data.remote
     );
-    const limitedCapability = getConflictMcpConfiguration(
-      '3.5.0-test',
-      new Map()
-    ).capability;
     const limitedDecision = waitForConflictDecision(limited, data.context);
     await delay(20);
-    const budget = await sendRequest(limited, limitedCapability, {
+    const budget = await sendRequest(limited, {
       kind: 'submit_local',
       expectedRevision: 1,
       expectedLocalSha256: limited.record.local.sha256,
       content: 'blocked',
     });
     expect(budget).toMatchObject({ accepted: false, error: 'recovery_unavailable' });
-    const limitedCancel = await sendRequest(limited, limitedCapability, {
+    const limitedCancel = await sendRequest(limited, {
       kind: 'resolve',
       expectedRevision: 1,
       action: 'cancel',
@@ -469,7 +423,6 @@ describe('Conflict bridge coordinator', () => {
       'remote-changed',
       data.remote
     );
-    const capability = getConflictMcpConfiguration('3.5.0-test', new Map()).capability;
     const decisionPromise = waitForConflictDecision(session, data.context);
     await delay(20);
     const originalRename = fs.promises.rename.bind(fs.promises);
@@ -484,7 +437,7 @@ describe('Conflict bridge coordinator', () => {
       return originalRename(source, destination);
       }
     );
-    const response = await sendRequest(session, capability, {
+    const response = await sendRequest(session, {
       kind: 'submit_local',
       expectedRevision: 1,
       expectedLocalSha256: session.record.local.sha256,
@@ -494,7 +447,7 @@ describe('Conflict bridge coordinator', () => {
     expect(response.accepted).toBe(false);
     expect(await fs.promises.readFile(data.localFile)).toEqual(original);
     expect(session.record.candidate).toBeUndefined();
-    const cancel = await sendRequest(session, capability, {
+    const cancel = await sendRequest(session, {
       kind: 'resolve',
       expectedRevision: 1,
       action: 'cancel',
@@ -512,7 +465,6 @@ describe('Conflict bridge coordinator', () => {
       'remote-changed',
       data.remote
     );
-    const capability = getConflictMcpConfiguration('3.5.0-test', new Map()).capability;
     const decisionPromise = waitForConflictDecision(session, data.context);
     await delay(20);
     const originalLstat = fs.promises.lstat.bind(fs.promises);
@@ -527,7 +479,7 @@ describe('Conflict bridge coordinator', () => {
         isSymbolicLink: () => true,
       } as fs.Stats;
     });
-    const response = await sendRequest(session, capability, {
+    const response = await sendRequest(session, {
       kind: 'submit_local',
       expectedRevision: 1,
       expectedLocalSha256: session.record.local.sha256,
@@ -535,7 +487,7 @@ describe('Conflict bridge coordinator', () => {
     });
     lstat.mockRestore();
     expect(response).toMatchObject({ accepted: false, error: 'unsupported_file' });
-    const cancel = await sendRequest(session, capability, {
+    const cancel = await sendRequest(session, {
       kind: 'resolve',
       expectedRevision: 1,
       action: 'cancel',
@@ -586,7 +538,6 @@ describe('Conflict bridge coordinator', () => {
       'remote-changed',
       data.remote
     );
-    const capability = getConflictMcpConfiguration('3.5.0-test', new Map()).capability;
     const decisionPromise = waitForConflictDecision(session, data.context);
     const outside = path.join(testRoot, randomUUID(), 'outside-mutation');
     await fs.promises.mkdir(outside, { recursive: true });
@@ -594,7 +545,7 @@ describe('Conflict bridge coordinator', () => {
     await createDirectoryLink(outside, path.dirname(data.localFile));
     await delay(20);
 
-    const submitted = await sendRequest(session, capability, {
+    const submitted = await sendRequest(session, {
       kind: 'submit_local',
       expectedRevision: 1,
       expectedLocalSha256: session.record.local.sha256,
@@ -602,7 +553,7 @@ describe('Conflict bridge coordinator', () => {
     });
     expect(submitted).toMatchObject({ accepted: false, error: 'unsupported_file' });
 
-    const acknowledged = await sendRequest(session, capability, {
+    const acknowledged = await sendRequest(session, {
       kind: 'acknowledge_local',
       expectedRevision: 1,
       expectedLocalSha256: session.record.local.sha256,
@@ -612,7 +563,7 @@ describe('Conflict bridge coordinator', () => {
     expect(await fs.promises.readFile(data.remoteFile)).toEqual(beforeRemote);
     expect(await fs.promises.readdir(outside)).toEqual(['local.txt']);
 
-    const cancelled = await sendRequest(session, capability, {
+    const cancelled = await sendRequest(session, {
       kind: 'resolve',
       expectedRevision: 1,
       action: 'cancel',
@@ -664,11 +615,10 @@ describe('Conflict bridge coordinator', () => {
       'remote-changed',
       data.remote
     );
-    const capability = getConflictMcpConfiguration('3.5.0-test', new Map()).capability;
     const decisionPromise = waitForConflictDecision(session, data.context);
     await delay(20);
 
-    const submitted = await sendRequest(session, capability, {
+    const submitted = await sendRequest(session, {
       kind: 'submit_local',
       expectedRevision: 1,
       expectedLocalSha256: session.record.local.sha256,
@@ -677,7 +627,7 @@ describe('Conflict bridge coordinator', () => {
     expect(submitted).toMatchObject({ accepted: true, revision: 2 });
     await fs.promises.unlink(data.remoteFile);
 
-    const stale = await sendRequest(session, capability, {
+    const stale = await sendRequest(session, {
       kind: 'resolve',
       expectedRevision: 2,
       action: 'upload',
@@ -696,7 +646,7 @@ describe('Conflict bridge coordinator', () => {
       valid: false,
       revision: 3,
     });
-    const cancelled = await sendRequest(session, capability, {
+    const cancelled = await sendRequest(session, {
       kind: 'resolve',
       expectedRevision: 3,
       action: 'cancel',
@@ -834,30 +784,14 @@ describe('Conflict bridge coordinator', () => {
     const decisionPromise = waitForConflictDecision(session, data.context);
     void showConflictActions(session.record.id);
     await delay(20);
-    const requestId = randomUUID();
-    const capability = getConflictMcpConfiguration(
-      '3.5.0-test',
-      new Map()
-    ).capability;
-    const directory = path.dirname(session.record.reportFile);
-    await atomicWriteJson(path.join(directory, 'requests', `${requestId}.json`), {
-      version: 3,
-      requestId,
-      capability,
-      kind: 'resolve',
-      expectedRevision: 1,
-      action: 'cancel',
-      createdAt: new Date().toISOString(),
-    });
     mockQuickPicks[0].accept('Overwrite');
-
+    // Let the manual choice enter the per-conflict queue before the MCP call.
+    await Promise.resolve();
+    const competing = sendRequest(session, {
+      kind: 'resolve', expectedRevision: 1, action: 'cancel',
+    });
     await expect(decisionPromise).resolves.toBe('overwrite');
-    const response = JSON.parse(
-      await fs.promises.readFile(
-        path.join(directory, 'responses', `${requestId}.json`),
-        'utf8'
-      )
-    );
+    const response = await competing;
     expect(response.accepted).toBe(false);
     expect(response.error).toBe('already_resolved');
     expect(session.record.decision?.source).toBe('cursor');
@@ -902,7 +836,7 @@ describe('Conflict bridge coordinator', () => {
     expect(session.record.status).toBe('pending');
     expect(isConflictPathActive(data.localFile)).toBe(true);
     expect(await fs.promises.readFile(data.remoteFile)).toEqual(before);
-    const response = await sendRequest(session, getConflictMcpConfiguration('test', new Map()).capability,
+    const response = await sendRequest(session,
       { kind: 'resolve', expectedRevision: session.record.revision, action: 'cancel' });
     expect(response.accepted).toBe(true);
     await expect(waiting).resolves.toBe('cancel');
@@ -926,6 +860,27 @@ describe('Conflict bridge coordinator', () => {
     expect(isConflictPathActive(data.localFile)).toBe(false);
     expect(await fs.promises.readFile(data.remoteFile)).toEqual(before);
     expect(currentActivity()).toBeUndefined();
+  });
+
+  test('T41 a user can finish the original conflict while new work is paused for a switch', async () => {
+    const data = await fixture();
+    const controller = new AbortController();
+    const service = { id: 21, getConfig: () => ({}) };
+    const scope = {
+      service: service as any, ai: false, signal: controller.signal, approveLocal: async () => false,
+      check: () => {
+        if (activeScope()?.service !== service) throw new Error('switch_pending');
+      },
+    };
+    const session = await inScope(scope, () => captureConflict(
+      data.workspace, 'finish-switch', data.context, 'remote-changed', data.remote
+    ));
+    const waiting = inScope(scope, () => waitForConflictDecision(session, data.context));
+    const menu = showConflictActions(session.record.id);
+    mockQuickPicks[0].accept('Overwrite');
+    await menu;
+    await expect(waiting).resolves.toBe('overwrite');
+    expect(activeScope()).toBeUndefined();
   });
 
   test('agent prompt copies only conflict context and leaves the transfer pending', async () => {

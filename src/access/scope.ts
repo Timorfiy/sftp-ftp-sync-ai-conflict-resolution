@@ -5,6 +5,8 @@ export interface AccessScope {
   /** Supplied by trusted extension handlers only. Never reconstructed from a command argument. */
   service: FileService;
   ai: boolean;
+  owner?: string;
+  implicitLocal?: boolean;
   check(): void;
   signal: AbortSignal;
   approveLocal(kind: string, command: string, signature: string, stable: boolean): Promise<boolean>;

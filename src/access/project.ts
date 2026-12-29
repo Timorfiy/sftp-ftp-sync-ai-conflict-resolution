@@ -33,7 +33,8 @@ export class Project implements ServiceAccess {
   private transports = new Map<string, Transport>();
   private lifetime = new AbortController();
   private agents = new AbortController();
-  private accessId = randomUUID();
+  private services = new Map<string,AbortController>();
+  private accessId: string = randomUUID();
   private granted = false;
   private pause = false;
   private draining = false;
@@ -87,8 +88,26 @@ export class Project implements ServiceAccess {
   get active() { return !this.disposed && !this.folder.failed && this.host.canUse(this); }
   get switching() { return this.pause || this.draining; }
   get manual() { return this.isRemote || this.policy.connectionMode === 'manual'; }
+  get legacyFiles() {
+    const proof = this.policy.legacyFileGrant;
+    return !this.isRemote && !this.manual && !this.policy.aiAccess && !this.policy.revoked &&
+      proof?.version === '0.10.0' && proof.targetId === this.targetId && proof.bucket === this.folder.bucket;
+  }
   get signal() { return this.lifetime.signal; }
   get aiSignal() { return this.agents.signal; }
+  serviceSignal(service: string): AbortSignal {
+    let active = this.services.get(service);
+    if (!active) {
+      active = new AbortController();
+      this.services.set(service, active);
+    }
+    return active.signal;
+  }
+  private stopService(service: string) {
+    const active = this.services.get(service);
+    this.services.delete(service);
+    active?.abort();
+  }
   get sessionId() { return this.accessId; }
   get busy() { return this.pending.size + this.resources.size + this.terminals.size; }
   get filesConnected() { return !!this.transports.get(this.targetId)?.live; }
@@ -125,6 +144,7 @@ export class Project implements ServiceAccess {
     this.accessId = randomUUID();
     this.granted = false;
     previous.abort();
+    for (const service of [...this.services.keys()]) this.stopService(service);
     for (const resource of [...this.resources]) if (resource.ai) resource.close();
   }
   private endGeneration(event: ProjectChange) {
@@ -152,6 +172,21 @@ export class Project implements ServiceAccess {
     this.transports.delete(key);
     instance.close();
     if (key !== this.targetId && key !== this.sshKey) return;
+    // An unscoped 0.10 file call can retry a read on its already approved
+    // Automatic destination. Do not retain an explicit session ID or any
+    // personal SSH channel across that reconnect.
+    if (key === this.targetId && this.legacyFiles && !this.switching && !this.blocked) {
+      ++this.generation;
+      this.service.renewTreeIdentity();
+      this.newAccess();
+      if (this.sharedSsh) {
+        for (const terminal of this.terminals.keys()) terminal.dispose();
+        this.terminals.clear();
+        for (const resource of [...this.resources]) if (resource.service === 'ssh') resource.close();
+      }
+      this.changed('lost');
+      return;
+    }
     if (!this.connected || this.isRemote) {
       this.endGeneration('lost');
       return;
@@ -187,6 +222,7 @@ export class Project implements ServiceAccess {
     if (!trusted()) return 'untrusted';
     if (!this.active || this.blocked || this.missingProfile || !this.policy.targetConfirmed) return 'blocked';
     if (this.policy.revoked) return 'revoked';
+    if (this.legacyFiles) return this.connected ? 'granted' : 'readyToConnect';
     if (!this.policy.aiAccess) return 'policyRequired';
     if (this.policy.aiAccess === 'disabled') return 'disabled';
     if (!this.connected) return !this.manual && this.policy.aiAccess === 'onConnect' ? 'readyToConnect' : 'disconnected';
@@ -203,6 +239,7 @@ export class Project implements ServiceAccess {
   }
   bind(config: ServiceConfig, profile: string | null) {
     const generation = this.generation;
+    const binding = this.signal;
     const id = this.identity(config, profile);
     const rules = this.policies.get(id);
     if (!rules) throw codeError('target_changed', 'The destination changed. Reload the configuration and confirm it.');
@@ -213,7 +250,8 @@ export class Project implements ServiceAccess {
     config.privateStageDirectory = rules.privateDirectory;
     config.assertCurrent = (file?: string) => {
       const scope = activeScope();
-      this.assertLive(generation, scope?.service === this.service);
+      const implicit = scope?.implicitLocal && this.legacyFiles && binding === this.signal;
+      this.assertLive(implicit ? this.generation : generation, scope?.service === this.service);
       scope?.check();
       if (!rules.targetConfirmed) throw codeError('target_required', 'Confirm this profile before use.');
       if (scope && this.service !== scope.service) throw codeError('wrong_connection', 'The operation belongs to a different connection.');
@@ -223,8 +261,13 @@ export class Project implements ServiceAccess {
       if (file && !this.isRemote) checkLocal(this.service, config, file, this.folder.root, !!scope?.ai);
     };
   }
-  guard(generation = this.generation, ai = false, session = this.accessId): () => void {
+  guard(generation = this.generation, ai = false, session = this.accessId, implicit = false): () => void {
+    const binding = this.signal;
     return () => {
+      if (implicit && this.legacyFiles && binding === this.signal) {
+        this.assertLive(this.generation,true);
+        return;
+      }
       this.assertLive(generation, true);
       if (ai && (this.accessId !== session || !['granted', 'readyToConnect'].includes(this.state()))) {
         throw codeError('session_revoked', 'Access has changed. Check project capabilities again.');
@@ -287,7 +330,16 @@ export class Project implements ServiceAccess {
     if (!guard) throw codeError('session_revoked', 'This service reference is no longer valid.');
     guard();
     if (this.isRemote && !activeScope()) throw codeError('remote_workspace_required', 'Use the Remote file commands.');
-    const fs = await this.connect('files', false, config, unattended);
+    const cached = this.transports.get(config.targetId!);
+    const reused = cached?.live;
+    let fs;
+    try { fs = await this.connect('files', false, config, unattended); }
+    catch (error) {
+      // Only a failed idle probe: the caller has not received a writable handle.
+      if (!reused || !activeScope()?.implicitLocal || !this.legacyFiles || cached?.live) throw error;
+      guard();
+      fs = await this.connect('files', false, config, unattended);
+    }
     if (config.protocol === 'sftp') await (fs.getClient() as SSHClient).ensureSftp(guard);
     guard();
     return fs;
@@ -356,10 +408,24 @@ export class Project implements ServiceAccess {
   }
   async changePolicy(next: Policy) {
     this.assertLive(this.generation);
-    const modeChanged = this.policy.connectionMode !== next.connectionMode;
+    const prior = this.policy;
+    const modeChanged = prior.connectionMode !== next.connectionMode;
     if (this.isRemote && next.connectionMode !== 'manual') throw codeError('manual_required', 'Remote requires a manual connection.');
     if (modeChanged) this.endGeneration('closed');
-    else this.newAccess();
+    else if (prior.aiAccess !== next.aiAccess || prior.revoked !== next.revoked || prior.environment !== next.environment) this.newAccess();
+    else {
+      const changed = (...keys: (keyof Policy)[]) => keys.some(key => JSON.stringify(prior[key]) !== JSON.stringify(next[key]));
+      if (changed('files','askChanges','directOverwrite','privateDirectory','privateBackupConfirmed','privateBackupFolder')) {
+        this.stopService('files');
+      }
+      if (changed('sshCommands','actions','actionPins','customActions','errorLog','workingDirectory','directoryConfirmed','autoServices')) {
+        this.stopService('ssh');
+      }
+      for (const db of prior.databases) {
+        const replacement = next.databases.find(row => row.databaseId === db.databaseId);
+        if (JSON.stringify(db) !== JSON.stringify(replacement) || changed('autoServices')) this.stopService('db:' + db.databaseId);
+      }
+    }
     this.saved.targets[this.currentKey] = next;
     this.policies.set(this.currentKey, next);
     await this.folder.save();

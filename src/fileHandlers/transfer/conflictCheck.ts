@@ -119,7 +119,8 @@ export function createConflictLifecycle(
         context,
         reason,
         remote,
-        baseline
+        baseline,
+        handlerContext
       );
       await handlerContext.onUploadConflict?.(session.record.id, session.record.revision);
 

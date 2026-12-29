@@ -5,6 +5,7 @@ import { setProfile } from '../commands/commandSetProfile';
 import { systemSsh } from '../commands/commandOpenSshConnection';
 import { remoteBackupsProvider } from '../modules/remoteBackups';
 import { testSsh } from '../ssh/diagnostics';
+import { manageSshActions } from '../ssh/commands';
 import { openTerminal } from '../ssh/terminal';
 import { SSHClient } from '../core/remote-client';
 import { releaseReviewedBackup } from '../core/backup';
@@ -76,6 +77,7 @@ export class ProjectControls {
     this.add('disconnectSshTerminal', p => this.closeTerminal(p, false));
     this.add('reconnectSshTerminal', p => this.closeTerminal(p, true));
     this.add('manageAiPermissions', p => permissions(p));
+    this.add('manageSshActions', p => manageSshActions(p));
     this.add('revokeAiAccess', p => p.revoke());
     this.add('grantAiAccess', async p => {
       const check = checkChoice(p);
@@ -181,6 +183,7 @@ export class ProjectControls {
     add('manageAiPermissions', 'Manage AI Permissions', this.summary(p).split('\n').slice(2).join(' · '), projectDescription(p));
     if (p.sshOptions) {
       add('openConnectInTerminal', 'Open SSH in Terminal', endpoint(p,true), (p.sshConnected?'Connected':'Offline') + ' · ' + p.terminals.size + ' terminals');
+      add('manageSshActions', 'Manage SSH Actions', 'Set the command policy and trusted programs', displayPolicy[p.policy.sshCommands]);
       add('testSshConnection', 'Test SSH Connection');
     }
     add('projectSettings', 'Project Settings', 'File mode, profiles, directories, encoding and backups', p.environment);
@@ -188,7 +191,7 @@ export class ProjectControls {
     rows.push({label: 'Files · ' + (p.isRemote ? 'Remote' : 'Local'),description:config.remotePath,detail:p.isRemote ?
       'Ctrl+S · ' + (p.saved.saveBehavior === 'server' ? 'Save to server' : 'Save locally') + ' · ' + p.saved.encoding :
       'Upload on save ' + (config.uploadOnSave ? 'on' : 'off') + ' · Watcher ' + (config.watcher?.files && config.watcher.autoUpload ? 'on' : 'off') +
-      ' · Legacy MCP off · ' + p.saved.encoding});
+      ' · Legacy MCP ' + (p.legacyFiles ? 'active (includes delete and move)' : 'off') + ' · ' + p.saved.encoding});
     rows.push({label:'Backups', description:config.backup.enabled && config.backup.versions > 0 ? config.backup.location + ' · ' + config.backup.versions : 'Off',
       detail:'Delete protection ' + (config.backup.enabled && config.backup.versions && config.backup.onDelete ? 'on' : 'off')});
     const check = checkChoice(p);

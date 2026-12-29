@@ -16,7 +16,8 @@ jest.mock('vscode', () => ({
     toString() { return this.fsPath || this.authority; }
   },
   commands: { executeCommand: jest.fn(async () => undefined) },
-  workspace: { textDocuments: [], getWorkspaceFolder: () => ({ uri: { fsPath: uploadService.workspace } }) },
+  CancellationTokenSource: class { cancel(){} dispose(){} },
+  workspace: { isTrusted:true, getConfiguration:()=>({get:key=>key==='enabled'}),textDocuments: [], getWorkspaceFolder: () => ({ uri: { fsPath: uploadService.workspace } }) },
   window: {
     showErrorMessage: jest.fn(async () => undefined),
     createOutputChannel: jest.fn(() => ({
@@ -117,7 +118,6 @@ const {
 } = require('../../src/fileHandlers/transfer/conflictCheck');
 const {
   disposeConflictBridge,
-  getConflictMcpConfiguration,
   initializeConflictBridge,
 } = require('../../src/fileHandlers/transfer/conflictBridge');
 const {
@@ -126,7 +126,7 @@ const {
 const {
   MCP_CONFIG_ENV,
 } = require('../../src/mcp/conflictContract');
-const { initializeUploadBridge } = require('../../src/mcp/uploadBridge');
+const { serve } = require('../fixtures/mcpHost');
 const { runMcpUpload } = require('../../src/mcp/uploadRunner');
 
 function memoryMemento() {
@@ -263,13 +263,14 @@ for (const protocol of ['ftp', 'sftp']) {
         globalStorageRoot,
         notifications: false,
       });
-      const mcpConfiguration = getConflictMcpConfiguration(
-        '0.1.0-test',
-        new Map()
-      );
+      const fileService = new FileService(localRoot, localRoot, config);
+      uploadService = fileService;
+      fileService.getRemoteFileSystem = async () => remoteFs;
+      uploadBridge = await serve({service:fileService,storage:globalStorageRoot,handlers:{upload:runMcpUpload}});
+      const mcpConfiguration = uploadBridge.ipc.builtin;
       transport = new StdioClientTransport({
         command: process.execPath,
-        args: [path.join(__dirname, '..', '..', 'dist', 'mcp-server.js')],
+        args: [process.env.SFTP_TEST_SERVER || path.join(__dirname, '..', '..', 'dist', 'mcp-server.js')],
         env: {
           ...process.env,
           [MCP_CONFIG_ENV]: JSON.stringify(mcpConfiguration),
@@ -279,11 +280,7 @@ for (const protocol of ['ftp', 'sftp']) {
       client = new Client({ name: 'scripted-fake-agent', version: '1.0.0' });
       await client.connect(transport);
 
-      const fileService = new FileService(localRoot, localRoot, config);
-      uploadService = fileService;
-      fileService.getRemoteFileSystem = async () => remoteFs;
-      uploadBridge = await initializeUploadBridge(mcpConfiguration, runMcpUpload);
-      const workspace = mcpConfiguration.workspaces[0].bucket;
+      const workspace = uploadBridge.bucket;
       const explicitPath = path.join(localRoot, 'explicit.txt');
       await fs.promises.writeFile(explicitPath, 'explicit MCP upload without watcher');
       const host = require('../../src/host');
@@ -319,7 +316,7 @@ for (const protocol of ['ftp', 'sftp']) {
           src: remotePath,
           target: localPath,
           direction: TransferDirection.REMOTE_TO_LOCAL,
-          lifecycle: createConflictLifecycle({ fileService, config }),
+          lifecycle: createConflictLifecycle({ fileService, config: fileService.getConfig() }),
         });
         await server.sandbox.seed(
           remotePath,
@@ -338,7 +335,7 @@ for (const protocol of ['ftp', 'sftp']) {
           src: localPath,
           target: remotePath,
           direction: TransferDirection.LOCAL_TO_REMOTE,
-          lifecycle: createConflictLifecycle({ fileService, config }),
+          lifecycle: createConflictLifecycle({ fileService, config: fileService.getConfig() }),
         });
         uploads.push(upload.then(() => undefined, () => undefined));
         const result = throughMcp ? await upload : undefined;
@@ -630,7 +627,7 @@ for (const protocol of ['ftp', 'sftp']) {
       expect(failure.result.error).toBeTruthy();
       expect(quickPicks.every(item => item.manualClicks === 0)).toBe(true);
     } finally {
-      uploadBridge?.dispose();
+      await uploadBridge?.dispose();
       uploadService = undefined;
       await disposeConflictBridge();
       await Promise.all(uploads);
@@ -676,11 +673,13 @@ async function fileSession(protocol, options, run) {
     initRemoteBaselineStore(state);
     activityStore.reset();
     await initializeConflictBridge([root, second], '0.10.0', { globalStorageRoot: path.join(temp, 'global'), notifications: false });
-    const connection = getConflictMcpConfiguration('0.10.0', new Map());
     uploadService = service;
-    bridge = await initializeUploadBridge(connection, runMcpUpload, runMcpFiles);
+    bridge = await serve({ service, storage:path.join(temp,'global'),other:second,
+      profile:options.profiles?.active ? 'active' : null,
+      handlers:{upload:runMcpUpload,files:runMcpFiles} });
+    const connection = bridge.ipc.builtin;
     const transport = new StdioClientTransport({
-      command: process.execPath, args: [path.resolve(__dirname, '../../dist/mcp-server.js')],
+      command: process.execPath, args: [process.env.SFTP_TEST_SERVER || path.resolve(__dirname, '../../dist/mcp-server.js')],
       env: { ...process.env, [MCP_CONFIG_ENV]: JSON.stringify(connection) }, stderr: 'pipe',
     });
     await client.connect(transport);
@@ -697,9 +696,8 @@ async function fileSession(protocol, options, run) {
     };
     await run({ root, second, call, server, sandbox, seed, service, config, workspaces, client, workspace, state, connection });
   } finally {
-    bridge?.dispose();
     await client.close();
-    service.clearRemoteFileSystem(service.getConfig());
+    await bridge?.dispose();
     uploadService = undefined;
     await disposeConflictBridge();
     await server.close();
@@ -729,8 +727,9 @@ for (const protocol of ['ftp', 'sftp', 'ftps', 'implicit']) {
       expect(await sandbox.snapshot()).toEqual(original);
       expect(JSON.stringify(state.get())).toBe(saved);
       expect(await call('files_wait', { operationId: preview.operationId })).toEqual(preview);
-      const bridge = require('../../src/mcp/uploadContract').uploadBridgeRoot(connection);
-      for (const dir of ['requests', 'results']) expect(await fs.promises.readdir(path.join(bridge, dir))).toEqual([]);
+      expect(Object.keys(connection).sort()).toEqual(['instance','key','version']);
+      expect((await fs.promises.readdir(path.join(root,'..','global'),{recursive:true}).catch(()=>[]))
+        .filter(file=>/(requests|results|\.record)/.test(file))).toEqual([]);
       sandbox.clearOperations();
       expect(await call('move_files', { files })).toMatchObject({ ok: true, terminal: true, moved: 2,
         files: [{ status: 'moved', directoriesCreated: true }, { status: 'moved', directoriesCreated: false }] });
@@ -840,9 +839,11 @@ for (const protocol of ['ftp', 'sftp']) {
       expect(await call('delete_files', { paths: binaries, timeoutSeconds: 55 })).toMatchObject({
         deleted: 5, files: binaries.map(() => ({ backupCreated: true })),
       });
-      const copies = await fs.promises.readdir(dir);
+      const copies = (await fs.promises.readdir(dir,{recursive:true})).filter(file=>file.endsWith('.bak'));
+      expect(copies).toHaveLength(binaries.length);
       for (const [i, name] of binaries.entries()) {
-        const file = copies.find(s => s.startsWith(name + '.'));
+        const file = (await Promise.all(copies.map(async s =>
+          (await fs.promises.readFile(path.join(dir,s))).equals(data[i]) ? s : undefined))).find(Boolean);
         expect(file).toBeDefined();
         expect((await fs.promises.readFile(path.join(dir, file))).equals(data[i])).toBe(true);
         expect(await sandbox.exists('/site/' + name)).toBe(false);

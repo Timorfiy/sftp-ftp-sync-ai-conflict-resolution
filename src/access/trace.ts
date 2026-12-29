@@ -76,7 +76,7 @@ export class Journal {
       if (entry.status === 'pending') {
         for (const item of entry.items) if (item.state === 'sending') item.state = 'unknown';
         const confirmed = entry.items.filter(item => item.state === 'confirmed').length;
-        entry.status = entry.items.some(item => item.state === 'unknown') ? 'unknown'
+        entry.status = (/^(ssh_|db_)/.test(entry.action) && confirmed > 0) || entry.items.some(item => item.state === 'unknown') ? 'unknown'
           : entry.items.some(item => item.state === 'conflict') ? 'conflict'
             : confirmed > 0 ? (confirmed === entry.items.length ? 'completed' : 'partial') : 'cancelled';
         entry.ended = Date.now();
@@ -175,7 +175,7 @@ export class Trace {
       const { items } = this.entry;
       for (const item of items) if (item.state === 'sending') item.state = 'unknown';
       this.entry.status = items.some(item => item.state === 'unknown') ? 'unknown'
-        : outcome === 'failed' && items.some(item => item.state === 'confirmed') ? 'partial' : outcome;
+        : outcome === 'failed' && items.length > 1 && items.some(item => item.state === 'confirmed') ? 'partial' : outcome;
       this.entry.ended = Date.now();
       try { await this.journal.save(this.entry); }
       catch { this.entry.warning = 'activity_write_failed'; }

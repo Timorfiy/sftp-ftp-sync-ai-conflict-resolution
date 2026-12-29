@@ -1,7 +1,4 @@
-import { createHash } from 'crypto';
-import * as path from 'path';
 import { z } from 'zod';
-import type { McpLaunchConfiguration } from './conflictContract';
 
 const filePath = z.string().min(1).max(4096);
 export const uploadInputSchemas = {
@@ -16,16 +13,6 @@ export const uploadInputSchemas = {
     timeoutSeconds: z.number().int().min(1).max(60).optional().default(30),
   },
 };
-
-export const uploadRequestSchema = z.object({
-  version: z.literal(1),
-  operationId: z.string().uuid(),
-  capability: z.string().min(32).max(256),
-  workspace: z.string().min(1).max(4096),
-  paths: z.array(filePath).min(1).max(100),
-  createdAt: z.string().datetime(),
-});
-export type UploadRequest = z.infer<typeof uploadRequestSchema>;
 
 export const uploadItemSchema = z.object({
   path: filePath,
@@ -59,17 +46,6 @@ export const fileInputSchemas = {
   move_files: z.strictObject({ ...fileInput, files: batch }),
 };
 
-// Different wire version: a stale editor must never treat a delete list as an upload.
-const requestBase = {
-  ...uploadRequestSchema.omit({ paths: true }).shape,
-  version: z.literal(2),
-  dryRun: z.boolean(),
-};
-export const fileRequestSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ ...requestBase, kind: z.literal('delete_files'), files: z.array(z.strictObject({ path: filePath })).min(1).max(100) }),
-  z.strictObject({ ...requestBase, kind: z.enum(['rename_files', 'move_files']), files: batch }),
-]);
-export type FileRequest = z.infer<typeof fileRequestSchema>;
 const fileOutcome = z.object({
   status: z.enum(['pending', 'ready', 'deleted', 'renamed', 'moved', 'notFound', 'alreadyMoved',
     'targetExists', 'conflict', 'excluded', 'blocked', 'failed', 'cancelled', 'unknown']),
@@ -90,12 +66,6 @@ export const fileJobSchema = uploadJobSchema.extend({
 });
 export type FileJob = z.infer<typeof fileJobSchema>;
 export type BridgeJob = UploadJob | FileJob;
-export function newFileJob(config: McpLaunchConfiguration, request: FileRequest): FileJob {
-  const { operationId, workspace, kind, dryRun } = request;
-  return { version: 2, operationId, workspace, kind, dryRun, session: uploadSession(config), terminal: false,
-    files: request.files.map(file => ({ ...file, status: 'pending' })) };
-}
-
 export function jobSummary(job: BridgeJob): Record<string, unknown> {
   if (job.version === 1) return uploadSummary(job);
   const { operationId, workspace, kind, dryRun, terminal, files } = job;
@@ -109,14 +79,6 @@ export function jobSummary(job: BridgeJob): Record<string, unknown> {
     alreadyMoved: count('alreadyMoved'), ready: count('ready'), failed, conflicts,
     cancelled: count('cancelled'), unknown: count('unknown'), files,
   };
-}
-
-export function uploadSession(config: McpLaunchConfiguration): string {
-  return createHash('sha256').update(config.capability).digest('hex');
-}
-
-export function uploadBridgeRoot(config: McpLaunchConfiguration): string {
-  return path.join(config.stateRoot, 'uploads', uploadSession(config));
 }
 
 export function uploadSummary(job: UploadJob): Record<string, unknown> {

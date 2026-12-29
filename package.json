@@ -544,6 +544,12 @@
         "title": "Find Deleted Files in Backups",
         "category": "SFTP",
         "icon": "$(search)"
+      },
+      {
+        "command": "sftpSyncAI.manageSshActions",
+        "title": "Manage SSH Actions",
+        "category": "SFTP",
+        "icon": "$(terminal)"
       }
     ],
     "menus": {
@@ -1076,6 +1082,11 @@
           "command": "sftpSyncAI.openConnectInTerminal",
           "when": "view == remoteExplorer && viewItem == folder",
           "group": "1_access@1"
+        },
+        {
+          "command": "sftpSyncAI.manageSshActions",
+          "when": "view == remoteExplorer && viewItem == root",
+          "group": "1_access@6"
         }
       ],
       "scm/title": [

@@ -308,22 +308,24 @@ export default class SFTPFileSystem extends RemoteFileSystem {
   }
 
   async put(input: Readable, path, option?: FileOption): Promise<void> {
-    if (option && option.fd) {
-      const fd = option.fd as SFTPFileDescriptor;
-      // const opt = { ...option, handle: fd.handle, autoDestroy: false };
-      const opt = { ...option, handle: fd.handle };
-      delete opt.fd;
-
-      if (opt.mode !== undefined) {
-        // mode will get ignored if handle passed in.
-        // call chmod manunally.
-        await this.fchmod(fd, opt.mode);
+    // ssh2 1.17 may destroy an auto-closing writer in _final() before
+    // 'finish'. Confirm the writes and the server's CLOSE separately.
+    const supplied = option?.fd as SFTPFileDescriptor | undefined;
+    let fd = supplied;
+    let sourceError: Error | undefined;
+    const capture = (error: Error) => { sourceError = error; };
+    input.on('error', capture);
+    try {
+      if (!fd) fd = await this.open(path, option?.flags || 'w', option?.mode);
+      if (option?.mode !== undefined) await this.fchmod(fd, option.mode);
+      if (sourceError || input.errored) throw sourceError || input.errored;
+      await this._put(input, path, { handle: fd.handle, autoClose: false, encoding: option?.encoding });
+    } finally {
+      input.removeListener('error', capture);
+      if (fd && (!supplied || option?.autoClose !== false) && !this.getClient().isClosed()) {
+        await this.close(fd);
       }
-
-      return this._put(input, path, opt);
     }
-
-    return this._put(input, path, option);
   }
 
   readlink(path: string): Promise<string> {

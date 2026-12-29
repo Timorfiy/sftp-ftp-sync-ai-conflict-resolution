@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
+const { Readable } = require('node:stream');
 const { loadLab } = require('./managedSshLab');
 const { digest } = require('../../src/access/storage');
 const { FileType, SFTPFileSystem } = require('../../src/core/fs');
@@ -85,6 +86,13 @@ suite('OpenSSH private staging and verified backup storage', () => {
     }
     expect(await remote.readFile(foreign)).toEqual(Buffer.from('foreign'));
     expect(await remote.list(stage)).toEqual([]);
+  });
+  test('T02 the SFTP writer closes its own descriptor and honors exclusive creation', async () => {
+    const file = site + '/direct-put.txt';
+    await remote.put(Readable.from([original]), file, { flags: 'wx' });
+    expect(await remote.readFile(file)).toEqual(original);
+    await expect(remote.put(Readable.from([replacement]), file, { flags: 'wx' })).rejects.toBeDefined();
+    expect(await remote.readFile(file)).toEqual(original);
   });
   test('T24 T52 rejected atomic rename retains original and does not retry in direct mode', async () => {
     const file = site + '/refused.txt';

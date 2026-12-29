@@ -1,174 +1,114 @@
-const { createHash, randomUUID } = require('crypto');
-const { spawnSync } = require('child_process');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
-const { workspaceBucketId } = require('../src/fileHandlers/transfer/conflictStateStore');
-const { RedactionScope, redactedErrorMessage } = require('../src/security/redaction');
-const {
-  MCP_CONFIG_ENV,
-} = require('../src/mcp/conflictContract');
+jest.mock('vscode', () => require('./fixtures/liveConflict').editor());
+const { canonical, liveFixture } = require('./fixtures/liveConflict');
+const { RedactionScope } = require('../src/security/redaction');
+const { markConflictFailed, markConflictUploading } = require('../src/fileHandlers/transfer/conflictBridge');
+const { MCP_CONFIG_ENV } = require('../src/mcp/conflictContract');
 
-function sha256(value) {
-  return createHash('sha256').update(value).digest('hex');
-}
+const serverFile = process.env.SFTP_TEST_SERVER || path.join(__dirname, '..', 'dist', 'mcp-server.js');
+const launch = settings => ({ [MCP_CONFIG_ENV]: JSON.stringify(settings) });
 
-function structured(result) {
-  if (!result.structuredContent) {
-    throw new Error(`Expected structured MCP result: ${JSON.stringify(result)}`);
-  }
-  return result.structuredContent;
-}
-
-describe('bundled stdio MCP server', () => {
-  let tempRoot;
-  let transport;
-  let client;
-
-  beforeEach(() => {
-    tempRoot = undefined;
-    transport = undefined;
-    client = undefined;
-  });
-
+describe('bundled stdio MCP server connected to the Extension Host', () => {
+  let data;
+  let clients;
+  beforeEach(() => { data = undefined; clients = []; });
   afterEach(async () => {
-    if (client) {
-      await client.close().catch(() => {});
-    } else if (transport) {
-      await transport.close().catch(() => {});
-    }
-    if (tempRoot) {
-      await fs.promises.rm(tempRoot, { recursive: true, force: true });
-    }
+    await Promise.allSettled(clients.map(client => client.close()));
+    if (data) await data.close();
   });
 
-  test('initializes with instructions and serves the canonical tools from dist', async () => {
-    tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sftp-sync-mcp-stdio-'));
-    const workspace = path.join(tempRoot, 'workspace');
-    const stateRoot = path.join(tempRoot, 'global', 'conflict-state-v2');
-    const bucket = workspaceBucketId(workspace);
-    const conflictId = '2026-09-23T12-00-00-000Z-stdio-index.txt';
-    const directory = path.join(stateRoot, 'workspaces', bucket, conflictId);
-    const localFile = path.join(workspace, 'index.txt');
-    const remoteSnapshot = path.join(directory, 'remote.txt');
-    const reportFile = path.join(directory, 'conflict.json');
-    await fs.promises.mkdir(workspace, { recursive: true });
-    await fs.promises.mkdir(path.join(directory, 'requests'), { recursive: true });
-    await fs.promises.mkdir(path.join(directory, 'responses'), { recursive: true });
-    await fs.promises.writeFile(localFile, 'local');
-    await fs.promises.writeFile(remoteSnapshot, 'remote');
-    await fs.promises.writeFile(
-      reportFile,
-      JSON.stringify({
-        version: 2,
-        id: conflictId,
-        revision: 1,
-        status: 'pending',
-        reason: 'remote-changed',
-        detectedAt: '2026-09-23T12:00:00.000Z',
-        updatedAt: '2026-09-23T12:00:00.000Z',
-        sessionId: 'stdio-test',
-        workspaceRoot: workspace,
-        batchId: 'batch',
-        localFile,
-        remoteFile: '/index.txt',
-        reportFile,
-        remoteSnapshot,
-        localSnapshot: null,
-        local: { mtime: 1, size: 5, sha256: sha256('local') },
-        remote: { mtime: 2, size: 6, sha256: sha256('remote') },
-        baseline: null,
-      })
-    );
-    const configuration = {
-      version: 1,
-      extensionVersion: '0.1.0-test',
-      stateRoot,
-      capability: `${randomUUID()}${randomUUID()}`,
-      workspaces: [{ bucket, root: workspace, name: 'Stdio Fixture' }],
-    };
-
-    transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [path.join(__dirname, '..', 'dist', 'mcp-server.js')],
-      env: {
-        ...process.env,
-        [MCP_CONFIG_ENV]: JSON.stringify(configuration),
-      },
-      stderr: 'pipe',
+  async function connect() {
+    const transport = new StdioClientTransport({
+      command: process.execPath, args: [serverFile], stderr: 'pipe',
+      env: { ...launch(data.bridge.ipc.builtin), USERPROFILE: data.root, HOME: data.root },
     });
-    client = new Client({ name: 'scripted-fake-agent', version: '1.0.0' });
+    const client = new Client({ name: 'scripted-test-client', version: '1.0.0' });
+    clients.push(client);
     await client.connect(transport);
+    const call = async (name, args = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.structuredContent).toBeDefined();
+      expect(result.content).toHaveLength(1);
+      expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+      expect(result.isError === true).toBe(result.structuredContent.ok === false && result.structuredContent.terminal !== false);
+      return result.structuredContent;
+    };
+    return { client, call };
+  }
 
+  test('reports 36 canonical tools, serves exact pages and never returns raw conflict failures', async () => {
+    data = await liveFixture({ remote: 'remote', local: 'local' });
+    const { client, call } = await connect();
     expect(client.getInstructions()).toContain('conflicts_list');
-    const tools = await client.listTools();
-    expect(tools.tools.map(tool => tool.name)).toEqual([
-      'conflicts_workspaces',
-      'upload_files',
-      'uploads_wait',
-      'delete_files', 'rename_files', 'move_files', 'files_wait',
-      'conflicts_list',
-      'conflicts_get',
-      'conflicts_read',
-      'conflicts_diff',
-      'conflicts_submit_local',
-      'conflicts_acknowledge_local',
-      'conflicts_resolve',
-      'conflicts_wait',
-    ]);
-
-    const listed = structured(
-      await client.callTool({ name: 'conflicts_list', arguments: {} })
-    );
-    expect(listed.conflicts).toHaveLength(1);
-    expect(listed.conflicts[0]).toMatchObject({
-      conflictId,
-      workspaceName: 'Stdio Fixture',
-      path: 'index.txt',
-    });
-
-    const read = structured(
-      await client.callTool({
-        name: 'conflicts_read',
-        arguments: { conflictId, side: 'remote' },
-      })
-    );
+    const { tools } = await client.listTools();
+    expect(tools).toHaveLength(36);
+    expect(tools.map(tool => tool.name).sort()).toEqual([...canonical].sort());
+    const listed = await call('conflicts_list');
+    expect(listed.conflicts).toMatchObject([{
+      conflictId: data.conflictId, workspaceName: 'Fixture', path: 'site/index.txt',
+    }]);
+    const read = await call('conflicts_read', { conflictId: data.conflictId, side: 'remote' });
     expect(read.content).toBe('remote');
-
-    const canary = 'mcp-cross-process-credential-canary';
+    const canary = randomUUID();
     const scope = new RedactionScope();
-    scope.register(canary);
-    const record = JSON.parse(await fs.promises.readFile(reportFile, 'utf8'));
     try {
-      record.status = 'failed';
-      record.result = {
-        failedAt: new Date().toISOString(),
-        error: redactedErrorMessage(new Error(`Upload failed with ${canary}`)),
-      };
-      await fs.promises.writeFile(reportFile, JSON.stringify(record));
-    } finally {
-      scope.dispose();
-    }
-    const failed = await client.callTool({
-      name: 'conflicts_get',
-      arguments: { conflictId },
-    });
-    expect(structured(failed).result.error).toBe('Upload failed with [REDACTED]');
-    expect(JSON.stringify(failed)).not.toContain(canary);
-  });
+      scope.register(canary);
+      const ref = await markConflictUploading(data.session);
+      await markConflictFailed(ref, new Error('Upload failed with ' + canary));
+    } finally { scope.dispose(); }
+    const report = JSON.parse(await fs.readFile(data.reportFile, 'utf8'));
+    expect(report.result.error).toBe('Upload failed with [REDACTED]');
+    const failed = await call('conflicts_get', { conflictId: data.conflictId });
+    expect(failed.status).toBe('failed');
+    expect(failed.result.error).toBeTruthy();
+    expect(JSON.stringify(failed).includes(canary)).toBe(false);
+    expect(JSON.stringify(failed)).not.toContain(JSON.stringify(data.root).slice(1, -1));
+  }, 20000);
 
-  test('malformed launch configuration never echoes capability material', () => {
-    const canary = 'mcp-launch-capability-canary';
-    const result = spawnSync(process.execPath, [path.join(__dirname, '..', 'dist', 'mcp-server.js')], {
-      env: { ...process.env, [MCP_CONFIG_ENV]: `{"capability":"${canary}",bad` },
-      encoding: 'utf8',
-      timeout: 10000,
+  test('two stdio exchanges share file policy, not the candidate, cancellation or output', async () => {
+    data = await liveFixture({ remote: 'server\n', local: 'local\n' });
+    const [one, two] = await Promise.all([connect(), connect()]);
+    const ref = { conflictId: data.conflictId };
+    const first = await one.call('conflicts_read', { ...ref, side: 'local' });
+    const second = await two.call('conflicts_read', { ...ref, side: 'remote' });
+    expect(first.content).toBe('local\n');
+    expect(second.content).toBe('server\n');
+    const request = { ...ref, expectedRevision: first.revision, requestId: randomUUID(),
+      expectedLocalSha256: first.sha256, content: first.content + second.content };
+    const merged = await one.call('conflicts_submit_local', request);
+    expect(merged).toMatchObject({ ok: true, accepted: true, revision: 2, requestId: request.requestId });
+    expect((await one.call('conflicts_submit_local', request)).operationId).toBe(merged.operationId);
+    expect((await two.call('conflicts_list')).conflicts).toEqual([]);
+    const cancel = { ...ref, expectedRevision: merged.revision, action: 'cancel' };
+    expect((await two.call('conflicts_resolve', cancel)).error.code).toBe('not_found');
+    expect((await two.call('conflicts_read', { ...ref, side: 'local' })).error.code).toBe('not_found');
+    const decision = await one.call('conflicts_resolve', cancel);
+    expect(decision.accepted).toBe(true);
+    expect(await one.call('conflicts_wait', { ...ref, expectedRevision: decision.revision }))
+      .toMatchObject({ ok: true, status: 'cancelled', terminal: true });
+    expect(await fs.readFile(data.localFile, 'utf8')).toBe(request.content);
+    expect(await fs.readFile(data.reportFile, 'utf8')).not.toContain('local\\nserver');
+    const files = await fs.readdir(data.directory);
+    expect(files).not.toContain('requests');
+    expect(files).not.toContain('responses');
+  }, 20000);
+
+  test.each(['malformed', 'version-1'])('%s launch data is rejected without echoing capability material', kind => {
+    const canary = randomUUID();
+    const obsolete = { version: 1, capability: canary, workspaces: [], stateRoot: 'untrusted' };
+    const env = kind === 'malformed' ? { [MCP_CONFIG_ENV]: '{"capability":"' + canary + '",bad' } : launch(obsolete);
+    const result = spawnSync(process.execPath, [serverFile], {
+      env, encoding: 'utf8', timeout: 10000, windowsHide: true,
     });
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('MCP launch configuration is invalid');
-    expect(`${result.stdout}${result.stderr}`).not.toContain(canary);
+    expect(result.stderr).toContain('protocol_mismatch');
+    expect((result.stdout + result.stderr).includes(canary)).toBe(false);
   });
 });

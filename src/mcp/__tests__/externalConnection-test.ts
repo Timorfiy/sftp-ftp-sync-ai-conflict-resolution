@@ -1,84 +1,158 @@
+import { execFile } from 'child_process';
+import { randomBytes, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { discoverExternalConnection, publishExternalConnection } from '../externalConnection';
-import { McpLaunchConfiguration } from '../conflictContract';
+import { promisify } from 'util';
+import { listExternalConnections, publishExternalConnection, readExternalKey } from '../externalConnection';
+import { Address, VERSION } from '../ipc';
 
-describe('external editor MCP sessions', () => {
+const run = promisify(execFile);
+const session = () => ({ version: VERSION, instance: randomUUID() } as Address);
+
+describe('external editor discovery', () => {
   let directory: string;
-  let serverPath: string;
-  let configuration: McpLaunchConfiguration;
-  const disposables: Array<{ dispose(): void }> = [];
+  let registry: string;
+  let address: Address;
+  let key: string;
+  const revoke = jest.fn();
+  const publications: Array<{ dispose(): void }> = [];
+  const file = (addr = address) => path.join(registry, addr.instance + '.json');
+  const keyFile = (addr = address) => path.join(directory, 'access-v1', 'ipc', addr.instance, 'exchange.key');
+
   beforeEach(() => {
-    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sftp-external-mcp-'));
-    serverPath = path.join(directory, 'mcp-server.js');
-    fs.writeFileSync(serverPath, '');
-    configuration = {
-      version: 1, extensionVersion: '0.8.3', stateRoot: path.join(directory, 'state'),
-      capability: 'a'.repeat(64), workspaces: [{ bucket: 'b'.repeat(64), root: path.join(directory, 'project'), name: 'project' }],
-    };
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sftp-discovery-'));
+    registry = path.join(directory, 'external-mcp');
+    address = session();
+    key = randomBytes(32).toString('hex');
+    revoke.mockReset();
   });
   afterEach(() => {
-    disposables.splice(0).forEach(d => d.dispose());
+    publications.splice(0).forEach(p => p.dispose());
     fs.rmSync(directory, { recursive: true, force: true });
   });
-  function publish(config = configuration) {
-    const disposable = publishExternalConnection(directory, config, serverPath);
-    disposables.push(disposable);
-    return disposable;
+
+  async function publish(addr = address, secret = key) {
+    const result = await publishExternalConnection(directory, addr, secret, revoke);
+    publications.push(result);
+    return result;
   }
-  const registry = () => path.join(directory, 'external-mcp');
 
-  test('publishes a private live connection and removes it when disposed', () => {
-    const disposable = publish();
-    expect(discoverExternalConnection(registry(), configuration.workspaces[0].root).configuration).toEqual(configuration);
-    expect(fs.existsSync(configuration.workspaces[0].root)).toBe(false);
+  test('T15: discovery describes the live instance without credentials, project roots or executable paths', async () => {
+    const published = await publish();
+    const raw = fs.readFileSync(file(), 'utf8');
+    expect(raw.includes(key)).toBe(false);
+    expect(JSON.parse(raw)).toEqual({ ...address, processId: process.pid, updatedAt: expect.any(Number) });
+    expect(fs.readdirSync(registry)).toEqual([path.basename(file())]);
+    expect(listExternalConnections(registry)).toEqual([address]);
+    expect(readExternalKey(registry, address).key === key).toBe(true);
+    published.dispose();
+    published.dispose();
+    expect(listExternalConnections(registry)).toEqual([]);
+    expect(fs.existsSync(keyFile())).toBe(false);
+    expect(fs.existsSync(path.dirname(keyFile()))).toBe(false);
+    expect(() => readExternalKey(registry, address)).toThrow();
+  });
+
+  test('T15: the private exchange key is accessible only through a user-owned directory', async () => {
+    await publish();
     if (process.platform !== 'win32') {
-      const filename = path.join(registry(), fs.readdirSync(registry())[0]);
-      expect(fs.statSync(filename).mode & 0o777).toBe(0o600);
+      for (const dir of [registry, path.dirname(keyFile()), path.dirname(path.dirname(keyFile()))]) {
+        expect(fs.lstatSync(dir).mode & 0o777).toBe(0o700);
+        expect(fs.lstatSync(dir).uid).toBe(process.getuid!());
+      }
+      for (const name of [file(), keyFile()]) expect(fs.statSync(name).mode & 0o777).toBe(0o600);
+      fs.chmodSync(keyFile(), 0o644);
+      expect(() => readExternalKey(registry, address)).toThrow(expect.objectContaining({ code: 'ipc_permissions' }));
+      fs.chmodSync(file(), 0o644);
+      expect(listExternalConnections(registry)).toEqual([]);
+      fs.chmodSync(registry, 0o755);
+      expect(() => listExternalConnections(registry)).toThrow(expect.objectContaining({ code: 'ipc_permissions' }));
+      return;
     }
-    disposable.dispose();
-    expect(() => discoverExternalConnection(registry())).toThrow('No live');
-  });
+    const script = [
+      "$ErrorActionPreference='Stop'",
+      '$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+      '$file=[IO.File]::GetAccessControl($env:SFTP_TEST_KEY_FILE)',
+      '$parent=[IO.Directory]::GetAccessControl([IO.Path]::GetDirectoryName($env:SFTP_TEST_KEY_FILE))',
+      '$rules=@($file.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq "Allow" })',
+      '[pscustomobject]@{ protected=$parent.AreAccessRulesProtected; count=$rules.Count; foreign=@($rules | Where-Object { $_.IdentityReference.Value -ne $me }).Count } | ConvertTo-Json -Compress',
+    ].join('; ');
+    const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      env: { ...process.env, SFTP_TEST_KEY_FILE: keyFile() }, windowsHide: true, timeout: 8000, encoding: 'utf8',
+    });
+    expect(JSON.parse(result.stdout)).toMatchObject({ protected: true, count: 1, foreign: 0 });
+  }, 15000);
 
-  test('does not grant access to a different workspace', () => {
-    publish();
-    expect(() => discoverExternalConnection(registry(), path.join(directory, 'other-project'))).toThrow('No live');
-  });
-
-  test('rejects expired sessions, even while their editor process is alive', () => {
-    publish();
-    const filename = path.join(registry(), fs.readdirSync(registry())[0]);
-    const value = JSON.parse(fs.readFileSync(filename, 'utf8'));
-    value.updatedAt -= 60_000;
-    fs.writeFileSync(filename, JSON.stringify(value));
-    expect(() => discoverExternalConnection(registry())).toThrow('No live');
-  });
-
-  test('rejects dead process, malformed and unsupported connection records', () => {
-    publish();
-    const filename = path.join(registry(), fs.readdirSync(registry())[0]);
-    const value = JSON.parse(fs.readFileSync(filename, 'utf8'));
-    for (const data of ['{broken', JSON.stringify({ ...value, version: 99 }), JSON.stringify({ ...value, processId: -1 }), JSON.stringify({ ...value, configuration: {} })]) {
-      fs.writeFileSync(filename, data);
-      expect(() => discoverExternalConnection(registry())).toThrow('No live');
+  test('old, malformed, dead, future and stale records cannot identify a live destination', async () => {
+    await publish();
+    const raw = JSON.parse(fs.readFileSync(file(), 'utf8'));
+    for (const bad of [
+      '{unfinished', ' '.repeat(1025), null, { ...raw, instance: randomUUID() },
+      { ...raw, processId: -1 }, { ...raw, processId: 2147483647 },
+      { ...raw, updatedAt: Date.now() - 60000 }, { ...raw, updatedAt: Date.now() + 60000 },
+      { ...raw, configuration: {} }, { ...raw, key: 'disallowed' },
+    ]) {
+      fs.writeFileSync(file(), typeof bad === 'string' ? bad : JSON.stringify(bad));
+      if (bad === null) {
+        expect(() => listExternalConnections(registry)).toThrow(expect.objectContaining({ code: 'protocol_mismatch' }));
+      } else expect(listExternalConnections(registry)).toEqual([]);
     }
+    fs.writeFileSync(file(), JSON.stringify({ ...raw, version: 1 }));
+    expect(() => listExternalConnections(registry)).toThrow(expect.objectContaining({ code: 'protocol_mismatch' }));
+    fs.renameSync(file(), path.join(registry, process.pid + '-' + address.instance + '.json'));
+    expect(() => listExternalConnections(registry)).toThrow(expect.objectContaining({ code: 'protocol_mismatch' }));
+    const current = session();
+    await publish(current);
+    expect(listExternalConnections(registry)).toEqual([current]);
   });
 
-  test('fails on ambiguous windows and picks up the fresh capability after reload', () => {
-    const first = publish();
-    const next = { ...configuration, capability: 'c'.repeat(64) };
-    publish(next);
-    expect(() => discoverExternalConnection(registry(), configuration.workspaces[0].root)).toThrow('Multiple');
+  test('two windows publish separate records and disposing one preserves the other', async () => {
+    const first = await publish();
+    const next = session();
+    const fresh = randomBytes(32).toString('hex');
+    await publish(next, fresh);
+    expect(listExternalConnections(registry)).toHaveLength(2);
     first.dispose();
-    expect(discoverExternalConnection(registry()).configuration.capability).toBe(next.capability);
+    expect(listExternalConnections(registry)).toEqual([next]);
+    expect(readExternalKey(registry, next).key === fresh).toBe(true);
+    expect(() => readExternalKey(registry, address)).toThrow();
   });
 
-  test('does not follow a redirected registry', () => {
+  test('a copied descriptor cannot locate an exchange key in a different registry', async () => {
+    await publish();
+    const second = path.join(directory, 'other-editor', 'external-mcp');
+    fs.mkdirSync(second, { recursive: true, mode: 0o700 });
+    fs.copyFileSync(file(), path.join(second, path.basename(file())));
+    expect(listExternalConnections(second)).toEqual([address]);
+    expect(() => readExternalKey(second, address)).toThrow();
+  });
+
+  test('redirected registries, hard-linked records and non-local paths are refused', async () => {
     const outside = path.join(directory, 'outside');
-    fs.mkdirSync(outside);
-    fs.symlinkSync(outside, registry(), process.platform === 'win32' ? 'junction' : 'dir');
-    expect(() => discoverExternalConnection(registry())).toThrow('must not be a link');
-    expect(() => publish()).toThrow('must not be a link');
+    fs.mkdirSync(outside, { mode: 0o700 });
+    fs.symlinkSync(outside, registry, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(() => listExternalConnections(registry)).toThrow(expect.objectContaining({ code: 'ipc_permissions' }));
+    await expect(publish()).rejects.toMatchObject({ code: 'ipc_permissions' });
+    expect(fs.readdirSync(outside)).toEqual([]);
+    fs.unlinkSync(registry);
+    await publish();
+    fs.linkSync(file(), path.join(outside, 'copy.json'));
+    fs.linkSync(keyFile(), path.join(outside, 'copy.key'));
+    expect(listExternalConnections(registry)).toEqual([]);
+    expect(() => readExternalKey(registry, address)).toThrow(expect.objectContaining({ code: 'ipc_permissions' }));
+    expect(() => listExternalConnections('relative')).toThrow(expect.objectContaining({ code: 'ipc_permissions' }));
+    expect(() => listExternalConnections('//invalid.invalid/test')).toThrow(expect.objectContaining({ code: 'ipc_permissions' }));
+  });
+
+  test('a missing or malformed private key is not replaced from a descriptor', async () => {
+    await publish();
+    fs.writeFileSync(keyFile(), 'a'.repeat(1025));
+    expect(() => readExternalKey(registry, address)).toThrow();
+    fs.writeFileSync(keyFile(), 'malformed');
+    expect(() => readExternalKey(registry, address)).toThrow();
+    fs.unlinkSync(keyFile());
+    expect(() => readExternalKey(registry, address)).toThrow();
+    expect(listExternalConnections(registry)).toEqual([address]);
   });
 });

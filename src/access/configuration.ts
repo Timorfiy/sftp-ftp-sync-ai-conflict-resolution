@@ -165,6 +165,7 @@ const ownerFields = new Set([
   'aiAccess', 'sshCommands', 'autoServices', 'files', 'askChanges', 'privateDirectory',
   'directOverwrite', 'actions', 'tunnels', 'databases', 'mySQL', 'mysql', 'externalMcp',
   'revoked', 'directoryConfirmed', 'automationConfirmed', 'targetConfirmed', 'privateBackupConfirmed',
+  'privateBackupFolder', 'actionPins', 'errorLog', 'customActions', 'legacyFileGrant', 'approvedHooks',
 ]);
 const safeName = (value: string) => /^[\p{L}\p{M}\p{N}_ .\-$]{1,80}$/u.test(value) ? value : '[field]';
 const suggest = 'Check its type and allowed values in the connection settings reference.';

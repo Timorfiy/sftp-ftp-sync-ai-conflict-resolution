@@ -3,6 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+const {execFileSync} = require('node:child_process');
+const {randomUUID} = require('node:crypto');
 
 const ports = {
   full: 2222, hop: 2223, single: 2224, noForward: 2225, noSftp: 2226,
@@ -38,4 +40,32 @@ function loadLab(directory = process.env.SFTP_SYNC_TEST_LAB) {
   };
 }
 
-module.exports = {loadLab, ports};
+/** Change only the disposable OS fixture. The extension still runs as lab. */
+async function withProgramChange(lab, action) {
+  const engine = process.platform === 'win32' ? ['--host','npipe:////./pipe/dockerDesktopLinuxEngine'] : ['--context','default'];
+  const docker = (...args) => execFileSync('docker',[...engine,...args],{
+    windowsHide:true,encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:10000,
+  }).trim();
+  assert(/^synclab-[a-f0-9]{12}$/.test(lab.id));
+  if (process.platform !== 'win32') assert(/^unix:\/\//.test(docker('context','inspect','default','--format','{{.Endpoints.docker.Host}}')));
+  const node = lab.id + '-ssh';
+  assert.equal(docker('inspect','--format','{{index .Config.Labels "synclab"}}',node),lab.id);
+  const exec = (...args) => docker('exec',node,...args);
+  const name = 'verify-' + randomUUID();
+  const program = '/opt/' + name;
+  const marker = '/tmp/' + name;
+  exec('ln','-s','/usr/bin/true',program);
+  let markerAbsent = false;
+  try {
+    const swap = () => exec('ln','-sTf','/usr/bin/touch',program);
+    await action({program,marker,swap});
+    exec('test','!','-e',marker);
+    markerAbsent = true;
+  } finally {
+    exec('unlink',program);
+    // The marker is created only if the changed program was run incorrectly.
+    if (!markerAbsent) try {exec('unlink',marker);} catch { /* Expected to be absent. */ }
+  }
+}
+
+module.exports = {loadLab, ports,withProgramChange};

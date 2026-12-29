@@ -2,6 +2,7 @@ const REDACTED = '[REDACTED]';
 const MAX_SECRETS_PER_SCOPE = 64;
 
 const activeScopes = new Set<RedactionScope>();
+let revision = 0;
 
 function isSensitiveField(key: string): boolean {
   const normalized = key.replace(/[-_]/g, '').toLocaleLowerCase('en-US');
@@ -42,6 +43,53 @@ export function redactText(value: string): string {
     result = replaceAllLiteral(result, secret);
   }
   return result;
+}
+
+export function containsSecret(value: string): boolean {
+  return runtimeSecrets().some(secret => value.includes(secret));
+}
+
+/** Recheck a streamed file if the active credentials change between pages. */
+export function secretWindow(): {revision:number; maxChars:number} {
+  return {revision, maxChars:runtimeSecrets()[0]?.length || 0};
+}
+
+/**
+ * Filter a single bounded stream after combining packet fragments but before
+ * pagination. A cut at the byte limit must not expose the start of a secret.
+ */
+export function redactOutput(value: string, incomplete: boolean): string {
+  const clean = value.replace(/\bPASS\s+[^\r\n]*/gi, 'PASS ' + REDACTED);
+  const mask = new Uint8Array(clean.length);
+  let end = clean.length;
+  for (const secret of runtimeSecrets()) {
+    // Do not feed replacement markers back through unrelated credential
+    // matches. In particular a one-character credential must not amplify output.
+    for (let i = clean.indexOf(secret); i !== -1; i = clean.indexOf(secret,i+secret.length)) {
+      mask.fill(1,i,i+secret.length);
+    }
+    if (!incomplete) continue;
+    const tail = Math.max(0, clean.length - secret.length + 1);
+    // Keep comparisons bounded even for very long credentials.
+    const candidate = clean.indexOf(secret[0], tail);
+    if (candidate < 0) continue;
+    if (secret.length > 512) {
+      end = Math.min(end, candidate);
+      continue;
+    }
+    for (let i = candidate; i < end; i++) {
+      if (secret.startsWith(clean.slice(i))) { end = i; break; }
+    }
+  }
+  let result = '';
+  let start = 0;
+  for (let i = 0; i < end; i++) {
+    if (!mask[i]) continue;
+    result += clean.slice(start,i) + REDACTED;
+    while (i + 1 < end && mask[i+1]) i++;
+    start = i+1;
+  }
+  return result + clean.slice(start,end);
 }
 
 function sanitizeObject(
@@ -122,6 +170,7 @@ export class RedactionScope {
       );
     }
     this.secrets.add(value);
+    revision++;
   }
 
   registerConnectionOptions(options: Record<string, unknown>): void {
@@ -152,6 +201,7 @@ export class RedactionScope {
       return;
     }
     this.disposed = true;
+    if (this.secrets.size) revision++;
     this.secrets.clear();
     activeScopes.delete(this);
   }

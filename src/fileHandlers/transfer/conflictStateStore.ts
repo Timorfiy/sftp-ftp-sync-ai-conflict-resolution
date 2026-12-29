@@ -199,6 +199,9 @@ async function directorySize(root: string): Promise<number> {
 async function copyDirectoryWithoutLinks(source: string, destination: string): Promise<void> {
   await fs.promises.mkdir(destination, { recursive: true });
   for (const name of await fs.promises.readdir(source)) {
+    // Historical records and snapshots are useful for recovery. IPC traffic,
+    // including submitted source text, must never be copied into new state.
+    if (name === 'requests' || name === 'responses' || name === 'bridge.json') continue;
     const sourcePath = path.join(source, name);
     const destinationPath = path.join(destination, name);
     const stat = await fs.promises.lstat(sourcePath);
@@ -296,8 +299,7 @@ export class ConflictStateStore {
       const root = this.workspaceRoot(workspace);
       await this.reconcileWorkspaceRoot(root);
       const directory = path.join(root, id);
-      await fs.promises.mkdir(path.join(directory, 'requests'), { recursive: true });
-      await fs.promises.mkdir(path.join(directory, 'responses'), { recursive: true });
+      await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
       await this.touchLease(root);
       return root;
     });
@@ -507,6 +509,10 @@ export class ConflictStateStore {
     }
     this.activeBuckets.delete(bucket);
     await fs.promises.rm(this.leaseFile(bucket), { force: true });
+    if (!this.activeBuckets.size && this.heartbeat) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = undefined;
+    }
   }
 
   private async leaseIsLive(sessionId: string, bucket: string): Promise<boolean> {

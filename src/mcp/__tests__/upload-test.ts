@@ -1,20 +1,27 @@
-import { randomUUID } from 'crypto';
+let mockService: any;
+jest.mock('vscode', () => ({
+  workspace:{isTrusted:true,textDocuments:[],getConfiguration:()=>({get:(key,fallback)=>key==='enabled'?true:fallback})},
+  window:{createStatusBarItem:()=>({show(){},hide(){}}),createOutputChannel:()=>({appendLine(){}})},
+  EventEmitter:class {fire(){}event(){}},
+  Uri:{file:file=>({scheme:'file',fsPath:file})},StatusBarAlignment:{Left:1},
+  commands:{executeCommand:()=>Promise.resolve()},
+}));
+jest.mock('../../modules/serviceManager',()=>({getFileService:()=>mockService}));
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createConflictMcpServer } from '../server';
-import { initializeUploadBridge } from '../uploadBridge';
-import { uploadBridgeRoot, uploadRequestSchema } from '../uploadContract';
-import { workspaceBucketId } from '../../fileHandlers/transfer/conflictStateStore';
-import type { McpLaunchConfiguration } from '../conflictContract';
+import FileService from '../../core/fileService';
+import { Link } from '../ipc';
+import { serve } from '../../../test/fixtures/mcpHost';
 
 describe('explicit MCP uploads through the live extension bridge', () => {
   let root: string;
-  let config: McpLaunchConfiguration;
+  let config: {root:string;bucket:string;key:string};
   let client: Client;
-  let bridge: { dispose(): void };
+  let bridge: Awaited<ReturnType<typeof serve>>;
   let run: jest.Mock;
   let release: (() => void) | undefined;
 
@@ -24,35 +31,35 @@ describe('explicit MCP uploads through the live extension bridge', () => {
     await fs.promises.mkdir(workspace);
     await fs.promises.writeFile(path.join(workspace, 'first.txt'), 'first');
     await fs.promises.writeFile(path.join(workspace, 'second.txt'), 'second');
-    config = { version: 1, extensionVersion: '0.9.2', stateRoot: path.join(root, 'state'),
-      capability: `${randomUUID()}${randomUUID()}`,
-      workspaces: [{ bucket: workspaceBucketId(workspace), root: workspace, name: 'Selected' }] };
+    mockService = new FileService(workspace,workspace,{
+      host:'127.0.0.1',protocol:'ftp',username:'fixture',remotePath:'/site',
+    } as any);
     run = jest.fn(async () => ({ status: 'uploaded' }));
-    bridge = await initializeUploadBridge(config, run);
-    const server = createConflictMcpServer(config, 'Upload saved files.');
+    bridge = await serve({service:mockService,storage:path.join(root,'state'),handlers:{upload:run}});
+    config = {root:workspace,bucket:bridge.bucket,key:bridge.ipc.builtin.key};
+    const server = createConflictMcpServer(bridge.ipc.builtin, 'Upload saved files.');
     client = new Client({ name: 'upload-test', version: '1' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   });
   afterEach(async () => {
     release?.(); release = undefined;
-    bridge.dispose();
+    await bridge.dispose();
     await client.close();
-    // Let an in-flight fixture runner finish its last atomic result write.
-    await new Promise(resolve => setTimeout(resolve, 250));
+
     await fs.promises.rm(root, { recursive: true, force: true });
   });
   async function call(name: string, args: Record<string, unknown> = {}) {
-    const result = await client.callTool({ name, arguments: { workspace: config.workspaces[0].bucket, ...args } });
+    const result = await client.callTool({ name, arguments: { workspace: config.bucket, ...args } });
     return result.structuredContent as any;
   }
 
   test('uploads saved paths once, removes duplicate paths and keeps results compact', async () => {
-    const result = await call('upload_files', { paths: ['first.txt', path.join(config.workspaces[0].root, 'first.txt'), 'second.txt'] });
+    const result = await call('upload_files', { paths: ['first.txt', path.join(config.root, 'first.txt'), 'second.txt'] });
     expect(result).toMatchObject({ ok: true, terminal: true, uploaded: 2, total: 2, files: [] });
     expect(run).toHaveBeenCalledTimes(2);
-    expect(run.mock.calls[0].slice(0, 2)).toEqual([config.workspaces[0].root, path.join(config.workspaces[0].root, 'first.txt')]);
-    expect(JSON.stringify(result)).not.toContain(config.capability);
+    expect(run.mock.calls[0].slice(0, 2)).toEqual([config.root, path.join(config.root, 'first.txt')]);
+    expect(JSON.stringify(result)).not.toContain(config.key);
     expect(await call('uploads_wait', { operationId: result.operationId })).toEqual(result);
   });
   test.each(['../outside.txt', '.', 'missing.txt'])('rejects unsafe or non-file path %s before submitting any upload', async file => {
@@ -65,7 +72,7 @@ describe('explicit MCP uploads through the live extension bridge', () => {
     const outside = path.join(root, 'outside');
     await fs.promises.mkdir(outside);
     await fs.promises.writeFile(path.join(outside, 'secret.txt'), 'secret');
-    await fs.promises.symlink(outside, path.join(config.workspaces[0].root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+    await fs.promises.symlink(outside, path.join(config.root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
     expect(await call('upload_files', { paths: ['linked/secret.txt'] })).toMatchObject({ ok: false, error: { code: 'invalid_path' } });
     expect(run).not.toHaveBeenCalled();
   });
@@ -74,7 +81,7 @@ describe('explicit MCP uploads through the live extension bridge', () => {
       .mockImplementationOnce(async () => { throw new Error('Network failure'); });
     const result = await call('upload_files', { paths: ['first.txt', 'second.txt'] });
     expect(result).toMatchObject({ terminal: true, uploaded: 0, files: [
-      { path: 'first.txt', status: 'skipped' }, { path: 'second.txt', status: 'failed', message: 'Network failure' },
+      { path: 'first.txt', status: 'skipped' }, { path: 'second.txt', status: 'failed', message: expect.stringContaining('Review Activity') },
     ] });
     run.mockResolvedValueOnce({ status: 'uploaded', warnings: ['Backup unavailable.'] });
     const warning = await call('upload_files', { paths: ['first.txt'] });
@@ -109,22 +116,17 @@ describe('explicit MCP uploads through the live extension bridge', () => {
     expect(await call('upload_files', { workspace: path.join(root, 'other'), paths: ['first.txt'] })).toMatchObject({ ok: false, error: { code: 'wrong_workspace' } });
     expect(run).not.toHaveBeenCalled();
   });
-  test('bridge rejects an invalid capability and validates file paths independently', async () => {
-    const requests = path.join(uploadBridgeRoot(config), 'requests');
-    for (const [capability, file] of [['x'.repeat(64), 'first.txt'], [config.capability, '../outside.txt']]) {
-      const operationId = randomUUID();
-      await fs.promises.writeFile(path.join(requests, `${operationId}.json`), JSON.stringify(uploadRequestSchema.parse({
-        version: 1, operationId, capability, workspace: config.workspaces[0].bucket,
-        paths: [file], createdAt: new Date().toISOString(),
-      })));
-    }
-    await new Promise(resolve => setTimeout(resolve, 500));
-    expect(run).not.toHaveBeenCalled();
+  test('bridge denies an unrelated key and validates paths independently', async () => {
+    const link = new Link({...bridge.ipc.builtin,key:'c'.repeat(64)},'builtin',()=>undefined);
+    try {
+      await expect(link.request('upload_files',{workspace:config.bucket,paths:['first.txt']})).rejects.toThrow();
+      expect(await call('upload_files',{paths:['../outside']})).toMatchObject({ok:false,error:{code:'invalid_path'}});
+      expect(run).not.toHaveBeenCalled();
+    } finally { link.close(); }
   });
-  test('does not fall back when the upload bridge is unavailable', async () => {
-    bridge.dispose();
-    await fs.promises.rm(uploadBridgeRoot(config), { recursive: true, force: true });
-    expect(await call('upload_files', { paths: ['first.txt'] })).toMatchObject({ ok: false, error: { code: 'extension_unavailable' } });
+  test('does not fall back when the exchange is unavailable', async () => {
+    bridge.ipc.close();
+    expect(await call('upload_files', { paths: ['first.txt'] })).toMatchObject({ok:false,error:{code:'session_revoked'}});
     expect(run).not.toHaveBeenCalled();
   });
 });

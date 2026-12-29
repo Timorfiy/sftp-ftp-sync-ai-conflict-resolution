@@ -19,6 +19,8 @@ import { activityStore } from './modules/activity';
 import { Projects } from './access/registry';
 import { ProjectControls } from './access/controls';
 import { trusted } from './access/guards';
+import { McpHost } from './mcp/host';
+import { registerMcp } from './mcp/registration';
 
 let projects: Projects | undefined;
 
@@ -39,6 +41,12 @@ export async function activate(context: vscode.ExtensionContext) {
     await initializeConflictBridge(roots, String(context.extension.packageJSON.version), {
       globalStorageRoot: registry.root,
     });
+    const host = new McpHost(registry);
+    context.subscriptions.push(host);
+    try { await registerMcp(context, host.invoke); }
+    catch {
+      void vscode.window.showWarningMessage('SFTP · MCP could not start. Check editor support and private storage, then reload this window.');
+    }
     try { initCommands(context); }
     catch (error) { reportError(error, 'initCommands'); }
     initializeActivityUi(context);

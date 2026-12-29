@@ -386,7 +386,8 @@ module.exports = function protocolContract({
         expect.objectContaining({ targetFsPath: remotePath }),
         'remote-changed',
         expect.objectContaining({ size: changed.length, mtime: expect.any(Number) }),
-        expect.objectContaining({ size: initial.length, mtime: expect.any(Number) })
+        expect.objectContaining({ size: initial.length, mtime: expect.any(Number) }),
+        expect.objectContaining({ fileService, config })
       );
       expect(await server.sandbox.read(remotePath)).toEqual(changed);
     });
@@ -663,7 +664,8 @@ module.exports = function protocolContract({
           expect.objectContaining({ targetFsPath: '/sample.txt' }),
           'timestamp-unavailable',
           expect.objectContaining({ size: original.length, mtime: 0 }),
-          undefined
+          undefined,
+          expect.objectContaining({ fileService, config })
         );
         expect(await server.sandbox.read('/sample.txt')).toEqual(original);
       });

@@ -4,7 +4,8 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { COMMAND_OPEN_TROUBLESHOOTING } from '../../constants';
 import * as fileOperations from '../../core/fileBaseOperations';
-import type { FileStats } from '../../core/fs/fileSystem';
+import { FileStats, FileType } from '../../core/fs/fileSystem';
+import { inspectPath } from '../../core/fs/guardedPath';
 import localFs from '../../core/localFs';
 import { localPathKey } from '../../helper/localPaths';
 import { activityStore, currentActivity } from '../../modules/activity';
@@ -14,26 +15,20 @@ import {
 } from '../../helper/safeLocalPath';
 import { getOpenTextDocuments } from '../../host';
 import logger from '../../logger';
-import {
-  ConflictBridgeRequest,
-  conflictBridgeRequestSchema,
-  CONFLICT_PROTOCOL_VERSION,
-  MAX_CANDIDATE_BYTES,
-  McpLaunchConfiguration,
-} from '../../mcp/conflictContract';
-import { suppressWatcherFor } from '../../modules/watcherSuppression';
+import { CONFLICT_PROTOCOL_VERSION, MAX_CANDIDATE_BYTES } from '../../mcp/conflictContract';
+import { commitDownload } from '../../modules/watcherSuppression';
+import { AccessScope, activeScope, inScope } from '../../access/scope';
+import { codeError, digest, SerialWrites } from '../../access/storage';
+import type { FileHandlerContext } from '../createFileHandler';
 import { redactedErrorMessage } from '../../security/redaction';
 import { diff } from '../diff';
 import type { FileTransferContext } from './transfer';
 import type { RemoteBaseline } from './remoteBaseline';
 import {
-  atomicWriteJson,
   ConflictRetentionPolicy,
   ConflictStateStatus,
   ConflictStateStore,
-  readJson,
   StoredConflictRecord,
-  workspaceBucketId,
 } from './conflictStateStore';
 import {
   clearConflictStateIsolation,
@@ -73,6 +68,7 @@ interface ConflictCandidate {
 }
 
 export interface ConflictRecord extends StoredConflictRecord {
+  targetId?: string;
   revision: number;
   reason: UploadConflictReason;
   workspaceRoot: string;
@@ -83,6 +79,7 @@ export interface ConflictRecord extends StoredConflictRecord {
   remote: ConflictFileMetadata;
   baseline: Pick<RemoteBaseline, 'mtime' | 'size'> | null;
   localSnapshot: string | null;
+  recoverySha256?: string;
   localSnapshotError?: string;
   candidate?: ConflictCandidate;
   staleReason?: string;
@@ -94,6 +91,10 @@ export interface ConflictSession {
   root: string;
   record: ConflictRecord;
   generation: number;
+  serviceId?: number;
+  projectGeneration?: number;
+  owner?: string;
+  accessId?: string;
 }
 
 export interface ConflictReportRef {
@@ -102,30 +103,80 @@ export interface ConflictReportRef {
   generation: number;
 }
 
-interface RequestEnvelope {
-  request: unknown;
-  requestId: string;
-  responseFile: string;
+export type ConflictRequest = { requestId: string; expectedRevision: number } & (
+  | { kind: 'submit_local'; expectedLocalSha256: string | null; content: string }
+  | { kind: 'acknowledge_local'; expectedLocalSha256: string }
+  | { kind: 'resolve'; action: 'upload' | 'cancel' }
+);
+
+export interface ConflictControl {
+  check(): void;
+  beforeSend(): Promise<void>;
+  confirmed(): Promise<void>;
+  refused(): Promise<void>;
 }
 
-const REQUEST_POLL_MS = 200;
-const resolvedSessions = new Set<string>();
+interface PendingConflict {
+  session: ConflictSession;
+  context?: FileTransferContext;
+  scope?: AccessScope;
+  queue: SerialWrites;
+  guard: () => void;
+  finish?: (decision: ConflictDecisionAction) => void;
+  release?: () => void;
+  changed: Set<() => void>;
+  cancelled?: boolean;
+}
+
 const activeQuickPicks = new Map<string, vscode.QuickPick<vscode.QuickPickItem>>();
-const liveConflictUi = new Map<string, { session: ConflictSession; context: FileTransferContext }>();
-const manualChoices = new Map<string, { action: ConflictDecisionAction; revision: number }>();
-let conflictSequence = 0;
+const live = new Map<string, PendingConflict>();
 let stateStore: ConflictStateStore | undefined;
 let bridgeGeneration = 0;
-let bridgeCapability = '';
-let bridgeWorkspaces: readonly string[] = [];
-const activeConflictPaths = new Set<string>();
+const activeConflictPaths = new Map<string, number>();
+const terminalRetentionMs = 10 * 60 * 1000;
 
 function now(): string {
   return new Date().toISOString();
 }
 
-function delay(milliseconds: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, milliseconds));
+function signalChange(id: string) {
+  const entry = live.get(id);
+  if (!entry) return;
+  for (const notify of [...entry.changed]) notify();
+}
+
+/** Only current-process records are capabilities for the live conflict flow.
+ * Private history remains available to the user after a restart. */
+export function currentConflicts(workspace: string): ConflictSession[] {
+  const sessions: ConflictSession[] = [];
+  for (const [id, entry] of live) {
+    const { session } = entry;
+    if (isTerminal(session.record.status) && Date.now() - Date.parse(session.record.updatedAt) >= terminalRetentionMs) {
+      live.delete(id);
+      continue;
+    }
+    if (pathKey(session.record.workspaceRoot) === pathKey(workspace)) sessions.push(session);
+  }
+  return sessions;
+}
+
+export function waitForConflictChange(
+  session: ConflictSession, revision: number, signal: AbortSignal, timeoutMs: number
+): Promise<void> {
+  const entry = live.get(session.record.id);
+  if (!entry || entry.session !== session || signal.aborted || session.record.revision !== revision ||
+      isTerminal(session.record.status) || timeoutMs <= 0) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      entry.changed.delete(finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    signal.addEventListener('abort', finish, { once: true });
+    entry.changed.add(finish);
+  });
 }
 
 function cleanError(error: unknown): string {
@@ -160,15 +211,15 @@ export function isConflictPathActive(file: string): boolean {
 }
 
 function holdConflictPath(file: string): void {
-  activeConflictPaths.add(pathKey(file));
+  const key = pathKey(file);
+  activeConflictPaths.set(key, (activeConflictPaths.get(key) || 0) + 1);
 }
 
 function releaseConflictPath(file: string): void {
-  activeConflictPaths.delete(pathKey(file));
-}
-
-function safeName(value: string): string {
-  return value.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 80) || 'file';
+  const key = pathKey(file);
+  const n = activeConflictPaths.get(key);
+  if (!n || n <= 1) activeConflictPaths.delete(key);
+  else activeConflictPaths.set(key, n - 1);
 }
 
 function requireStateStore(): ConflictStateStore {
@@ -180,8 +231,11 @@ function requireStateStore(): ConflictStateStore {
 
 async function writeConflictRecord(root: string, record: ConflictRecord): Promise<void> {
   await requireStateStore().writeRecord(root, record);
-  activityStore.registerConflict({ id: record.id, status: record.status, revision: record.revision,
-    reason: record.reason, staleReason: record.staleReason }, record.localFile, record.remoteFile, record.workspaceRoot);
+  signalChange(record.id);
+  try {
+    activityStore.registerConflict({ id: record.id, status: record.status, revision: record.revision,
+      reason: record.reason, staleReason: record.staleReason }, record.localFile, record.remoteFile, record.workspaceRoot);
+  } catch { logger.warn('Refresh Activity to inspect the saved conflict state.'); }
 }
 
 async function updateSession(
@@ -189,6 +243,7 @@ async function updateSession(
   status: ConflictStatus,
   changes: Partial<ConflictRecord> = {}
 ): Promise<void> {
+  if (session.generation !== bridgeGeneration) throw new Error('Conflict bridge session expired.');
   Object.assign(session.record, changes);
   session.record.status = status;
   session.record.updatedAt = now();
@@ -259,6 +314,7 @@ async function captureLocalRecovery(
     }
     await replaceSnapshot(temporary, permanent, directory);
     session.record.localSnapshot = permanent;
+    session.record.recoverySha256 = await hashFile(permanent);
     session.record.localSnapshotError = undefined;
   } catch (error) {
     store.releaseSnapshot(admission.reservation);
@@ -293,8 +349,6 @@ export async function initializeConflictBridge(
     now: options.now,
     processIsAlive: options.processIsAlive,
   });
-  bridgeWorkspaces = workspaces.map(workspace => path.resolve(workspace));
-  bridgeCapability = `${randomUUID()}${randomUUID()}`;
   activeConflictPaths.clear();
   configureConflictStateIsolation(stateStore.stateRoot, workspaces);
   try {
@@ -314,41 +368,27 @@ export async function disposeConflictBridge(): Promise<void> {
     quickPick.hide();
   }
   activeQuickPicks.clear();
-  resolvedSessions.clear();
-  liveConflictUi.clear();
-  manualChoices.clear();
+  for (const [id, entry] of live) {
+    entry.cancelled = true;
+    entry.release?.();
+    entry.finish?.('cancel');
+    signalChange(id);
+  }
+  live.clear();
   const store = stateStore;
   stateStore = undefined;
-  bridgeWorkspaces = [];
-  bridgeCapability = '';
   activeConflictPaths.clear();
   clearConflictStateIsolation();
   await store?.dispose();
 }
 
-export function getConflictMcpConfiguration(
-  extensionVersion: string,
-  workspaceNames: ReadonlyMap<string, string>
-): McpLaunchConfiguration {
-  const store = requireStateStore();
-  if (!bridgeCapability) {
-    throw new Error('Conflict MCP capability is unavailable.');
-  }
-  return {
-    version: 1,
-    extensionVersion,
-    stateRoot: store.stateRoot,
-    capability: bridgeCapability,
-    workspaces: bridgeWorkspaces.map(root => ({
-      bucket: workspaceBucketId(root),
-      root,
-      name: workspaceNames.get(pathKey(root)) || path.basename(root),
-    })),
-  };
-}
-
 export async function clearConflictState(workspaces: readonly string[]) {
-  return requireStateStore().clear(workspaces);
+  const result = await requireStateStore().clear(workspaces);
+  const roots = new Set(workspaces.map(pathKey));
+  for (const [id, { session }] of live) {
+    if (roots.has(pathKey(session.record.workspaceRoot)) && isTerminal(session.record.status)) live.delete(id);
+  }
+  return result;
 }
 
 export async function listConflictState(
@@ -363,8 +403,20 @@ export async function captureConflict(
   context: FileTransferContext,
   reason: UploadConflictReason,
   remote: Pick<FileStats, 'mtime' | 'size'>,
-  baseline?: RemoteBaseline
+  baseline?: RemoteBaseline,
+  handler?: FileHandlerContext
 ): Promise<ConflictSession> {
+  const scope = activeScope();
+  const service = handler?.fileService ?? scope?.service;
+  const config = handler?.config ?? service?.getConfig();
+  const access = service?.access;
+  const generation = bridgeGeneration;
+  const guard = () => {
+    if (generation !== bridgeGeneration || scope?.signal.aborted) throw codeError('session_revoked', 'The conflict session expired.');
+    scope?.check();
+    config?.assertCurrent?.();
+  };
+  guard();
   try {
     await requireSafeLocalPath(workspaceRoot, context.srcFsPath, { type: 'file' });
   } catch (error) {
@@ -375,7 +427,7 @@ export async function captureConflict(
   }
   const store = requireStateStore();
   const detectedAt = now();
-  const id = `${detectedAt.replace(/[:.]/g, '-')}-${process.pid}-${++conflictSequence}-${safeName(path.basename(context.srcFsPath))}`;
+  const id = randomUUID();
   const root = await store.prepareConflict(workspaceRoot, id);
   const directory = path.join(root, id);
   const extension = path.extname(context.srcFsPath) || '.bin';
@@ -390,6 +442,7 @@ export async function captureConflict(
     detectedAt,
     updatedAt: detectedAt,
     workspaceRoot: path.resolve(workspaceRoot),
+    targetId: config?.targetId,
     sessionId: store.sessionId,
     batchId,
     localFile: context.srcFsPath,
@@ -409,19 +462,51 @@ export async function captureConflict(
     },
     baseline: baseline ? { mtime: baseline.mtime, size: baseline.size } : null,
   };
-  const session = { root, record, generation: bridgeGeneration };
+  const session: ConflictSession = {
+    root, record, generation, serviceId: service?.id, projectGeneration: access?.generation,
+    owner: scope?.ai ? scope.owner || randomUUID() : undefined,
+    accessId: scope?.ai && access && 'sessionId' in access ? String(access.sessionId) : undefined,
+  };
+  guard();
   holdConflictPath(context.srcFsPath);
-  await writeConflictRecord(root, record);
-  await captureLocalRecovery(session, context.srcFsPath);
-  liveConflictUi.set(record.id, { session, context });
+  const entry: PendingConflict = {
+    session, context, scope, queue: new SerialWrites(), changed: new Set(), guard: () => {
+      guard();
+      if (entry.cancelled) throw codeError('cancelled', 'The original transfer was cancelled.');
+    },
+  };
+  live.set(record.id, entry);
+  try {
+    await writeConflictRecord(root, record);
+    await captureLocalRecovery(session, context.srcFsPath);
+    guard();
+    if (config?.assertCurrent) await inspectPath(context.targetFs, context.targetFsPath, FileType.File, guard);
+    await captureRemoteSnapshot(session, context);
+    guard();
+    return session;
+  } catch (error) {
+    if (live.get(id) === entry) {
+      signalChange(id);
+      live.delete(id);
+      releaseConflictPath(context.srcFsPath);
+      await updateSession(session, 'failed', { result: { failedAt: now(), error: 'Conflict capture failed.' } }).catch(() => undefined);
+    }
+    throw error;
+  }
+}
 
-  const admission = await store.reserveSnapshot(remote.size);
+async function captureRemoteSnapshot(session: ConflictSession, context: FileTransferContext): Promise<void> {
+  const store = requireStateStore();
+  const { root, record } = session;
+  const directory = path.dirname(record.reportFile);
+  const remoteSnapshot = record.remoteSnapshot!;
+  const admission = await store.reserveSnapshot(record.remote.size);
   if (!admission.allowed) {
     await updateSession(session, 'pending', {
       remoteSnapshot: null,
       snapshotError: admission.reason,
     });
-    return session;
+    return;
   }
   const temporarySnapshot = `${remoteSnapshot}.snapshot.tmp`;
   try {
@@ -452,7 +537,7 @@ export async function captureConflict(
         remoteSnapshot: null,
         snapshotError: finalized.reason,
       });
-      return session;
+      return;
     }
     await replaceSnapshot(temporarySnapshot, remoteSnapshot, directory);
     record.remote.sha256 = await hashFile(remoteSnapshot);
@@ -469,7 +554,6 @@ export async function captureConflict(
     );
   }
 
-  return session;
 }
 
 async function openNativeDiff(
@@ -614,6 +698,8 @@ export async function revalidateConflict(
   context: FileTransferContext,
   allowedLocalHash?: string
 ): Promise<{ valid: boolean; revision: number }> {
+  const guard = live.get(session.record.id)?.guard;
+  guard?.();
   let localStat: fs.Stats;
   try {
     localStat = (await requireSafeLocalPath(
@@ -636,7 +722,10 @@ export async function revalidateConflict(
   let remote: FileStats | undefined;
 
   try {
-    remote = await context.targetFs.lstat(context.targetFsPath);
+    if (session.record.targetId) {
+      remote = await inspectPath(context.targetFs, context.targetFsPath, FileType.File, guard);
+      if (!remote) remoteMissing = true;
+    } else remote = await context.targetFs.lstat(context.targetFsPath);
   } catch (error) {
     if (isNotFoundError(error)) {
       remoteMissing = true;
@@ -684,6 +773,7 @@ export async function revalidateConflict(
     remoteChanged = refreshed.changed;
     supersededSnapshot = refreshed.supersededSnapshot;
   }
+  guard?.();
 
   if (localChanged || remoteChanged) {
     session.record.revision += 1;
@@ -791,52 +881,35 @@ function showQuickPickOnce(
 }
 
 export async function showConflictActions(id: string): Promise<void> {
-  const live = liveConflictUi.get(id);
-  if (!live || isTerminal(live.session.record.status)) {
+  const entry = live.get(id);
+  // A palette command starts outside the originating upload's async scope.
+  // It can finish that decision while Finish and Switch rejects new work.
+  if (entry?.scope && !activeScope()) return inScope(entry.scope, () => showConflictActions(id));
+  if (!entry?.context || isTerminal(entry.session.record.status)) {
     const item = activityStore.conflictItem(id);
     if (item) await vscode.window.showInformationMessage(`Conflict ${item.conflict?.status || 'unavailable'}. This upload cannot be resumed; start a new transfer after reviewing the file.`);
     return;
   }
-  const { session, context } = live;
+  entry.guard();
+  const { session, context } = entry;
   const revision = session.record.revision;
   const choice = await showQuickPickOnce(session, context);
+  if (!choice || !entry.context || !['pending', 'reviewing'].includes(session.record.status)) return;
+  entry.guard();
   if (choice === 'open_diff') await openNativeDiff(session, context);
   else if (choice === 'troubleshoot') await vscode.commands.executeCommand(COMMAND_OPEN_TROUBLESHOOTING,
     session.record.reason === 'timestamp-unavailable' ? 'ftp-timestamps' : 'conflicts');
   else if (choice === 'copy_agent_prompt') {
     await vscode.env.clipboard.writeText(`Resolve SFTP/FTP upload conflict ${session.record.id}. Read both versions and the diff through the conflict MCP tools, preserve the remote changes and my intended local edits, submit the merged local content, and wait for terminal status uploaded. Refresh stale revisions before making a decision.`);
-  } else if (choice) manualChoices.set(id, { action: choice, revision });
-}
-
-async function pendingRequests(session: ConflictSession): Promise<RequestEnvelope[]> {
-  const requestsDirectory = path.join(path.dirname(session.record.reportFile), 'requests');
-  const responsesDirectory = path.join(path.dirname(session.record.reportFile), 'responses');
-  let entries: string[];
-  try {
-    entries = (await fs.promises.readdir(requestsDirectory))
-      .filter(entry => entry.endsWith('.json'))
-      .sort();
-  } catch (_error) {
-    return [];
+  } else if (choice) {
+    await entry.queue.run(async () => {
+      if (!entry.context) return;
+      entry.guard();
+      const decision = await acceptDecision(session, context, choice, 'cursor', revision);
+      if (decision.accepted) finishDecision(entry, choice);
+      else if (decision.stale) void vscode.window.showWarningMessage('The file changed. Review the current conflict before choosing again.');
+    });
   }
-
-  const pending: RequestEnvelope[] = [];
-  for (const entry of entries) {
-    const requestFile = path.join(requestsDirectory, entry);
-    const requestId = path.basename(entry, '.json');
-    const responseFile = path.join(responsesDirectory, `${requestId}.json`);
-    if (fs.existsSync(responseFile)) {
-      continue;
-    }
-    const stat = await fs.promises.lstat(requestFile).catch(() => undefined);
-    if (!stat?.isFile() || stat.size > MAX_CANDIDATE_BYTES * 2) {
-      pending.push({ request: undefined, requestId, responseFile });
-      continue;
-    }
-    const request = await readJson<unknown>(requestFile);
-    pending.push({ request, requestId, responseFile });
-  }
-  return pending;
 }
 
 function isDirtyDocument(file: string): boolean {
@@ -873,59 +946,46 @@ async function requireMutableLocalFile(
 }
 
 async function replaceLocalAtomically(
-  file: string,
-  content: string,
-  mode: number,
-  workspaceRoot: string
+  session: ConflictSession, bytes: Buffer, mode: number, control: ConflictControl
 ): Promise<void> {
-  const directory = path.dirname(file);
-  const temporary = path.join(directory, `.${path.basename(file)}.${randomUUID()}.tmp`);
-  const rollback = path.join(directory, `.${path.basename(file)}.${randomUUID()}.rollback`);
-  await Promise.all([
-    requireSafeLocalPath(workspaceRoot, file, { type: 'file' }),
-    requireSafeLocalPath(workspaceRoot, temporary, {
-      allowMissingLeaf: true,
-      type: 'file',
-    }),
-    requireSafeLocalPath(workspaceRoot, rollback, {
-      allowMissingLeaf: true,
-      type: 'file',
-    }),
-  ]);
-  await fs.promises.writeFile(temporary, content, {
-    encoding: 'utf8',
-    flag: 'wx',
-    mode: mode & 0o777,
-  });
-  await fs.promises.chmod(temporary, mode & 0o777);
-  let originalMoved = false;
+  const { localFile: file, workspaceRoot, local } = session.record;
+  const temporary = path.join(path.dirname(file), '.sftp-sync-' + randomUUID() + '.tmp');
+  await requireSafeLocalPath(workspaceRoot, temporary, { allowMissingLeaf: true, type: 'file' });
+  control.check();
+  const staged = await fs.promises.open(temporary, 'wx', 0o600);
+  let replaced = false;
   try {
-    await Promise.all([
-      requireSafeLocalPath(workspaceRoot, file, { type: 'file' }),
-      requireSafeLocalPath(workspaceRoot, temporary, { type: 'file' }),
-      requireSafeLocalPath(workspaceRoot, rollback, {
-        allowMissingLeaf: true,
-        type: 'file',
-      }),
-    ]);
-    await fs.promises.rename(file, rollback);
-    originalMoved = true;
-    await Promise.all([
-      requireSafeLocalPath(workspaceRoot, rollback, { type: 'file' }),
-      requireSafeLocalPath(workspaceRoot, temporary, { type: 'file' }),
-      requireSafeLocalPath(workspaceRoot, file, {
-        allowMissingLeaf: true,
-        type: 'file',
-      }),
-    ]);
-    await fs.promises.rename(temporary, file);
-    await fs.promises.rm(rollback, { force: true });
-  } catch (error) {
-    await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
-    if (originalMoved) {
-      await fs.promises.rename(rollback, file).catch(() => undefined);
+    try {
+      await staged.writeFile(bytes);
+      await staged.chmod(mode & 0o777);
+      await staged.sync();
+    } finally { await staged.close(); }
+    await commitDownload(file, temporary, async () => {
+      control.check();
+      await control.beforeSend();
+      try {
+        await requireMutableLocalFile(session);
+        await requireSafeLocalPath(workspaceRoot, temporary, { type: 'file' });
+        if (await hashFile(temporary) !== digest(bytes) || await hashFile(file) !== local.sha256) throw new Error('stale');
+        control.check();
+        if (isDirtyDocument(file)) throw new Error('dirty_buffer');
+        // One rename keeps the original in place on failure. Never move or
+        // unlink it first, including on Windows.
+        await fs.promises.rename(temporary, file);
+        replaced = true;
+      } catch (error) {
+        await control.refused();
+        throw error;
+      }
+    });
+    await control.confirmed();
+    control.check();
+  } finally {
+    if (!replaced) {
+      const current = await requireSafeLocalPath(workspaceRoot, temporary, { type: 'file', allowMissingLeaf: true })
+        .catch(() => undefined);
+      if (current) await fs.promises.unlink(temporary).catch(() => undefined);
     }
-    throw error;
   }
 }
 
@@ -939,6 +999,10 @@ async function requireRecoverySnapshot(session: ConflictSession): Promise<void> 
       session.record.localSnapshot,
       { type: 'file' }
     );
+    if (!session.record.recoverySha256 ||
+        await hashFile(session.record.localSnapshot) !== session.record.recoverySha256) {
+      throw new Error('recovery_unavailable');
+    }
   } catch (error) {
     if (error instanceof SafeLocalPathError) {
       throw bridgeError('recovery_unavailable', error);
@@ -950,13 +1014,14 @@ async function requireRecoverySnapshot(session: ConflictSession): Promise<void> 
 async function submitLocalCandidate(
   session: ConflictSession,
   context: FileTransferContext,
-  request: Extract<ConflictBridgeRequest, { kind: 'submit_local' }>
+  request: Extract<ConflictRequest, { kind: 'submit_local' }>,
+  control: ConflictControl
 ): Promise<void> {
   if (request.expectedRevision !== session.record.revision) {
     throw new Error('stale');
   }
-  const bytes = Buffer.byteLength(request.content, 'utf8');
-  if (bytes > MAX_CANDIDATE_BYTES || request.content.includes('\0')) {
+  let bytes = Buffer.from(request.content, 'utf8');
+  if (bytes.length > MAX_CANDIDATE_BYTES || request.content.includes('\0') || bytes.toString('utf8') !== request.content) {
     throw new Error('invalid_content');
   }
   const stat = await requireMutableLocalFile(session);
@@ -974,14 +1039,20 @@ async function submitLocalCandidate(
     throw new Error('recovery_unavailable');
   }
   await requireRecoverySnapshot(session);
-  suppressWatcherFor(session.record.localFile, 30_000);
+  // The text contract excludes the service BOM. Preserve it in the file
+  // and in the candidate hash, including on an empty replacement.
+  const header = Buffer.alloc(3);
+  const source = await fs.promises.open(session.record.localFile, 'r');
+  try { await source.read(header, 0, 3, 0); } finally { await source.close(); }
+  if (header.equals(Buffer.from([0xef, 0xbb, 0xbf])) && !request.content.startsWith('\ufeff')) {
+    bytes = Buffer.concat([header, bytes]);
+  }
+  if (bytes.length > MAX_CANDIDATE_BYTES) throw new Error('invalid_content');
+  control.check();
+  if (!(await revalidateConflict(session, context)).valid) throw new Error('stale');
+  control.check();
   try {
-    await replaceLocalAtomically(
-      session.record.localFile,
-      request.content,
-      stat.mode,
-      session.record.workspaceRoot
-    );
+    await replaceLocalAtomically(session, bytes, stat.mode, control);
   } catch (error) {
     if (error instanceof SafeLocalPathError) {
       throw bridgeError('unsupported_file', error);
@@ -990,6 +1061,10 @@ async function submitLocalCandidate(
   }
   const updated = await requireMutableLocalFile(session);
   const candidateHash = await hashFile(session.record.localFile);
+  if (candidateHash !== digest(bytes)) {
+    await revalidateConflict(session, context);
+    throw new Error('stale');
+  }
   session.record.revision += 1;
   session.record.local = {
     mtime: updated.mtimeMs,
@@ -1010,7 +1085,8 @@ async function submitLocalCandidate(
 async function acknowledgeLocalCandidate(
   session: ConflictSession,
   context: FileTransferContext,
-  request: Extract<ConflictBridgeRequest, { kind: 'acknowledge_local' }>
+  request: Extract<ConflictRequest, { kind: 'acknowledge_local' }>,
+  control: ConflictControl
 ): Promise<void> {
   if (request.expectedRevision !== session.record.revision) {
     throw new Error('stale');
@@ -1026,6 +1102,14 @@ async function acknowledgeLocalCandidate(
   if (!remoteValidation.valid) {
     throw new Error('stale');
   }
+  await requireMutableLocalFile(session);
+  if (await hashFile(session.record.localFile) !== hash) {
+    await revalidateConflict(session, context);
+    throw new Error('stale');
+  }
+  control.check();
+  await control.beforeSend();
+  control.check();
   session.record.revision += 1;
   session.record.local = {
     mtime: stat.mtimeMs,
@@ -1041,22 +1125,7 @@ async function acknowledgeLocalCandidate(
   context.sourceMtime = stat.mtimeMs;
   context.sourceSize = stat.size;
   await updateSession(session, 'pending');
-}
-
-async function respond(
-  envelope: RequestEnvelope,
-  session: ConflictSession,
-  result: Record<string, unknown>
-): Promise<void> {
-  await atomicWriteJson(envelope.responseFile, {
-    version: CONFLICT_PROTOCOL_VERSION,
-    requestId: envelope.requestId,
-    conflictId: session.record.id,
-    revision: session.record.revision,
-    status: session.record.status,
-    respondedAt: now(),
-    ...result,
-  });
+  await control.confirmed();
 }
 
 async function acceptDecision(
@@ -1065,290 +1134,197 @@ async function acceptDecision(
   action: ConflictDecisionAction,
   source: ConflictDecisionSource,
   expectedRevision: number,
-  requestId?: string
+  requestId?: string,
+  control?: ConflictControl
 ): Promise<{ accepted: boolean; stale: boolean; error?: string }> {
-  if (isTerminal(session.record.status) || session.record.status === 'uploading') {
+  if (!['pending', 'reviewing'].includes(session.record.status)) {
     return { accepted: false, stale: false, error: 'already_resolved' };
   }
-  if (expectedRevision !== session.record.revision) {
-    return { accepted: false, stale: true };
-  }
-
-  if (
-    source === 'mcp' &&
-    action !== 'cancel' &&
-    !session.record.candidate
-  ) {
-    return { accepted: false, stale: false, error: 'candidate_required' };
-  }
-
+  if (expectedRevision !== session.record.revision) return { accepted: false, stale: true };
   if (action !== 'cancel') {
+    if (source === 'mcp' && !session.record.candidate) {
+      return { accepted: false, stale: false, error: 'candidate_required' };
+    }
+    await requireMutableLocalFile(session);
     const validation = await revalidateConflict(session, context);
-    if (!validation.valid) {
+    if (!validation.valid ||
+        (source === 'mcp' && session.record.candidate?.sha256 !== session.record.local.sha256)) {
       return { accepted: false, stale: true };
     }
-    if (
-      source === 'mcp' &&
-      session.record.candidate?.sha256 !== session.record.local.sha256
-    ) {
-      return { accepted: false, stale: true };
+    if (!session.record.remote.sha256 || !session.record.local.sha256) {
+      return { accepted: false, stale: false, error: 'snapshot_unavailable' };
     }
   }
-
+  live.get(session.record.id)?.guard();
+  control?.check();
+  await control?.beforeSend();
+  control?.check();
   const acceptedAt = now();
-  const decision: ConflictDecision = {
-    requestId,
-    action,
-    source,
-    requestedAt: acceptedAt,
-    acceptedAt,
-  };
-  if (action === 'cancel') {
-    await updateSession(session, 'cancelled', {
-      decision,
-      result: { cancelledAt: acceptedAt },
-    });
-    releaseConflictPath(session.record.localFile);
-  } else {
-    await updateSession(session, 'resolving', { decision });
+  const decision: ConflictDecision = { requestId, action, source, requestedAt: acceptedAt, acceptedAt };
+  const previous = { ...session.record };
+  try {
+    if (action === 'cancel') {
+      await updateSession(session, 'cancelled', { decision, result: { cancelledAt: acceptedAt } });
+    } else {
+      await updateSession(session, 'resolving', { decision });
+    }
+  } catch (error) {
+    session.record = previous;
+    await control?.refused();
+    throw error;
   }
   return { accepted: true, stale: false };
 }
 
-function closeManualUi(session: ConflictSession): void {
-  resolvedSessions.add(session.record.id);
+function finishDecision(entry: PendingConflict, decision: ConflictDecisionAction): void {
+  const { session } = entry;
   activeQuickPicks.get(session.record.id)?.hide();
-  liveConflictUi.delete(session.record.id);
-  manualChoices.delete(session.record.id);
+  entry.release?.();
+  entry.release = undefined;
+  entry.context = undefined;
+  entry.scope = undefined;
+  if (decision === 'cancel') releaseConflictPath(session.record.localFile);
+  entry.finish?.(decision);
+  entry.finish = undefined;
+  entry.guard = () => { throw codeError('already_resolved', 'This conflict already has a decision.'); };
+  signalChange(session.record.id);
+}
+
+const messages: Record<string, string> = {
+  already_resolved: 'Another decision already won this conflict.',
+  stale: 'The file or revision changed. Read the current conflict and both versions again.',
+  dirty_buffer: 'Save or revert the unsaved editor buffer first.',
+  unsupported_file: 'Only regular files without symbolic links are supported.',
+  invalid_content: 'Use representable text within the candidate byte limit.',
+  recovery_unavailable: 'A required local recovery snapshot could not be verified.',
+  snapshot_unavailable: 'The remote version could not be verified.',
+  candidate_required: 'Submit or acknowledge merged content before requesting upload.',
+  write_failed: 'The local change could not be confirmed. Compare the saved bytes before proceeding.',
+  terminal_or_resolving: 'This conflict is already being resolved.',
+};
+
+/** The only programmatic decision path. Nothing is written to a request queue.
+ * A caller rechecks its authenticated exchange while waiting behind a UI choice. */
+export async function applyConflictRequest(
+  session: ConflictSession, request: ConflictRequest, control: ConflictControl
+) {
+  const entry = live.get(session.record.id);
+  const response = (error?: string) => ({
+    version: CONFLICT_PROTOCOL_VERSION, requestId: request.requestId, conflictId: session.record.id,
+    revision: session.record.revision, status: session.record.status, respondedAt: now(),
+    accepted: !error,
+    ...(error ? { error, message: messages[error], stale: error === 'stale' } : {}),
+    ...(!error && request.kind !== 'resolve' ? { candidateSha256: session.record.candidate?.sha256 } : {}),
+  });
+  control.check();
+  if (!entry || entry.session !== session || session.generation !== bridgeGeneration) return response('already_resolved');
+  return entry.queue.run(async () => {
+    control.check();
+    const context = entry.context;
+    if (!context || !['pending', 'reviewing'].includes(session.record.status)) return response('already_resolved');
+    if (request.expectedRevision !== session.record.revision) return response('stale');
+    const guarded: ConflictControl = {
+      check: () => { entry.guard(); control.check(); },
+      beforeSend: () => control.beforeSend(),
+      confirmed: () => control.confirmed(),
+      refused: () => control.refused(),
+    };
+    try {
+      guarded.check();
+      if (request.kind === 'resolve') {
+        const action = request.action === 'upload' ? 'overwrite' : 'cancel';
+        const result = await acceptDecision(session, context, action, 'mcp', request.expectedRevision, request.requestId, guarded);
+        if (!result.accepted) return response(result.stale ? 'stale' : result.error || 'already_resolved');
+        const reply = response();
+        finishDecision(entry, action);
+        await control.confirmed();
+        return reply;
+      }
+      if (request.kind === 'submit_local') await submitLocalCandidate(session, context, request, guarded);
+      else await acknowledgeLocalCandidate(session, context, request, guarded);
+      guarded.check();
+      return response();
+    } catch (error) {
+      control.check();
+      if (error?.code === 'session_revoked' || error?.code === 'cancelled') throw error;
+      const code = error instanceof Error && Object.prototype.hasOwnProperty.call(messages, error.message)
+        ? error.message : 'write_failed';
+      return response(code);
+    }
+  });
 }
 
 export async function waitForConflictDecision(
-  session: ConflictSession,
-  context: FileTransferContext
+  session: ConflictSession, _context: FileTransferContext
 ): Promise<ConflictDecisionAction> {
-  if (session.generation !== bridgeGeneration) {
-    return 'cancel';
-  }
-  const activity = currentActivity();
-
-  for (;;) {
-    if (session.generation !== bridgeGeneration) {
-      return 'cancel';
-    }
-    if (activity?.group?.cancelRequested) {
-      await acceptDecision(session, context, 'cancel', 'cursor', session.record.revision);
-      closeManualUi(session);
-      return 'cancel';
-    }
-    const manual = manualChoices.get(session.record.id);
-    if (manual) {
-      const decision = manual.action;
-      manualChoices.delete(session.record.id);
-      const accepted = await acceptDecision(
-        session,
-        context,
-        decision,
-        'cursor',
-        manual.revision
-      );
-      if (accepted.accepted) {
-        closeManualUi(session);
-        const superseded = await pendingRequests(session);
-        await Promise.all(
-          superseded.map(envelope =>
-            respond(envelope, session, {
-              accepted: false,
-              error: 'already_resolved',
-              decision: session.record.decision,
-            })
-          )
-        );
-        if (decision === 'cancel' && activity?.group) activityStore.cancel(activity.group.id);
-        return decision;
-      }
-    }
-
-    const requests = await pendingRequests(session);
-    if (session.generation !== bridgeGeneration) {
-      return 'cancel';
-    }
-    for (const envelope of requests) {
-      const parsed = conflictBridgeRequestSchema.safeParse(envelope.request);
-      if (!parsed.success || parsed.data.requestId !== envelope.requestId) {
-        await respond(envelope, session, {
-          accepted: false,
-          error: 'invalid_request',
-          message: 'The request did not match the conflict bridge contract.',
-        });
-        continue;
-      }
-      const request = parsed.data;
-      if (request.capability !== bridgeCapability) {
-        await respond(envelope, session, {
-          accepted: false,
-          error: 'unauthorized',
-          message: 'The request capability is invalid or expired.',
-        });
-        continue;
-      }
-      if (request.expectedRevision !== session.record.revision) {
-        await respond(envelope, session, { accepted: false, stale: true });
-        continue;
-      }
-
-      if (request.kind === 'submit_local' || request.kind === 'acknowledge_local') {
-        try {
-          if (request.kind === 'submit_local') {
-            await submitLocalCandidate(session, context, request);
-          } else {
-            await acknowledgeLocalCandidate(session, context, request);
-          }
-          await respond(envelope, session, {
-            accepted: true,
-            candidateSha256: session.record.candidate?.sha256,
-          });
-        } catch (error) {
-          const detail = cleanError(error);
-          const knownErrors = new Set([
-            'stale',
-            'dirty_buffer',
-            'unsupported_file',
-            'invalid_content',
-            'recovery_unavailable',
-            'terminal_or_resolving',
-          ]);
-          const code = knownErrors.has(detail) ? detail : 'write_failed';
-          if (code === 'write_failed') {
-            logger.warn(
-              `Could not prepare local conflict candidate for ${path.basename(
-                session.record.localFile
-              )}: ${detail}`
-            );
-          }
-          await respond(envelope, session, {
-            accepted: false,
-            stale: code === 'stale',
-            error: code,
-            message:
-              code === 'dirty_buffer'
-                ? 'Save or revert the dirty editor buffer before preparing a candidate.'
-                : code === 'recovery_unavailable'
-                  ? 'A required local recovery snapshot could not be retained within the conflict-state limits.'
-                  : code === 'write_failed'
-                    ? 'The extension could not atomically replace the local file; the original file was restored.'
-                  : undefined,
-          });
-        }
-        continue;
-      }
-
-      const accepted = await acceptDecision(
-        session,
-        context,
-        request.action === 'upload' ? 'overwrite' : 'cancel',
-        'mcp',
-        request.expectedRevision,
-        envelope.requestId
-      );
-      if (!accepted.accepted) {
-        await respond(envelope, session, {
-          accepted: false,
-          stale: accepted.stale,
-          error: accepted.error,
-          message:
-            accepted.error === 'candidate_required'
-              ? 'Submit or acknowledge resolved local content before requesting upload.'
-              : undefined,
-        });
-        continue;
-      }
-
-      closeManualUi(session);
-      await respond(envelope, session, { accepted: true });
-      const superseded = (await pendingRequests(session)).filter(
-        item => item.requestId !== envelope.requestId
-      );
-      await Promise.all(
-        superseded.map(item =>
-          respond(item, session, {
-            accepted: false,
-            error: 'already_resolved',
-            message: 'Another manual or agent decision already won this conflict.',
-          })
-        )
-      );
-      if (request.action === 'cancel' && activity?.group) activityStore.cancel(activity.group.id);
-      return request.action === 'upload' ? 'overwrite' : 'cancel';
-    }
-
-    await delay(REQUEST_POLL_MS);
-  }
+  const entry = live.get(session.record.id);
+  if (!entry || entry.session !== session || session.generation !== bridgeGeneration) return 'cancel';
+  if (session.record.decision) return session.record.decision.action;
+  const group = currentActivity()?.group;
+  const signal = activeScope()?.signal;
+  return new Promise<ConflictDecisionAction>(resolve => {
+    const cancel = () => {
+      if (!entry.context || entry.cancelled) return;
+      entry.cancelled = true;
+      void entry.queue.run(async () => {
+        if (!entry.context || session.generation !== bridgeGeneration) return;
+        try { await updateSession(session, 'cancelled', { result: { cancelledAt: now() } }); }
+        catch { logger.warn('The cancelled upload requires a history check.'); }
+        finishDecision(entry, 'cancel');
+      });
+    };
+    entry.finish = decision => {
+      if (decision === 'cancel' && group && !group.cancelRequested) activityStore.cancel(group.id);
+      resolve(decision);
+    };
+    entry.release = () => {
+      group?.cancellations.delete(cancel);
+      signal?.removeEventListener('abort', cancel);
+    };
+    group?.cancellations.add(cancel);
+    signal?.addEventListener('abort', cancel, { once: true });
+    if (group?.cancelRequested || signal?.aborted) cancel();
+  });
 }
 
 export async function acceptBatchOverwrite(
-  session: ConflictSession,
-  context: FileTransferContext
+  session: ConflictSession, context: FileTransferContext
 ): Promise<boolean> {
-  const validation = await revalidateConflict(session, context);
-  if (!validation.valid) {
-    return false;
-  }
-  const acceptedAt = now();
-  await updateSession(session, 'resolving', {
-    decision: {
-      action: 'overwrite_all',
-      source: 'batch',
-      requestedAt: acceptedAt,
-      acceptedAt,
-    },
+  const entry = live.get(session.record.id);
+  if (!entry || entry.session !== session) return false;
+  return entry.queue.run(async () => {
+    const accepted = await acceptDecision(session, context, 'overwrite_all', 'batch', session.record.revision);
+    if (accepted.accepted) finishDecision(entry, 'overwrite_all');
+    return accepted.accepted;
   });
-  return true;
 }
 
 export async function markConflictUploading(session: ConflictSession): Promise<ConflictReportRef> {
-  if (session.generation !== bridgeGeneration || !stateStore) {
+  const entry = live.get(session.record.id);
+  if (!entry || entry.session !== session || session.generation !== bridgeGeneration || !stateStore) {
     throw new Error('Conflict bridge session expired.');
   }
-  const store = stateStore;
   await updateSession(session, 'uploading');
-  if (session.generation !== bridgeGeneration || stateStore !== store) {
-    throw new Error('Conflict bridge session expired.');
-  }
-  return {
-    root: session.root,
-    id: session.record.id,
-    generation: session.generation,
-  };
+  if (session.generation !== bridgeGeneration || !stateStore) throw new Error('Conflict bridge session expired.');
+  if (entry.context) finishDecision(entry, 'overwrite');
+  return { root: session.root, id: session.record.id, generation: session.generation };
 }
 
 async function updateConflictByReference(
-  reference: ConflictReportRef,
-  status: ConflictStatus,
-  changes: Partial<ConflictRecord>
+  reference: ConflictReportRef, status: ConflictStatus, changes: Partial<ConflictRecord>
 ): Promise<void> {
-  if (reference.generation !== bridgeGeneration || !stateStore) {
-    return;
-  }
-  const store = stateStore;
-  const record = await store.readRecord<ConflictRecord>(
-    reference.root,
-    reference.id
-  );
-  if (
-    !record ||
-    reference.generation !== bridgeGeneration ||
-    stateStore !== store
-  ) {
-    return;
-  }
-  const session = {
-    root: reference.root,
-    record,
-    generation: reference.generation,
-  };
-  await updateSession(session, status, changes);
-  if (isTerminal(status)) {
-    releaseConflictPath(record.localFile);
+  const entry = live.get(reference.id);
+  if (!entry || reference.generation !== bridgeGeneration || entry.session.root !== reference.root ||
+      isTerminal(entry.session.record.status)) return;
+  try { await updateSession(entry.session, status, changes); }
+  finally {
+    if (isTerminal(status) && reference.generation === bridgeGeneration) {
+      releaseConflictPath(entry.session.record.localFile);
+      signalChange(reference.id);
+      const old = [...live.values()].filter(row => isTerminal(row.session.record.status));
+      const limit = stateStore?.policy.maxInactivePerWorkspace ?? 250;
+      for (const expired of old.slice(0, Math.max(0, old.length - limit))) live.delete(expired.session.record.id);
+    }
   }
 }
 
