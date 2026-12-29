@@ -1,0 +1,267 @@
+'use strict';
+// A separate real SDK process per exchange. Only editor input, confirmation
+// and private secret lookups are controlled by this fixture.
+const path = require('node:path');
+const os = require('node:os');
+const fs = require('node:fs/promises');
+const {randomUUID}=require('node:crypto');
+const {Client}=require('@modelcontextprotocol/sdk/client/index.js');
+const {StdioClientTransport}=require('@modelcontextprotocol/sdk/client/stdio.js');
+jest.mock('vscode',()=>{
+  const gui=require('./remoteTransfers.fixture').makeUi();
+  const base=require('../fixtures/liveConflict').editor();
+  return {...base,...gui,workspace:base.workspace,window:{...base.window,...gui.window}};
+});
+jest.mock('../../src/mcp/approval',()=>({askApproval:jest.fn()}));
+jest.mock('../../src/core/remote-client/hostKeyStore',()=>({
+  checkHostKey:async(host,port,fp)=>require('./managedSshLab').loadLab().auth.verifyHostKey(fp,host,port),
+}));
+const {loadLab}=require('./managedSshLab');
+const {serve}=require('../fixtures/mcpHost');
+const {MCP_CONFIG_ENV}=require('../../src/mcp/conflictContract');
+const {askApproval}=require('../../src/mcp/approval');
+const {OperationError}=require('../../src/mcp/operationContext');
+const {databaseSecret}=require('../../src/mysql/settings');
+const {MysqlAdapter}=require('../../src/mysql/adapter');
+const {reserveCursor}=require('../../src/access/cursors');
+const FileService=require('../../src/core/fileService').default;
+
+const suite=process.env.SFTP_SYNC_TEST_LAB ? describe : describe.skip;
+suite('MySQL with two MCP clients and a real SSH route',()=>{
+  let lab,root,bridge,adapter,p,one,two,base,context,db,disabled,second;
+  const clients=new Set();
+  const passwords=new Map();
+  async function connect(){
+    const transport=new StdioClientTransport({
+      command:process.execPath,args:[process.env.SFTP_TEST_SERVER || path.resolve(__dirname,'../../dist/mcp-server.js')],
+      env:{[MCP_CONFIG_ENV]:JSON.stringify(bridge.ipc.builtin),HOME:root,USERPROFILE:root,SSH_AUTH_SOCK:'',SSH_AGENT_PID:''},
+      stderr:'pipe',
+    });
+    const client=new Client({name:'database-qa',version:'1'});
+    clients.add(client);
+    await client.connect(transport);
+    async function call(name,input={}){
+      const response=await client.callTool({name,arguments:input});
+      const data=response.structuredContent;
+      const text=JSON.parse(response.content[0].text);
+      expect(text.ok).toBe(data.ok);
+      expect(text.operationId).toBe(data.operationId);
+      expect(text.terminal).toBe(data.terminal);
+      expect(response.isError===true).toBe(data.ok===false&&data.terminal!==false);
+      return data;
+    }
+    call.close=async()=>{await client.close();clients.delete(client);};
+    return call;
+  }
+  function binding(alias,role='writer',policy='fullAccess'){
+    const settings=lab.db(role);
+    const record={alias,databaseId:randomUUID(),username:settings.user,host:settings.host,port:settings.port,
+      tls:true,caPath:lab.file('ssh/ca.pem'),schema:settings.database,policy};
+    passwords.set(databaseSecret(p,record),settings.password);
+    return record;
+  }
+  const query=(target,sql,extra={})=>target('db_query',{...context,databaseId:db.databaseId,requestId:randomUUID(),sql,...extra});
+  const transaction=(target,action,transactionId,extra={})=>target('db_transaction',{
+    ...context,databaseId:db.databaseId,requestId:randomUUID(),action,transactionId,...extra,
+  });
+  const control=(target,operationId,extra={},command='db_wait')=>target(command,{...context,operationId,timeoutSeconds:10,
+    ...(command==='db_cancel'?{timeoutSeconds:undefined}:{}),...extra});
+  async function ready(){
+    await p.explicit('ssh');
+    context={...base,sessionId:(await one('get_capabilities',base)).sessionId};
+    expect(context.sessionId).toBeTruthy();
+  }
+  async function close(){
+    await Promise.allSettled(Array.from(clients,client=>client.close()));
+    clients.clear();
+    await bridge?.dispose();
+    adapter?.dispose();
+    passwords.clear();
+    if(root && path.dirname(root)===os.tmpdir() && path.basename(root).startsWith('managed-db-')) {
+      await fs.rm(root,{recursive:true,force:true});
+    }
+  }
+  beforeEach(async()=>{
+    askApproval.mockReset();
+    lab=loadLab();
+    root=await fs.mkdtemp(path.join(os.tmpdir(),'managed-db-'));
+    const workspace=path.join(root,'workspace');
+    await fs.mkdir(workspace);
+    const config={...lab.ssh('noCli'),protocol:'sftp',remotePath:lab.cwd,profiles:{PROD:{remotePath:'/home/lab/prod/public'}}};
+    const service=new FileService(workspace,workspace,config);
+    adapter=new MysqlAdapter();
+    bridge=await serve({service,storage:path.join(root,'storage'),handlers:{database:adapter},legacy:false,remote:true});
+    p=bridge.project;
+    p.secretStorage.get=async key=>passwords.get(key);
+    db=binding('Catalog');
+    disabled=binding('Hidden','writer','disabled');
+    second=binding('Reports','reader','readOnly');
+    p.policy.databases=[db,disabled,second];
+    p.policy.aiAccess='onConnect';
+    one=await connect();
+    two=await connect();
+    base={workspace:bridge.bucket,connectionId:p.connectionId};
+    context={...base,sessionId:p.sessionId};
+  },30000);
+  afterEach(close,20000);
+
+  test('T31 T32 T39 no auto-login, no SFTP, no CLI or tunnel, separate alias and database permissions',async()=>{
+    expect((await query(one,'SELECT 42')).error.code).toBe('session_required');
+    expect(p.sshConnected).toBe(false);
+    await ready();
+    const access=(await one('get_capabilities',base));
+    expect(access).toMatchObject({files:[],sshCommands:'disabled'});
+    const forward=jest.spyOn(p.sshClient,'forward');
+    const list=await one('db_list',context);
+    expect(list.databases.map(d=>d.alias)).toEqual(['Catalog','Reports']);
+    expect(JSON.stringify(list)).not.toContain('mysql.test');
+    expect(JSON.stringify(list)).not.toContain('synclab');
+    expect((await query(one,'SELECT 1',{databaseId:disabled.databaseId})).error.code).toBe('db_disabled');
+    expect((await query(one,'SELECT 1',{host:'127.0.0.1'})).error.code).toBe('invalid_request');
+    expect((await query(one,'SELECT 1',{username:'someone'})).error.code).toBe('invalid_request');
+    expect(forward).not.toHaveBeenCalled();
+    const result=await query(one,'SELECT 42');
+    expect(result).toMatchObject({ok:true,status:'completed',result:{transactionState:'none',rowCount:1}});
+    expect(Number(result.result.rows[0][0])).toBe(42);
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect(p.sshClient.hasSftp).toBeFalsy();
+    expect(p.terminals.size).toBe(0);
+    expect((await query(two,'SELECT 7',{databaseId:second.databaseId})).ok).toBe(true);
+    expect(askApproval).not.toHaveBeenCalled();
+  },20000);
+
+  test('T14 T29 T34 T54 same execution, owned continuations, parameter binding and no session carryover',async()=>{
+    await ready();
+    const send=jest.spyOn(adapter,'execute');
+    const requestId=randomUUID();
+    const sql='WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<116) SELECT n, ? as title FROM seq ORDER BY n';
+    const arg={values:['first; second'],requestId};
+    const [left,right]=await Promise.all([query(one,sql,arg),query(one,sql,{...arg,timeoutSeconds:7})]);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(left).toMatchObject({ok:true,result:{rowCount:50,transactionState:'none'}});
+    expect(right.operationId).toBe(left.operationId);
+    expect(right.result.cursor).toBe(left.result.cursor);
+    expect(left.result.rows[0][1]).toBe('first; second');
+    const {operationId,result:{cursor}}=left;
+    expect((await query(two,sql,arg)).error.code).toBe('not_owned');
+    expect((await query(one,'SELECT 3',{requestId})).error.code).toBe('request_mismatch');
+    expect((await control(two,operationId,{cursor})).error.code).toBe('not_owned');
+    expect((await control(one,operationId,{cursor:randomUUID()})).error.code).toBe('cursor_expired');
+    const next=await control(one,operationId,{cursor});
+    expect(next.result.rowCount).toBe(50);
+    expect(next.operationId).toBe(operationId);
+    expect(Number(next.result.rows[0][0])).toBe(51);
+    expect((await control(one,operationId,{cursor})).error.code).toBe('cursor_expired');
+    const last=await control(one,operationId,{cursor:next.result.cursor});
+    expect(last.result.rowCount).toBe(16);
+    expect(last.result.cursor).toBeFalsy();
+    expect(Number(last.result.rows.at(-1)[0])).toBe(116);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await query(one,'SET @ssa_client = 701')).ok).toBe(true);
+    for(const client of [one,two])expect((await query(client,'SELECT @ssa_client')).result.rows).toEqual([[null]]);
+  },20000);
+
+  test('T14 T34 an interactive transaction can only be used by its initiating exchange',async()=>{
+    await ready();
+    const first=await transaction(one,'begin');
+    expect(first).toMatchObject({ok:true,result:{transactionState:'active'}});
+    const {transactionId}=first.result;
+    expect(transactionId).toBeTruthy();
+    const assigned=await query(one,'SET @ssa_client=5',{transactionId});
+    expect(assigned).toMatchObject({ok:true,result:{transactionState:'active',transactionId}});
+    expect((await query(two,'SELECT @ssa_client',{transactionId})).ok).toBe(false);
+    expect((await transaction(two,'commit',transactionId)).ok).toBe(false);
+    expect((await query(two,'SELECT @ssa_client')).result.rows).toEqual([[null]]);
+    const state=await query(one,'SELECT @ssa_client',{transactionId});
+    expect(Number(state.result.rows[0][0])).toBe(5);
+    const end=await transaction(one,'rollback',transactionId);
+    expect(end).toMatchObject({ok:true,result:{transactionState:'rolledBack'}});
+    expect((await transaction(one,'commit',transactionId)).ok).toBe(false);
+    const another=await transaction(one,'begin');
+    expect(another.result.transactionId).not.toBe(transactionId);
+    await one.close();
+    one=await connect();
+    expect((await transaction(one,'commit',another.result.transactionId)).ok).toBe(false);
+    expect((await control(one,another.operationId)).ok).toBe(false);
+    expect((await query(one,'SELECT @ssa_client')).result.rows).toEqual([[null]]);
+  },25000);
+
+  test('T33 T34 only approvals start an operation, never page reads, waits, retries or cancellation',async()=>{
+    await ready();
+    db.policy='askEveryTime';
+    const forward=jest.spyOn(p.sshClient,'forward');
+    const pending=[];
+    askApproval.mockImplementation((_project,_title,_details,signal)=>new Promise((resolve,reject)=>{
+      pending.push({resolve,reject});
+      signal.addEventListener('abort',()=>reject(new OperationError('cancelled','Cancelled.','cancelled')),{once:true});
+    }));
+    const sql='SELECT 19 AS n';
+    const requestId=randomUUID();
+    const received=await query(one,sql,{requestId});
+    expect(received).toMatchObject({status:'awaitingApproval',terminal:false});
+    expect((await query(one,sql,{requestId})).operationId).toBe(received.operationId);
+    expect(forward).not.toHaveBeenCalled();
+    expect(askApproval).toHaveBeenCalledTimes(1);
+    expect((await control(two,received.operationId,{},'db_cancel')).error.code).toBe('not_owned');
+    pending.shift().resolve();
+    expect((await control(one,received.operationId)).ok).toBe(true);
+    const begin=await transaction(one,'begin');
+    expect(begin.status).toBe('awaitingApproval');
+    pending.shift().resolve();
+    const tx=await control(one,begin.operationId);
+    expect(tx.result.transactionState).toBe('active');
+    const txCall=await query(one,'SELECT 3',{transactionId:tx.result.transactionId});
+    expect(txCall.status).toBe('awaitingApproval');
+    pending.shift().reject(new OperationError('approval_rejected','Refused.','denied'));
+    expect((await control(one,txCall.operationId)).status).toBe('denied');
+    const stop=await query(one,'SELECT 47');
+    expect(stop.status).toBe('awaitingApproval');
+    const ack=await control(one,stop.operationId,{},'db_cancel');
+    expect(ack.terminal).toBe(false);
+    expect((await control(one,stop.operationId)).ok).toBe(false);
+    expect(askApproval).toHaveBeenCalledTimes(4);
+  },20000);
+
+  test('T14 T34 T41 explicit rollback drains a pending switch and no new operation reaches the next profile',async()=>{
+    await ready();
+    const begin=await transaction(one,'begin');
+    expect(begin.result.transactionState).toBe('active');
+    const prior=p.sessionId;
+    p.service.reloadWatcher=jest.fn();
+    const change=p.switchProfile('PROD',true);
+    try {
+      expect(p.finishing).toBe(true);
+      expect((await query(one,'SELECT 2')).error.code).toBe('switch_pending');
+      expect(p.sessionId).toBe(prior);
+      const ack=await transaction(one,'rollback',begin.result.transactionId);
+      // The switch can invalidate the final delivery, but never the confirmation in Activity.
+      if(!ack.ok) expect(ack.error.code).toBe('session_revoked');
+      expect(await change).toBe(true);
+      expect(p.profile).toBe('PROD');
+      expect(p.journal.entries().find(row=>row.action==='db_transaction' && row.operationId!==begin.operationId)?.status).toBe('completed');
+      expect(p.sshConnected).toBe(false);
+      expect((await query(two,'SELECT 4')).error.code).toBe('session_revoked');
+    } finally {p.cancelSwitch();}
+  },20000);
+
+  test('T33 T54 cursor exhaustion and service revocation cannot cause a second SQL execution',async()=>{
+    await ready();
+    const send=jest.spyOn(adapter,'execute');
+    const sql='WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<80) SELECT n FROM seq ORDER BY n';
+    const claims=Array.from({length:128},()=>reserveCursor());
+    try {
+      const truncated=await query(one,sql);
+      expect(truncated).toMatchObject({ok:true,result:{truncated:true,reason:'cursor_limit',cursor:null}});
+    } finally {claims.forEach(release=>release());}
+    const result=await query(one,sql);
+    const {operationId,result:{cursor}}=result;
+    const retained=await query(one,'SELECT 4',{databaseId:second.databaseId});
+    await p.changePolicy({...p.policy,databases:[{...db,policy:'disabled'},second,disabled]});
+    expect((await control(one,operationId,{cursor})).ok).toBe(false);
+    expect((await control(one,retained.operationId)).ok).toBe(true);
+    await p.revoke();
+    expect((await control(one,retained.operationId)).error.code).toBe('session_revoked');
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(p.sshConnected).toBe(true);
+  },20000);
+});

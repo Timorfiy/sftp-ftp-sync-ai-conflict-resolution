@@ -25,6 +25,7 @@ export interface TraceTarget {
 export interface Entry extends TraceTarget {
   operationId: string;
   requestId?: string;
+  batchId?: string;
   source: Source;
   action: string;
   time: number;
@@ -83,6 +84,7 @@ export class Journal {
           : entry.items.some(item => item.state === 'conflict') ? 'conflict'
             : confirmed > 0 ? (confirmed === entry.items.length ? 'completed' : 'partial') : 'cancelled';
         entry.ended = Date.now();
+        delete entry.phase;
         await writePrivate(this.file(id), entry);
       }
       this.data.set(id, entry);

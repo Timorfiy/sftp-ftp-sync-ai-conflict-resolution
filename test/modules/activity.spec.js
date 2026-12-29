@@ -30,6 +30,27 @@ describe('Activity operation model', () => {
     expect(completed).toHaveLength(1); expect(activityCounts(group)).toMatchObject({ total: 2, uploaded: 2, issues: 0 });
     unsubscribe();
   });
+  test('Clear Completed removes only the chosen connection from a multi-site invocation', async () => {
+    const dev = { ...connection('dev'), connectionId:'first' };
+    const prod = { ...connection('prod'), connectionId:'second' };
+    const batches = [];
+    await withActivityInvocation('Upload Changed Files', () => Promise.all([dev,prod].map(c =>
+      withActivityOperation('upload', c, async () => {
+        batches.push(currentActivity().batchId);
+        await recordActivityAction('upload', file('a.txt'), '/site/a.txt', async () => {});
+      })
+    )));
+    const group = [...activityStore.groups.values()][0];
+    expect(batches[0]).toBeTruthy();
+    expect(batches[1]).toBe(batches[0]);
+    expect(group.connections.size).toBe(2);
+    activityStore.clearCompleted('first');
+    expect(activityStore.groups.get(group.id)).toBe(group);
+    expect([...group.connections.values()]).toEqual([prod]);
+    expect([...group.items.values()].map(item=>item.connection)).toEqual([prod]);
+    activityStore.clearCompleted('second');
+    expect(activityStore.groups.size).toBe(0);
+  });
   test('retry attempts retain one logical file and ignore an obsolete callback', async () => {
     await withActivityOperation('upload', connection(), async () => {
       const operation = new TransferOperation(); const first = task('retry.txt'); const retry = task('retry.txt');

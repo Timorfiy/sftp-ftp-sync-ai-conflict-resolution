@@ -1,12 +1,16 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import app from '../app';
+import { transferQueueProvider } from '../modules/transferQueue';
 import { getFileService } from '../modules/serviceManager';
 import { setProfile } from '../commands/commandSetProfile';
 import { systemSsh } from '../commands/commandOpenSshConnection';
 import { remoteBackupsProvider } from '../modules/remoteBackups';
 import { testSsh } from '../ssh/diagnostics';
 import { manageSshActions } from '../ssh/commands';
+import type { Tunnels } from '../ssh/tunnels';
+import type { MysqlAdapter } from '../mysql/adapter';
+import { DatabaseControls } from '../mysql/controls';
 import { openTerminal } from '../ssh/terminal';
 import { SSHClient } from '../core/remote-client';
 import { releaseReviewedBackup } from '../core/backup';
@@ -40,7 +44,8 @@ type Item = {label:string; description?:string; detail?:string; run?: () => Prom
 export class ProjectControls {
   readonly actions = new Map<string, Action>();
   readonly status = vscode.window.createStatusBarItem('sftpSyncAI.projectAccess', vscode.StatusBarAlignment.Left, 99);
-  constructor(readonly projects: Projects, readonly documents?: RemoteDocuments) {
+  constructor(readonly projects: Projects, readonly documents: RemoteDocuments, database: MysqlAdapter, readonly tunnels: Tunnels) {
+    const databaseControls = new DatabaseControls(tunnels, database);
     const {context} = projects;
     this.status.name = 'SFTP Project Access';
     this.status.command = COMMAND_NAMESPACE + '.projectAccess';
@@ -81,6 +86,9 @@ export class ProjectControls {
     this.add('reconnectSshTerminal', p => this.closeTerminal(p, true));
     this.add('manageAiPermissions', p => permissions(p));
     this.add('manageSshActions', p => manageSshActions(p));
+    this.add('manageDatabaseConnections', p => databaseControls.manage(p));
+    this.add('startSshTunnel', p => databaseControls.start(p));
+    this.add('stopSshTunnel', p => databaseControls.stop(p));
     this.add('revokeAiAccess', p => p.revoke());
     this.add('grantAiAccess', async p => {
       const check = checkChoice(p);
@@ -90,12 +98,13 @@ export class ProjectControls {
       await p.grant();
     });
     this.add('activity.history', (p,target) => this.history(p,target?.operationId));
-    this.add('activity.clearCompleted', async p => {
+    this.add('transferQueue.clear', async p => {
       const check = checkChoice(p);
       await confirm(p.label + ' · Clear completed activity?', 'Clear Completed',
         'Unfinished work, verification records, working files and backups are kept.');
       check();
       await p.journal.clearCompleted();
+      transferQueueProvider.clearCompleted(p.connectionId);
     });
     this.render();
   }
@@ -195,6 +204,21 @@ export class ProjectControls {
     if (p.sshOptions) {
       add('openConnectInTerminal', 'Open SSH in Terminal', endpoint(p,true), (p.sshConnected?'Connected':'Offline') + ' · ' + p.terminals.size + ' terminals');
       add('manageSshActions', 'Manage SSH Actions', 'Set the command policy and trusted programs', displayPolicy[p.policy.sshCommands]);
+      const tunnels = this.tunnels.list(p);
+      const databases = p.policy.databases.map(db=>db.alias + ' · ' + displayPolicy[db.policy]);
+      add('manageDatabaseConnections', 'Manage Database Connections',
+        databases.join(' / ') || 'Set up MySQL over this SSH connection', databases.length ? String(databases.length) : 'Disabled');
+      add('startSshTunnel', 'Start SSH Tunnel', 'Use a local port for a personal database client', tunnels.length + ' active');
+      for (const tunnel of tunnels) {
+        rows.push({label:'Copy Tunnel Address',description:tunnel.address,
+          detail:tunnel.name + ' · ' + tunnel.clients + ' clients',run:async()=>{
+            if (!this.tunnels.list(p).some(t=>t.id===tunnel.id && t.address===tunnel.address)) {
+              throw codeError('tunnel_closed','This tunnel has stopped.');
+            }
+            await vscode.env.clipboard.writeText(tunnel.address);
+          }});
+      }
+      if (tunnels.length) add('stopSshTunnel','Stop SSH Tunnel','Close this tunnel and all of its clients');
       add('testSshConnection', 'Test SSH Connection');
     }
     add('projectSettings', 'Project Settings', 'File mode, profiles, directories, encoding and backups', p.environment);
@@ -326,16 +350,18 @@ export class ProjectControls {
   }
 
   async history(p: Project,operationId?:string) {
+    const check = checkChoice(p);
     const entries = p.journal.entries();
     const rows = entries.map(entry => ({
       label:new Date(entry.time).toLocaleString() + ' · ' + entry.source + ' · ' + entry.action,
       description:(entry.profile || 'Base') + ' · ' + entry.environment + ' · ' + entry.status,
-      detail:[entry.requestId,entry.operationId,entry.reviewed ? 'Reviewed' : undefined].filter(Boolean).join(' · '), entry,
+      detail:[entry.requestId,entry.operationId,entry.batchId,entry.reviewed ? 'Reviewed' : undefined].filter(Boolean).join(' · '), entry,
     }));
     const item = operationId ? rows.find(row=>row.entry.operationId===operationId) :
       await vscode.window.showQuickPick(rows,{title:p.saved.label + ' · Activity History', matchOnDetail:true,
       placeHolder:'Find an operation or request ID'});
     if (!item) return;
+    check();
     const {entry} = item;
     const review = !entry.reviewed && entry.ended && ['unknown','conflict'].includes(entry.status);
     const choice = await vscode.window.showQuickPick([
@@ -347,8 +373,10 @@ export class ProjectControls {
     ],{ title: item.label + ' · ' + item.description, placeHolder:item.detail });
     if (choice && 'review' in choice) {
       await confirm('Finish verification?', 'Mark Reviewed', 'This does not mark the operation as successful.');
+      check();
       if (p.targetId !== entry.targetId) throw new Error('Select the original profile before reviewing this result.');
       for (const step of entry.items) {
+        check();
         if (step.backupId) await releaseReviewedBackup(p.config, step.path, step.backupId);
       }
       await p.journal.review(entry.operationId);

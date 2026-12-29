@@ -27,10 +27,38 @@ function regular(file: string) {
   return fs.readFileSync(file, 'utf8');
 }
 function alive(pid: number) {
-  try { process.kill(pid, 0); return true; } catch { return false; }
+  // A permissions failure is not proof of process death.
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
 }
 const authDir = (directory: string, instance: string) => path.join(path.dirname(directory),'access-v1','ipc',instance);
 const authFile = (directory: string, instance: string) => path.join(authDir(directory,instance),'exchange.key');
+
+/** Recover only exact v2 records of dead hosts. Never delete an unknown file or directory tree. */
+export function removeClosedExchanges(storage: string) {
+  const directory = path.join(storage,'external-mcp');
+  let names: string[];
+  try {
+    privateDir(directory);
+    privateDir(path.join(storage,'access-v1'));
+    privateDir(path.join(storage,'access-v1','ipc'));
+    names = fs.readdirSync(directory);
+  } catch { return; }
+  for (const name of names) {
+    if (!/^[\da-f-]{36}\.json$/i.test(name)) continue;
+    try {
+      const file = path.join(directory,name);
+      const data = descriptor.parse(JSON.parse(regular(file)));
+      if (name !== data.instance + '.json' || alive(data.processId)) continue;
+      const folder = authDir(directory,data.instance);
+      privateDir(folder);
+      const key = authFile(directory,data.instance);
+      if (!/^[a-f0-9]{64}$/.test(regular(key))) continue;
+      fs.unlinkSync(key);
+      fs.unlinkSync(file);
+      fs.rmdirSync(folder);
+    } catch { /* Stale descriptors are independently rejected on every use. */ }
+  }
+}
 
 /** Called only for a newly generated, empty private directory, before its first write. */
 async function restrictWindows(dir: string) {

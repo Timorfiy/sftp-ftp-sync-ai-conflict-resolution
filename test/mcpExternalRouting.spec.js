@@ -6,7 +6,7 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
-const { publishExternalConnection } = require('../src/mcp/externalConnection');
+const { publishExternalConnection, removeClosedExchanges } = require('../src/mcp/externalConnection');
 const { MCP_CONFIG_ENV, MCP_SERVER_NAME } = require('../src/mcp/conflictContract');
 const { listen } = require('../src/mcp/ipc');
 const { OperationError } = require('../src/mcp/operationContext');
@@ -163,6 +163,26 @@ describe('real stdio launcher, SDK clients and authenticated editor IPC', () => 
     };
     return { client, call };
   }
+
+  test('cleanup drops only authenticated file pairs from dead v2 hosts and leaves other windows alone', async () => {
+    const {pid,status}=require('node:child_process').spawnSync(process.execPath,['-e','process.exit(0)'],{windowsHide:true});
+    expect(status).toBe(0);
+    const previous=randomUUID(),current=randomUUID();
+    const paths=id=>[path.join(registry,id+'.json'),path.join(root,'access-v1','ipc',id,'exchange.key')];
+    const records=await Promise.all([previous,current].map(instance=>
+      publishExternalConnection(root,{version:2,instance},require('node:crypto').randomBytes(32).toString('hex'),()=>{})));
+    try {
+      const old=paths(previous)[0];
+      const data=JSON.parse(fs.readFileSync(old,'utf8'));
+      fs.writeFileSync(old,JSON.stringify({...data,processId:pid}));
+      const stray=path.join(registry,'notes.json');
+      fs.writeFileSync(stray,'{}');
+      removeClosedExchanges(root);
+      expect(paths(previous).map(file=>fs.existsSync(file))).toEqual([false,false]);
+      expect(paths(current).map(file=>fs.existsSync(file))).toEqual([true,true]);
+      expect(fs.existsSync(stray)).toBe(true);
+    } finally { records.forEach(record=>record.dispose()); }
+  });
 
   test('routes concurrent calls, refuses ambiguity, discovers an empty project and removes a closed window', async () => {
     const a = await project('first Пример'), b = await project('second');

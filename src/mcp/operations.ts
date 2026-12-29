@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { posix } from 'path';
+import { reserveCursor } from '../access/cursors';
 import { inScope } from '../access/scope';
 import { fileRight, protectedPath, validRelative } from '../access/guards';
 import type { Project } from '../access/project';
@@ -73,6 +74,7 @@ export class Job implements OperationContext {
   private sent = false;
   private outcome?: ToolData;
   private progress?: () => ToolData;
+  private databasePages?: {cursor:string; rest:ToolData[]; bytes:number; release:() => void};
   private streams?: { stdout:string; stderr:string; truncated:boolean };
   private detach: () => void;
   private inFlight = true;
@@ -155,6 +157,36 @@ export class Job implements OperationContext {
     }
     this.streams = {stdout,stderr,truncated};
   }
+  databaseResult(pages: ToolData[]) {
+    this.checkAccess();
+    const [first, ...rest] = pages;
+    if (!first) this.fail('db_result_incomplete','Check the outcome in Activity before continuing.','unknown');
+    if (!rest.length) return first;
+    // Allocate one cursor per live sequence. Exhausting the cursor budget
+    // must not turn a confirmed change into an apparent failure.
+    let release: () => void;
+    try { release = reserveCursor(); }
+    catch {
+      return {...first, truncated:true, reason:'cursor_limit', cursor:null};
+    }
+    const cursor = randomUUID();
+    this.databasePages = {cursor, rest, bytes:rest.reduce((n,page)=>n+Buffer.byteLength(JSON.stringify(page)),0),release};
+    return {...first,cursor};
+  }
+  databasePage(cursor: string) {
+    this.checkAccess();
+    const pages = this.databasePages;
+    if (!this.finished || !this.outcome?.ok || !pages || cursor !== pages.cursor) {
+      return error('cursor_expired','Use the current cursor and operation ID from your database result.');
+    }
+    const page = pages.rest.shift()!;
+    pages.cursor = pages.rest.length ? randomUUID() : '';
+    if (!pages.cursor) {
+      pages.release();
+      this.databasePages = undefined;
+    }
+    return {ok:true,status:'completed',terminal:true,...this.ids(),result:{...page,cursor:pages.cursor || null}};
+  }
   outputPage(input: ToolData) {
     this.checkAccess();
     if (!this.streams) return this.expired ? missing() : error('output_unavailable','Check ssh_wait before reading the output.');
@@ -208,7 +240,7 @@ export class Job implements OperationContext {
     this.finished = Date.now();
     if (!this.expired) {
       this.outcome = value;
-      this.bytes = Buffer.byteLength(JSON.stringify(value)) +
+      this.bytes = Buffer.byteLength(JSON.stringify(value)) + (this.databasePages?.bytes || 0) +
         (this.streams ? Buffer.byteLength(this.streams.stdout)+Buffer.byteLength(this.streams.stderr) : 0) +
         [...this.verified.keys()].reduce((n,k)=>n+Buffer.byteLength(k)+64,0);
       this.manager.completed(this);
@@ -252,6 +284,8 @@ export class Job implements OperationContext {
     this.detach();
     this.outcome = undefined;
     this.streams = undefined;
+    this.databasePages?.release();
+    this.databasePages = undefined;
     this.verified.clear();
     this.progress = undefined;
     this.manager.release(this);
@@ -264,6 +298,7 @@ interface Receipt {
   signature:string;
   session:string;
   operationId:string;
+  lifetime:AbortSignal;
 }
 
 export class Operations {
@@ -277,6 +312,9 @@ export class Operations {
   }
   private sweep() {
     const cutoff = Date.now() - budgets.resultsMs;
+    for (const [id,receipt] of this.receipts) {
+      if (receipt.lifetime.aborted) this.receipts.delete(id);
+    }
     for (const job of this.jobs.values()) {
       if (job.finished && job.finished <= cutoff) job.expire();
     }
@@ -336,7 +374,7 @@ export class Operations {
       const job = this.find(p,exchange,input.operationId,group);
       if (name === 'uploads_wait' && job.tool !== 'upload_files') error('wrong_operation','Use files_wait for this batch.');
       const data = name.endsWith('_cancel') ? job.cancel() : name === 'ssh_output' ? job.outputPage(input)
-        : await job.wait(input.timeoutSeconds);
+        : name === 'db_wait' && input.cursor ? job.databasePage(input.cursor) : await job.wait(input.timeoutSeconds);
       return {data,check:job.checkAccess};
     }
     const signature = input.requestId ? normalizedRequest(name,input) : '';
@@ -360,7 +398,7 @@ export class Operations {
     }
     const job = new Job(p,name,exchange,this,input,input.dryRun === true);
     this.jobs.set(job.operationId,job);
-    if (input.requestId) this.receipts.set(input.requestId,{owner:job.owner,signature,session:job.session,operationId:job.operationId});
+    if (input.requestId) this.receipts.set(input.requestId,{owner:job.owner,signature,session:job.session,operationId:job.operationId,lifetime:p.aiSignal});
     // Register the receipt synchronously, before any approval, I/O or queue wait.
     void p.track(job.run(action)).catch(()=>job.expire());
     return {data:await job.wait(input.timeoutSeconds,true),check:job.checkAccess};

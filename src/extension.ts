@@ -12,10 +12,12 @@ import { remoteBackupsProvider, backupContentProvider, BACKUP_SCHEME } from './m
 import { initBackupCatalog } from './core/backup';
 import { initRemoteBaselineStore } from './fileHandlers/transfer/remoteBaseline';
 import { disposeConflictBridge, initializeConflictBridge, listConflictState } from './fileHandlers/transfer/conflictBridge';
-import { COMMAND_TRANSFER_QUEUE_CANCEL, COMMAND_TRANSFER_QUEUE_CLEAR } from './constants';
+import { COMMAND_TRANSFER_QUEUE_CANCEL } from './constants';
 import { initializeErrorReporter } from './errors';
 import { initializeActivityUi } from './ui/activity';
 import { activityStore } from './modules/activity';
+import { MysqlAdapter } from './mysql/adapter';
+import { Tunnels } from './ssh/tunnels';
 import { Projects } from './access/registry';
 import { ProjectControls } from './access/controls';
 import { trusted } from './access/guards';
@@ -32,7 +34,10 @@ export async function activate(context: vscode.ExtensionContext) {
   initializeErrorReporter(context);
   const registry = projects = new Projects(context);
   const documents = new RemoteDocuments(registry);
-  const controls = new ProjectControls(registry, documents);
+  const database = new MysqlAdapter();
+  const tunnels = new Tunnels();
+  context.subscriptions.push(tunnels, database);
+  const controls = new ProjectControls(registry, documents, database, tunnels);
   let started = false;
   const start = async () => {
     if (started || !trusted()) return;
@@ -49,7 +54,7 @@ export async function activate(context: vscode.ExtensionContext) {
     await documents.initialize();
     context.subscriptions.push(documents);
     bindRemoteBackupDocuments(documents);
-    const host = new McpHost(registry,{remote:new RemoteMcp(documents)});
+    const host = new McpHost(registry,{remote:new RemoteMcp(documents),database});
     context.subscriptions.push(host);
     try { await registerMcp(context, host.invoke); }
     catch {
@@ -83,7 +88,6 @@ export async function activate(context: vscode.ExtensionContext) {
     registerCommand(context, COMMAND_TRANSFER_QUEUE_CANCEL, item => {
       if (item?.id) transferQueueProvider.cancel(item.id);
     });
-    registerCommand(context, COMMAND_TRANSFER_QUEUE_CLEAR, () => transferQueueProvider.clearCompleted());
     controls.render();
   };
   context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => void start().catch(error => reportError(error))));

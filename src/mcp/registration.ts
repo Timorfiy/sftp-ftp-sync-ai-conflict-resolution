@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { trusted } from '../access/guards';
-import { publishExternalConnection } from './externalConnection';
+import { publishExternalConnection, removeClosedExchanges } from './externalConnection';
 import { Invoke, Launch, listen } from './ipc';
 import { MCP_CONFIG_ENV, MCP_PROVIDER_ID, MCP_SERVER_NAME } from './conflictContract';
 
@@ -40,6 +40,7 @@ export function externalAllowed() {
 
 /** There is only one protocol. The registry describes a live window; the host checks every call. */
 export async function registerMcp(context: vscode.ExtensionContext, invoke: Invoke) {
+  removeClosedExchanges(context.globalStorageUri.fsPath);
   let prompted = false;
   const bridge = await listen(invoke,()=>{
     if (prompted) return;

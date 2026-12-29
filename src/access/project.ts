@@ -78,6 +78,8 @@ export class Project implements ServiceAccess {
     service.access = this;
   }
 
+  get secretStorage() { return this.host.secrets; }
+  refresh() { if (this.active) this.changed(); }
   get connectionId() { return this.saved.id; }
   get targetId() { return this.currentKey; }
   get environment() { return this.policy.environment; }
@@ -254,6 +256,7 @@ export class Project implements ServiceAccess {
     const rules = this.policies.get(id);
     if (!rules) throw codeError('target_changed', 'The destination changed. Reload the configuration and confirm it.');
     config.targetId = id;
+    config.targetProfile = profile;
     config.privateBackupConfirmed = rules.privateBackupConfirmed && rules.privateBackupFolder === config.backup.folder;
     config.requireManualConnection = this.isRemote || rules.connectionMode === 'manual';
     config.remoteMode = this.isRemote;
@@ -532,7 +535,10 @@ export class Project implements ServiceAccess {
     return this.track(inScope(scope, async () => {
       config.assertCurrent?.();
       if (currentTrace() || !/^(?:upload|sync|removeRemote|rename|move|create|download|restore)/.test(action)) return fn();
-      const trace = new Trace(this.journal, { ...this.traceTarget(), targetId: config.targetId! }, source, action, check);
+      const target = { ...this.traceTarget(), targetId:config.targetId!, profile:config.targetProfile ?? null,
+        environment:this.policies.get(config.targetId!)!.environment };
+      const trace = new Trace(this.journal, target, source, action, check);
+      trace.entry.batchId = currentActivity()?.batchId;
       return withTrace(trace, async () => {
         try {
           if (action.startsWith('download')) await trace.start();

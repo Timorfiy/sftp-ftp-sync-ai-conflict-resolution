@@ -535,12 +535,6 @@
         "icon": "$(history)"
       },
       {
-        "command": "sftpSyncAI.activity.clearCompleted",
-        "title": "Clear Completed Activity",
-        "category": "SFTP",
-        "icon": "$(clear-all)"
-      },
-      {
         "command": "sftpSyncAI.remoteBackups.deleted",
         "title": "Find Deleted Files in Backups",
         "category": "SFTP",
@@ -627,6 +621,24 @@
         "title": "Load More Remote Files",
         "category": "SFTP",
         "icon": "$(ellipsis)"
+      },
+      {
+        "command": "sftpSyncAI.startSshTunnel",
+        "title": "Start SSH Tunnel",
+        "category": "SFTP",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "sftpSyncAI.stopSshTunnel",
+        "title": "Stop SSH Tunnel",
+        "category": "SFTP",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "sftpSyncAI.manageDatabaseConnections",
+        "title": "Manage Database Connections",
+        "category": "SFTP",
+        "icon": "$(database)"
       }
     ],
     "menus": {
@@ -1037,11 +1049,6 @@
           "command": "sftpSyncAI.activity.history",
           "when": "view == transferQueue",
           "group": "navigation@1"
-        },
-        {
-          "command": "sftpSyncAI.activity.clearCompleted",
-          "when": "view == transferQueue",
-          "group": "2_history"
         }
       ],
       "view/item/context": [
@@ -1079,7 +1086,7 @@
           "command": "sftpSyncAI.upload.folder",
           "group": "3_trans@1",
           "alt": "sftpSyncAI.forceUpload",
-          "when": "sftpSyncAI.enabled && viewItem != file"
+          "when": "sftpSyncAI.enabled && view == remoteExplorer && (viewItem == root || viewItem == folder)"
         },
         {
           "command": "sftpSyncAI.upload.file",
@@ -1090,7 +1097,7 @@
           "command": "sftpSyncAI.upload.folder.to.allProfiles",
           "group": "3_trans@1",
           "alt": "sftpSyncAI.forceUpload.to.allProfiles",
-          "when": "sftpSyncAI.enabled && viewItem != file"
+          "when": "sftpSyncAI.enabled && view == remoteExplorer && (viewItem == root || viewItem == folder)"
         },
         {
           "command": "sftpSyncAI.upload.file.to.allProfiles",
@@ -1101,7 +1108,7 @@
           "command": "sftpSyncAI.download.folder",
           "group": "3_trans@2",
           "alt": "sftpSyncAI.forceDownload",
-          "when": "sftpSyncAI.enabled && viewItem != file"
+          "when": "sftpSyncAI.enabled && view == remoteExplorer && (viewItem == root || viewItem == folder)"
         },
         {
           "command": "sftpSyncAI.download.file",
@@ -1227,6 +1234,21 @@
           "command": "sftpSyncAI.clearRemoteCache",
           "when": "view == remoteExplorer && viewItem == managedRoot",
           "group": "2_files@5"
+        },
+        {
+          "command": "sftpSyncAI.manageDatabaseConnections",
+          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "group": "2_services@1"
+        },
+        {
+          "command": "sftpSyncAI.startSshTunnel",
+          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "group": "2_services@2"
+        },
+        {
+          "command": "sftpSyncAI.stopSshTunnel",
+          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "group": "2_services@3"
         }
       ],
       "scm/title": [
@@ -1363,6 +1385,7 @@
     "jsonc-parser": "3.3.1",
     "lodash.debounce": "^4.0.8",
     "lru-cache": "^11.5.0",
+    "mysql2": "3.27.0",
     "ssh-config": "^5.1.0",
     "ssh2": "^1.15.0",
     "tmp": "^0.2.3",

@@ -15,6 +15,7 @@ import { OperationError, ToolData } from './operationContext';
 import { localConflict } from './localConflicts';
 import { Plan, planLocal, runLocal, UploadRunner, RemoteFileRunner } from './uploadBridge';
 import type { RemoteMcp } from './remote';
+import type { MysqlAdapter } from '../mysql/adapter';
 
 const fileTools = new Set(['upload_files','move_files','rename_files','delete_files']);
 const continuation = new Set(['uploads_wait','files_wait','files_cancel','ssh_wait','ssh_cancel','ssh_output','db_cancel','db_wait']);
@@ -63,6 +64,16 @@ export function capabilities(p:Project, remote?:RemoteMcp) {
   };
 }
 
+function databases(p:Project) {
+  const available = !!p.sshOptions && (p.sshConnected ||
+    (!p.manual && p.policy.autoServices && p.policy.aiAccess === 'onConnect'));
+  return (p.legacyFiles ? [] : p.policy.databases).filter(db=>db.policy!=='disabled').map(db=>({
+    alias:db.alias,databaseId:db.databaseId,policy:db.policy,
+    state:!available?'sessionRequired':db.host.startsWith('/')?'transportUnavailable':'readyToTest',
+    capabilities:{boundParameters:true,transactions:true,readOnlyVerification:db.policy==='readOnly',maxRows:50,maxBytes:65536},
+  }));
+}
+
 function secretFields(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   return Object.entries(value).some(([key,field]) => (
@@ -75,6 +86,7 @@ export interface Handlers {
   upload?: UploadRunner;
   files?: RemoteFileRunner;
   remote?: RemoteMcp;
+  database?: Pick<MysqlAdapter,'execute'>;
 }
 
 export class McpHost {
@@ -186,11 +198,32 @@ export class McpHost {
     };
     check();
     if (name === 'ssh_actions') return {data:{ok:true,...sshActions(p,input.category)},check};
-    if (name.startsWith('db_')) denied('db_disabled','Database access is disabled.');
+    if (name === 'db_list') {
+      const selected = p, current = p.policy;
+      return {data:{ok:true,databases:databases(p)},check:()=>{
+        check();
+        if (current !== selected.policy) blocked('session_revoked','Review the updated database policy.');
+      }};
+    }
+    const databaseCall = name === 'db_query' || name === 'db_transaction';
+    const db = databaseCall && !p.legacyFiles ? p.policy.databases.find(row=>row.databaseId===input.databaseId) : undefined;
+    if (databaseCall) {
+      if (!db || db.policy === 'disabled') denied('db_disabled','Database access is disabled.','SFTP: Manage Database Connections');
+      if (!p.sshOptions || db.host.startsWith('/') || !this.handlers.database) {
+        blocked('db_transport_unavailable','This database requires an SSH TCP channel.','Review the database address or use a separately authorized server CLI.');
+      }
+      if (!p.sshConnected && (p.manual || !p.policy.autoServices || p.policy.aiAccess !== 'onConnect')) {
+        blocked('session_required','Connect SSH in the editor before using the database adapter.');
+      }
+    }
     if (!p.isRemote && fileTools.has(name)) plan ??= planLocal(candidates,name,input);
     const selectedProject = p;
     const action = async (job: Job) => {
       if (name === 'ssh_exec') return executeSsh(selectedProject,input,job);
+      if (databaseCall && db) {
+        const pages = await this.handlers.database!.execute(selectedProject,db,input,job);
+        return job.databaseResult(pages);
+      }
       if (selectedProject.isRemote && this.handlers.remote) return this.handlers.remote.invoke(selectedProject,name,input,job);
       if (plan) return runLocal(plan,job,this.handlers.upload,this.handlers.files);
       if (name.startsWith('conflicts_')) return localConflict(selectedProject,name,input,job);

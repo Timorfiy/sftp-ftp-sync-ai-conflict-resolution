@@ -31,7 +31,8 @@ export interface FileHandlerContext {
 export function activityConnection(ctx: FileHandlerContext): ActivityConnection {
   const { config, fileService, profile, connectionLabel } = ctx;
   return {
-    key: JSON.stringify([localPathKey(fileService.workspace), localPathKey(fileService.baseDir),
+    connectionId: fileService.access?.connectionId,
+    key: JSON.stringify([fileService.access?.connectionId, localPathKey(fileService.workspace), localPathKey(fileService.baseDir),
       config.protocol, config.host, config.port, config.username, config.remotePath, connectionLabel]),
     label: profile || fileService.name || path.basename(fileService.workspace),
     description: connectionLabel, workspace: fileService.workspace,

@@ -110,7 +110,6 @@ export const COMMAND_MANAGE_AI_PERMISSIONS = command('manageAiPermissions');
 export const COMMAND_EMERGENCY_DISCONNECT = command('emergencyDisconnect');
 export const COMMAND_CLEAR_EMERGENCY_BLOCK = command('clearEmergencyBlock');
 export const COMMAND_ACTIVITY_HISTORY = command('activity.history');
-export const COMMAND_ACTIVITY_CLEAR_COMPLETED = command('activity.clearCompleted');
 export const COMMAND_REMOTE_BACKUPS_DELETED = command('remoteBackups.deleted');
 
 export const COMMAND_MANAGE_SSH_ACTIONS = command('manageSshActions');
@@ -128,3 +127,7 @@ export const COMMAND_REMOTE_UPLOAD_FILES = command('remoteUploadFiles');
 export const COMMAND_REMOTE_REPLACE = command('remoteReplace');
 export const COMMAND_REMOTE_DOWNLOAD_AS = command('remoteDownloadAs');
 export const COMMAND_REMOTE_MORE = command('remoteMore');
+
+export const COMMAND_START_SSH_TUNNEL = command('startSshTunnel');
+export const COMMAND_STOP_SSH_TUNNEL = command('stopSshTunnel');
+export const COMMAND_MANAGE_DATABASE_CONNECTIONS = command('manageDatabaseConnections');

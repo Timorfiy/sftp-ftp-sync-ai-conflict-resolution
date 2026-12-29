@@ -8,10 +8,12 @@ import { decodeText, textEncoding } from '../remote/text';
 import { OperationContext, OperationError, ToolData } from './operationContext';
 import { TextSnapshots, exactText } from './remoteText';
 import { MAX_EDIT } from './tools';
+import { containsSecret } from '../security/redaction';
 
 const MAX_FILES = 1000;
 const MAX_BYTES = 20 * 1024 * 1024;
 const MAX_TIME = 15000;
+const MAX_PENDING_PATH_BYTES = 256 * 1024;
 interface Work {file:string;directory:boolean;size?:number;cursor?:string;revision?:string;offset?:number;line?:number}
 interface Search {
   key:string;
@@ -69,7 +71,8 @@ export class Searches {
       clearTimeout(search.timer);
     }
     const matches:Array<{path:string;line:number;snippet:string}> = [];
-    let scanned = 0, bytes = 0, folders = 0;
+    let scanned = 0, folders = 0;
+    const budget = {remaining:MAX_BYTES};
     const deadline = Date.now()+MAX_TIME;
     const pending = search.pending;
     let reason: string | undefined;
@@ -78,6 +81,7 @@ export class Searches {
         ctx.check();
         if (Date.now() >= deadline) { reason='time_limit'; break; }
         if (matches.length >= limit) { reason='page_limit'; break; }
+        if (!budget.remaining) { reason='byte_limit'; break; }
         if (scanned >= MAX_FILES || folders >= MAX_FILES) { reason='file_limit'; break; }
         const item = pending[0];
         if (item.directory) {
@@ -86,11 +90,15 @@ export class Searches {
           ctx.check();
           pending.shift();
           if (page.cursor) pending.unshift({...item,cursor:page.cursor});
+          let queued = pending.reduce((n,item)=>n+Buffer.byteLength(item.file),0);
           const children = page.entries.flatMap<Work>(entry=>{
             const file = posix.join(item.file,entry.name);
-            if (!validRelative(file)) { search.skipped=true; return []; }
+            if (!validRelative(file) || containsSecret(file)) { search.skipped=true; return []; }
             const directory = entry.type==='directory';
             if (!(directory ? searchAllowed(p,file) : fileRight(p.policy,file,'read'))) return [];
+            const length = Buffer.byteLength(file);
+            if (queued + length > MAX_PENDING_PATH_BYTES) { search.skipped=true; return []; }
+            queued += length;
             return [{file,directory,size:entry.size}];
           });
           // Bound queued names independently of how broad or deep the site is.
@@ -102,16 +110,22 @@ export class Searches {
           continue;
         }
         if (!fileRight(p.policy,item.file,'read')) return expired();
-        if (item.size! > MAX_EDIT) { search.skipped=true; pending.shift(); continue; }
-        if (!item.revision && bytes + item.size! > MAX_BYTES) {reason='byte_limit';break;}
+        if (item.size! > MAX_EDIT || containsSecret(item.file)) {
+          ++scanned;
+          search.skipped=true;
+          pending.shift();
+          continue;
+        }
+        if (!item.revision && item.size! > budget.remaining) {reason='byte_limit';break;}
         ++scanned;
         let text:string;
         try {
-          const snapshot = await this.snapshots.load(p,ctx,files,item.file,item.revision);
-          if (!item.revision) bytes += snapshot.size;
+          const snapshot = await this.snapshots.load(p,ctx,files,item.file,item.revision,budget);
           item.revision = snapshot.revision;
           text = decodeText(snapshot.bytes,textEncoding(p,item.file)).text;
         } catch (error) {
+          // The file could have grown since the directory page was received.
+          if (error?.code === 'file_too_large' && budget.remaining < MAX_EDIT) { reason='byte_limit'; break; }
           if (!['encoding_unsupported','binary_unsupported','file_too_large','protected_content','not_found',
             'file_access_denied','unsafe_path'].includes(error?.code)) throw error;
           pending.shift();
@@ -122,6 +136,7 @@ export class Searches {
         let offset = item.offset || 0;
         let line = item.line || 1;
         while (offset < text.length && matches.length < limit) {
+          if (Date.now() >= deadline) { reason='time_limit'; break; }
           const at = text.indexOf(query,offset);
           if (at < 0) { offset=text.length;break; }
           for (let i=offset;i<at;i++) if (text.charCodeAt(i)===10) ++line;
@@ -136,6 +151,7 @@ export class Searches {
         }
         if (offset >= text.length) pending.shift();
         else {item.offset=offset;item.line=line;}
+        if (reason) break;
       }
       ctx.check();
       if (pending.length) {
@@ -144,7 +160,7 @@ export class Searches {
         search.timer=setTimeout(search.stop,600000);
         search.timer.unref();
       } else search.stop();
-      return {matches,partial:!!reason||search.skipped,scanned,bytes,...(reason || search.skipped ?
+      return {matches,partial:!!reason||search.skipped,scanned,bytes:MAX_BYTES-budget.remaining,...(reason || search.skipped ?
         {reason:reason || 'omitted_entries'}:{}),...(search.token ? {cursor:search.token}:{})};
     } catch (e) { search.stop();throw e; }
   }

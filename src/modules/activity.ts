@@ -11,6 +11,7 @@ export type ActivityOrigin = 'manual' | 'save' | 'watcher' | 'open' | 'ai';
 export type ActivityKind = 'upload' | 'download' | 'delete' | 'rename' | 'mkdir' | 'other';
 export type ActivityStatus = 'pending' | 'running' | 'conflict' | 'completed' | 'failed' | 'cancelled' | 'not-started';
 export interface ActivityConnection {
+  connectionId?: string;
   key: string;
   label: string;
   description?: string;
@@ -63,6 +64,7 @@ export interface ActivityGroup {
   cancellations: Set<() => void>;
 }
 interface ActivityScope {
+  batchId?: string;
   origin: ActivityOrigin;
   label?: string;
   invocation?: boolean;
@@ -246,8 +248,26 @@ export class ActivityStore {
     this.prune();
     this.changed();
   }
-  clearCompleted(): void {
-    for (const group of [...this.groups.values()]) if (!groupIsActive(group)) this.remove(group.id);
+  clearCompleted(connectionId?: string): void {
+    for (const group of [...this.groups.values()]) {
+      if (groupIsActive(group)) continue;
+      if (!connectionId) { this.remove(group.id); continue; }
+      // A single invocation may include other connections. Keep their results.
+      const belongs = (connection?: ActivityConnection) => connection?.connectionId === connectionId;
+      if (![...group.connections.values()].some(belongs)) continue;
+      if ([...group.connections.values()].every(belongs)) { this.remove(group.id); continue; }
+      for (const [key, connection] of group.connections) if (belongs(connection)) group.connections.delete(key);
+      for (const [key, item] of group.items) if (belongs(item.connection)) {
+        group.items.delete(key);
+        if (item.conflict) this.conflicts.delete(item.conflict.id);
+      }
+      group.issues = group.issues.filter(issue => {
+        if (!belongs(group.issueConnections.get(issue))) return true;
+        group.issueConnections.delete(issue);
+        group.issueContexts.delete(issue);
+        return false;
+      });
+    }
     this.changed();
   }
   remove(id: string): void {
@@ -272,7 +292,7 @@ export function withActivityOrigin<T>(origin: ActivityOrigin, fn: () => Promise<
   return scopeStorage.run({ origin }, fn);
 }
 export async function withActivityInvocation<T>(label: string, fn: () => Promise<T>): Promise<T> {
-  const scope: ActivityScope = { origin: currentActivity()?.origin || 'manual', label, invocation: true };
+  const scope: ActivityScope = { origin: currentActivity()?.origin || 'manual', label, invocation: true, batchId: randomUUID() };
   return scopeStorage.run(scope, async () => {
     try { return await fn(); }
     catch (error) { if (scope.group) activityStore.recordError(scope.group, error); throw error; }
@@ -290,7 +310,7 @@ export async function withActivityOperation<T>(label: string, connection: Activi
   group.pending += 1;
   group.preparing += 1;
   activityStore.changed();
-  const scope: ActivityScope = { origin, group, connection };
+  const scope: ActivityScope = { origin, group, connection, batchId:parent?.batchId };
   return scopeStorage.run(scope, async () => {
     try { assertActivityNotCancelled(); return await fn(); }
     catch (error) { activityStore.recordError(group, error, { protocol: connection.protocol === 'ftp' ? 'ftp' : 'sftp' }); throw error; }

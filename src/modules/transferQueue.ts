@@ -75,7 +75,7 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
     return date ? records.sort((a,b)=>b.entry.time-a.entry.time) : [...groups.values()].sort((a,b)=>b.id.localeCompare(a.id));
   }
   setFilter(filter: ActivityFilter): void { this.filter = filter; this.changed.fire(undefined); }
-  clearCompleted(): void { activityStore.clearCompleted(); }
+  clearCompleted(connectionId?: string): void { activityStore.clearCompleted(connectionId); }
   cancel(id: string): void {
     for (const group of activityStore.groups.values()) {
       for (const item of group.items.values()) if (item.id === id) {
@@ -143,7 +143,7 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
       }
       const when = new Date(entry.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
       return {id:node.id,label:redactText(when+' · '+entry.source+' · '+showAction(entry.action)),
-        description:redactText(project.saved.label+' · '+(entry.phase || entry.status)),
+        description:redactText([project.saved.label,entry.profile || 'Base',entry.environment,entry.phase || entry.status].join(' · ')),
         tooltip:redactText([project.saved.label,details,entry.requestId,entry.operationId].filter(Boolean).join('\n')),
         iconPath:new vscode.ThemeIcon(attention(entry)?'warning':!entry.ended?'sync~spin':entry.status==='completed'?'check':'circle-slash'),
         contextValue:'activitySaved',command,

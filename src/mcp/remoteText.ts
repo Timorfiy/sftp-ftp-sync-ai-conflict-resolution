@@ -108,12 +108,15 @@ export class TextSnapshots {
     }
     return snapshot;
   }
-  async load(p:Project,ctx:OperationContext,files:RemoteFiles,file:string,expected?:string) {
+  async load(p:Project,ctx:OperationContext,files:RemoteFiles,file:string,expected?:string,budget?:{remaining:number}) {
     textOnly(file);
     const snapshot = expected && this.checked(p,ctx,file,expected);
     if (snapshot) return snapshot;
+    if (expected && budget) throw new OperationError('cursor_expired','Begin a new search with the current context.','blocked');
     const encoding = textEncoding(p,file);
-    const current = await files.read(file,MAX_EDIT);
+    const current = await files.read(file,Math.min(MAX_EDIT,budget?.remaining ?? MAX_EDIT));
+    // Bytes count even if validation later rejects a binary or protected file.
+    if (budget) budget.remaining -= current.bytes.length;
     ctx.check();
     if (expected && expected !== current.revision || encoding !== textEncoding(p,file)) {
       throw new OperationError('stale_revision','The file or its encoding has changed. Read it again.', 'blocked');

@@ -132,6 +132,7 @@ export interface ServiceConfig
   /** Issued after resolution, never inherited from project JSON. */
   assertCurrent?: (localPath?: string) => void;
   targetId?: string;
+  targetProfile?: string | null;
   privateBackupConfirmed?: boolean;
   requireManualConnection?: boolean;
   remoteMode?: boolean;
@@ -293,6 +294,7 @@ enum Event {
 let id = 0;
 
 export interface ServiceAccess {
+  readonly connectionId: string;
   readonly profile: string | null;
   readonly isRemote: boolean;
   readonly generation: number;
@@ -625,7 +627,7 @@ export default class FileService {
     fileServiceConfig: FileServiceConfig
   ): ServiceConfig {
     const serviceConfig: ServiceConfig = { ...fileServiceConfig } as any;
-    for (const field of ['assertCurrent', 'privateBackupConfirmed', 'targetId', 'requireManualConnection', 'remoteMode', 'privateStageDirectory']) {
+    for (const field of ['assertCurrent', 'privateBackupConfirmed', 'targetId', 'targetProfile', 'requireManualConnection', 'remoteMode', 'privateStageDirectory']) {
       delete serviceConfig[field];
     }
 
