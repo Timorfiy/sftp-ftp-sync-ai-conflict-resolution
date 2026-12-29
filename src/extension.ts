@@ -21,13 +21,18 @@ import { ProjectControls } from './access/controls';
 import { trusted } from './access/guards';
 import { McpHost } from './mcp/host';
 import { registerMcp } from './mcp/registration';
+import { RemoteDocuments } from './remote/documents';
+import { RemoteView } from './remote/explorer';
+import { RemoteMcp } from './mcp/remote';
+import { bindRemoteBackupDocuments } from './commands/commandRemoteBackupsRestore';
 
 let projects: Projects | undefined;
 
 export async function activate(context: vscode.ExtensionContext) {
   initializeErrorReporter(context);
   const registry = projects = new Projects(context);
-  const controls = new ProjectControls(registry);
+  const documents = new RemoteDocuments(registry);
+  const controls = new ProjectControls(registry, documents);
   let started = false;
   const start = async () => {
     if (started || !trusted()) return;
@@ -41,7 +46,10 @@ export async function activate(context: vscode.ExtensionContext) {
     await initializeConflictBridge(roots, String(context.extension.packageJSON.version), {
       globalStorageRoot: registry.root,
     });
-    const host = new McpHost(registry);
+    await documents.initialize();
+    context.subscriptions.push(documents);
+    bindRemoteBackupDocuments(documents);
+    const host = new McpHost(registry,{remote:new RemoteMcp(documents)});
     context.subscriptions.push(host);
     try { await registerMcp(context, host.invoke); }
     catch {
@@ -49,6 +57,7 @@ export async function activate(context: vscode.ExtensionContext) {
     }
     try { initCommands(context); }
     catch (error) { reportError(error, 'initCommands'); }
+    transferQueueProvider.bind(registry);
     initializeActivityUi(context);
     for (const record of await listConflictState(roots)) {
       if (record.status === 'uploaded' || record.status === 'cancelled') continue;
@@ -59,7 +68,7 @@ export async function activate(context: vscode.ExtensionContext) {
     setContextValue('enabled', true);
     setContextValue('hasConfig', registry.all.length > 0);
     app.sftpBarItem.show();
-    app.remoteExplorer = new RemoteExplorer(context);
+    app.remoteExplorer = new RemoteExplorer(context,new RemoteView(controls,documents));
     const backups = vscode.window.createTreeView('remoteBackups', {treeDataProvider:remoteBackupsProvider});
     remoteBackupsProvider.setTreeView(backups);
     context.subscriptions.push(backups, vscode.workspace.registerTextDocumentContentProvider(BACKUP_SCHEME, backupContentProvider),
@@ -67,7 +76,7 @@ export async function activate(context: vscode.ExtensionContext) {
         const selected = event.selection[0];
         const project = selected && registry.all.find(p => p.service.id === selected.resource.remoteId);
         if (project) registry.select(project);
-        if (selected && !selected.isDirectory) {
+        if (selected && !selected.isDirectory && (!selected.managed || selected.managed.kind === 'file')) {
           remoteBackupsProvider.setSelectedFile(selected.resource.remoteId, selected.resource.fsPath);
         } else remoteBackupsProvider.clearSelectedFile();
       }));

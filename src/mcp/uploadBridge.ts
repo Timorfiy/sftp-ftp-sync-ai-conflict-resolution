@@ -149,11 +149,13 @@ export async function runLocal(plan:Plan, job:Job, runner:UploadRunner=runMcpUpl
       }
       if (!perTarget.has(p)) perTarget.set(p,[]);
       perTarget.get(p)!.push(i);
-      if (!job.dryRun) {
-        const trace = traces.get(p)!;
-        const remotePath = path.posix.join(p.config.remotePath,target.sitePath);
-        if (!trace.entry.items.some(step=>step.path===remotePath)) trace.entry.items.push({path:remotePath,state:'not_sent'});
-      }
+    }
+    if (!job.dryRun) for (const [p,indexes] of perTarget) {
+      const base = p.config.remotePath;
+      await traces.get(p)!.plan(indexes.map(i=>({
+        path: path.posix.join(base,targets[i]!.sitePath),
+        destination:pairs ? path.posix.join(base,path.relative(p.service.baseDir,absoluteLocal(root,pairs[i].to)).replace(/\\/g,'/')) : undefined,
+      })));
     }
     if (data.version === 1) {
       // Complete the path preflight before accepting the first transfer. A later

@@ -14,6 +14,54 @@ import { reservePaths } from '../access/locks';
 import { isConflictPathActive } from '../fileHandlers/transfer/conflictBridge';
 import { recordRemoteBaseline } from '../fileHandlers/transfer/remoteBaseline';
 import logger from '../logger';
+import type { Project } from '../access/project';
+import { remoteFiles, WriteOptions } from '../remote/files';
+
+interface BackupDocuments {
+  assertClean(project: Project, path: string): void;
+  changed(project: Project, path: string): Promise<void>;
+}
+let documents: BackupDocuments | undefined;
+export function bindRemoteBackupDocuments(value: BackupDocuments): void { documents = value; }
+
+async function restoreRemote(item: BackupVersion) {
+  const { service, config, check } = resolveBackup(item);
+  const project = service.access as Project;
+  if (!project?.isRemote || !documents || !item.id) throw new Error('Choose a verified copy for the current Remote project.');
+  const name = posix.relative(config.remotePath, item.originalPath);
+  const guard = () => { check(); documents!.assertClean(project, name); };
+  guard();
+  const ctx = await backupContext(service, config, true);
+  const { fs, sha256 } = await checkedBackupSource(ctx, item);
+  const files = remoteFiles(project, { check: guard, owner: 'user', signal: project.signal, restoreId: item.id });
+  const before = await files.stat(name, true);
+  if (before && item.deleted) throw new Error('A new file now occupies this name. It will not be overwritten.');
+  if (before?.sha256 === sha256) {
+    showInformationMessage('The server already contains these bytes.');
+    return;
+  }
+  const options: WriteOptions = before ? { mode: 'replace', expectedRevision: before.revision } :
+    { mode: 'create', createParents: true };
+  const plan = await files.plan(name, options);
+  const confirm = await vscode.window.showWarningMessage('Restore this backup?', {
+    modal: true, detail: [project.label, name, item.timestamp.toLocaleString(), 'Backup SHA-256 ' + sha256,
+      before ? 'Replace SHA-256 ' + before.sha256 : 'Create the missing file.',
+      'Write method · ' + plan.replacement,
+      before && (plan.backupRequired ? 'Keep a verified copy of the current file first.' : 'No rollback copy will be created.'),
+    ].filter(Boolean).join('\n'),
+  }, 'Restore');
+  if (confirm !== 'Restore') return;
+  guard();
+  const source = await snapshotBackup(fs, item.backupPath, sha256, guard);
+  try {
+    await files.write(name, { localPath: source.temp, sha256 }, { ...options, expectedReplacement: plan.replacement });
+  } finally { await source.release().catch(() => logger.warn('Review the private temporary storage.')); }
+  try {
+    await documents.changed(project, name);
+    remoteBackupsProvider.refresh();
+  } catch { logger.warn('Restore confirmed. Refresh the document and backup history.'); }
+  showInformationMessage('Restored and verified ' + name);
+}
 
 export default checkCommand({
   id: COMMAND_REMOTE_BACKUPS_RESTORE,
@@ -30,6 +78,7 @@ export default checkCommand({
       }
     };
     const restore = async () => {
+      if (config.remoteMode) return restoreRemote(item);
       guard();
       const ctx = await backupContext(service, config, true);
       const { remoteFs } = ctx;
@@ -62,7 +111,6 @@ export default checkCommand({
         if (selected.sha256 !== sha256 || await targetHash() !== before) {
           throw new Error('The backup or destination changed. Review both versions again.');
         }
-        if (config.remoteMode) throw new Error('This connection requires the Remote save command.');
         const snapshot = await snapshotBackup(selected.fs, item.backupPath, sha256, guard);
         try {
           const parent = posix.dirname(name);

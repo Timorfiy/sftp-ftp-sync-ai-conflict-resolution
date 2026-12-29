@@ -16,6 +16,7 @@ import {
 } from '../../constants';
 import { protectedPath } from '../../access/guards';
 import type { Project } from '../../access/project';
+import type { RemoteNode, RemoteView } from '../../remote/explorer';
 import { getAllFileService } from '../serviceManager';
 import { getExtensionSetting } from '../ext';
 import { isRemotePathAtOrUnder } from '../../helper';
@@ -48,6 +49,8 @@ function makePreivewUrl(uri: vscode.Uri) {
 interface ExplorerChild {
   resource: Resource;
   isDirectory: boolean;
+  managed?: RemoteNode;
+  parent?: ExplorerItem;
 }
 
 export interface ExplorerRoot extends ExplorerChild {
@@ -70,6 +73,7 @@ function dirFirstSort(fileA: ExplorerItem, fileB: ExplorerItem) {
 
 export default class RemoteTreeData
   implements vscode.TreeDataProvider<ExplorerItem>, vscode.TextDocumentContentProvider {
+  constructor(readonly remote?: RemoteView) {}
   private _roots: ExplorerRoot[] | null;
   private _rootsMap: Map<Id, ExplorerRoot> | null;
   private _map: Map<vscode.Uri['query'], ExplorerItem>;
@@ -84,6 +88,7 @@ export default class RemoteTreeData
   readonly onDidChange: vscode.Event<vscode.Uri> = this._onDidChangeFile.event;
 
   async refresh(item?: ExplorerItem): Promise<void> {
+    this.remote?.invalidate(item);
     // refresh root
     if (!item) {
       // clear cache
@@ -202,6 +207,8 @@ export default class RemoteTreeData
   }
 
   getTreeItem(item: ExplorerItem): vscode.TreeItem {
+    const managed = item.managed?.project || (item as ExplorerRoot).explorerContext?.fileService.access as Project | undefined;
+    if (managed?.isRemote && this.remote) return this.remote.describe(managed,item);
     const failure = this._listingFailures.get(item.resource.uri.query);
     const isRoot = (item as ExplorerRoot).explorerContext !== undefined;
     let customLabel;
@@ -257,6 +264,7 @@ export default class RemoteTreeData
       if (this._listingFailures.has(item.resource.uri.query)) return [];
       const config = root.explorerContext.config;
       const access = root.explorerContext.fileService.access as Project | undefined;
+      if (access?.isRemote && this.remote) return this.remote.children(access,root,item,this._filterQuery);
       if (access && (access.isRemote || access.blocked || access.missingProfile || !access.policy.targetConfirmed ||
           (access.manual && !access.filesConnected))) return [];
       let fileEntries: FileEntry[];
@@ -339,6 +347,7 @@ export default class RemoteTreeData
   }
 
   async getParent(item: ExplorerChild): Promise<ExplorerItem | undefined> {
+    if (item.parent) return item.parent;
     const resourceUri = item.resource.uri;
     const root = this.findRoot(resourceUri);
     if (!root) {
@@ -373,6 +382,14 @@ export default class RemoteTreeData
     const root = this._rootsMap!.get(rootId);
     if (root && root.explorerContext.fileService.id !== rootId) return;
     return root;
+  }
+
+  refreshLoaded(item: ExplorerItem) {
+    this._onDidChangeFolder.fire(item);
+  }
+
+  refreshStatus() {
+    for (const root of this._roots || []) this._onDidChangeFolder.fire(root);
   }
 
   async provideTextDocumentContent(

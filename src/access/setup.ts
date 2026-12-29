@@ -41,11 +41,15 @@ async function remoteLogin(title: string, previous?: Partial<RemoteBinding>) {
   return { host, port, username, privateKeyPath, agent, interactiveAuth: method === 'interactive' };
 }
 
-async function remoteSetup(store: FolderStore, previous?: Project) {
+function currentRemote(project: Project) {
+  return project.isRemote && project.profile ? project.saved.remoteProfiles?.[project.profile] : project.saved.remote;
+}
+
+async function remoteSetup(store: FolderStore, previous?: Project, newProfile?: string) {
   const title = 'Remote · ' + path.basename(store.workspace);
   const check = previous ? checkChoice(previous) : requireTrust;
-  const old = previous?.saved.remote;
-  const name = await ask(title, 'Connection name', previous?.saved.label || path.basename(store.workspace));
+  const old = previous ? currentRemote(previous) : undefined;
+  const name = previous && newProfile ? previous.saved.label : await ask(title, 'Connection name', previous?.saved.label || path.basename(store.workspace));
   const first = await remoteLogin(title, old || previous?.sshOptions);
   const via = await choose(title + ' · Route', [
     ['direct', 'Direct SSH', 'Use this server for files'],
@@ -73,7 +77,7 @@ async function remoteSetup(store: FolderStore, previous?: Project) {
       onDelete: false, folder }, ignore:old?.ignore };
   const labels = [first, ...hop].map(node => node.username + '@' + node.host + ':' + node.port);
   await confirm(title + ' · Save ' + name + '?', 'Save Connection', [
-    'Manual sign-in · AI access requires a separate decision.',
+    (newProfile ? newProfile + ' · ' : '') + 'Manual sign-in · AI access requires a separate decision.',
     labels.join(' → '), 'SFTP ' + remotePath, 'Shell ' + (workingDirectory || 'not mapped'),
     'Backups ' + location + (location === 'off' ? '' : ' · 100 versions · delete protection off'),
     'Opened files are cached privately outside the project. Editor history and other extensions can retain copies.',
@@ -83,12 +87,15 @@ async function remoteSetup(store: FolderStore, previous?: Project) {
   requireTrust();
   if (previous?.busy) throw codeError('busy', 'Finish or cancel active work before changing file mode.');
   const saved = previous?.saved || newConnection(name);
+  const profile = newProfile || (previous?.isRemote ? previous.profile : null);
+  if (previous && !previous.isRemote) saved.localProfile = previous.profile;
   if (previous) previous.dispose();
   if (!previous) store.state.connections.push(saved);
   saved.fileMode = 'remote';
   saved.label = name;
-  saved.remote = binding;
-  saved.profile = null;
+  if (profile) saved.remoteProfiles = {...saved.remoteProfiles, [profile]:binding};
+  else saved.remote = binding;
+  saved.profile = profile;
   await store.save();
   return saved;
 }
@@ -99,7 +106,7 @@ async function configureBackups(registry: Projects, project: Project) {
     await vscode.commands.executeCommand('sftpSyncAI.config');
     return;
   }
-  const remote = project.saved.remote!;
+  const remote = currentRemote(project)!;
   const location = await choose('Backups · ' + project.label, [
     ['local', 'Local', 'Private storage on this computer'], ['remote', 'Remote', 'Private directory on this server'],
     ['off', 'Disabled', 'No new copies'],
@@ -138,9 +145,40 @@ export async function setup(registry: Projects) {
     ...existing.map(project => ({ label:project.label, description: (project.isRemote ? 'Remote' : 'Local') + ' · ' + endpoint(project), project })),
     { label:'New Local Connection', description:'Create or open the project configuration', kindId:'local' },
     { label:'New Remote Connection', description:'Manual SSH · no local site copy', kindId:'remote' },
+    { label:'Restore a Saved Connection', description:'Reattach a moved project without restoring live access', kindId:'restore' },
   ], {title:'Set Up Project Access · ' + path.basename(store.workspace), ignoreFocusOut:true});
   if (!item) return;
   if ('project' in item) return item.project;
+  if (item.kindId === 'restore') {
+    const records = (await store.savedElsewhere()).filter(old => old.fileMode === 'remote' && old.remote ||
+      old.localKey && existing.some(p=>!p.isRemote && p.saved.localKey===old.localKey));
+    if (!records.length) throw new Error('No matching saved connection. Open the original Local configuration or create a new Remote connection.');
+    const row = await vscode.window.showQuickPick(records.map(saved=>({
+      label:saved.label, description:saved.fileMode + ' · ' + (saved.profile || 'Base'),
+      detail:saved.fileMode === 'remote' ? saved.remote!.host + ' · ' + saved.remote!.remotePath : 'Matching Local service', saved,
+    })),{title:'Select the previous connection'});
+    if (!row) return;
+    const old = row.saved;
+    const local = old.fileMode === 'local' ? existing.find(p=>p.saved.localKey===old.localKey) : undefined;
+    await confirm('Restore ' + old.label + ' in ' + path.basename(store.workspace) + '?', 'Restore Connection',
+      'Review the destination and permissions before reconnecting. No working files, live access or credentials will be moved. The previous binding stays separate.');
+    requireTrust();
+    if (local?.busy) throw new Error('Finish current work before restoring a configuration.');
+    const restored = local?.saved || newConnection(old.label);
+    if (local) local.dispose();
+    else {
+      restored.remote = old.remote;
+      restored.remoteProfiles = old.remoteProfiles;
+      store.state.connections.push(restored);
+    }
+    restored.profile = old.profile;
+    restored.blocked = true;
+    restored.encoding = old.encoding;
+    restored.saveBehavior = 'local';
+    await store.save();
+    await registry.reload(store.workspace);
+    return registry.all.find(p=>p.connectionId === restored.id);
+  }
   if (item.kindId === 'local') {
     await confirm('Set up Local in ' + path.basename(store.workspace) + '?', 'Open Configuration',
       'Your saved files can be uploaded by the file events enabled in .vscode/sftp.json. Existing settings will be preserved.');
@@ -166,6 +204,7 @@ export async function placement(registry: Projects, project: Project) {
     check();
     project.dispose();
     project.saved.fileMode = 'local';
+    project.saved.profile = project.saved.localProfile || null;
     project.saved.blocked = true;
     await project.folder.save();
   }
@@ -180,6 +219,7 @@ export async function setOptions(registry: Projects, project: Project) {
     ...(!project.isRemote ? [['mode', 'Connection Mode', policy.connectionMode] as const] : []),
     ['encoding', 'Text Encoding', project.saved.encoding],
     ...(project.isRemote ? [['save', 'Ctrl+S', project.saved.saveBehavior] as const] : []),
+    ...(project.isRemote ? [['addProfile', 'Add Remote Profile'] as const, ['exclusions','Remote Exclusions'] as const] : []),
     ['directory', 'Map Shell Directory', policy.workingDirectory || project.sshOptions?.workingDirectory || 'Unknown'],
     ['backup', 'Backups', project.config.backup.enabled ? project.config.backup.location : 'Off'],
     ['private', 'Private Staging Directory', policy.privateDirectory || 'Not set'],
@@ -189,6 +229,24 @@ export async function setOptions(registry: Projects, project: Project) {
     ['placement', 'File Mode and Destination', project.isRemote ? 'Remote' : 'Local'],
   ]);
   if (option === 'placement') return placement(registry, project);
+  if (option === 'addProfile') {
+    const name = await ask(project.label,'Unique profile name','', value=>!!value &&
+      !['__proto__','prototype','constructor'].includes(value) && !project.service.getAvailableProfiles().includes(value));
+    check();
+    await remoteSetup(project.folder,project,name);
+    return registry.reload(project.folder.workspace);
+  }
+  if (option === 'exclusions') {
+    const remote = currentRemote(project)!;
+    const patterns = await ask('Remote Exclusions','Relative ignore patterns separated by commas',
+      (remote.ignore || []).join(', '),()=>true);
+    await confirm(project.label + ' · Update exclusions?', 'Apply', 'The current session will close. Cached work stays on disk.');
+    check();
+    if (project.busy) throw new Error('Finish current work first.');
+    remote.ignore = patterns.split(',').map(s=>s.trim()).filter(Boolean);
+    await project.folder.save();
+    return registry.reload(project.folder.workspace);
+  }
   if (option === 'backup') return configureBackups(registry, project);
   if (option === 'encoding' || option === 'save') {
     const next: Partial<SavedConnection> = option === 'encoding'

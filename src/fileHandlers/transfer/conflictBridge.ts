@@ -20,6 +20,8 @@ import { commitDownload } from '../../modules/watcherSuppression';
 import { AccessScope, activeScope, inScope } from '../../access/scope';
 import { codeError, digest, SerialWrites } from '../../access/storage';
 import type { FileHandlerContext } from '../createFileHandler';
+import type { Project } from '../../access/project';
+import { Encoding, encodeText, textBom, textEncoding } from '../../remote/text';
 import { redactedErrorMessage } from '../../security/redaction';
 import { diff } from '../diff';
 import type { FileTransferContext } from './transfer';
@@ -69,6 +71,7 @@ interface ConflictCandidate {
 
 export interface ConflictRecord extends StoredConflictRecord {
   targetId?: string;
+  encoding?: Encoding;
   revision: number;
   reason: UploadConflictReason;
   workspaceRoot: string;
@@ -410,6 +413,9 @@ export async function captureConflict(
   const service = handler?.fileService ?? scope?.service;
   const config = handler?.config ?? service?.getConfig();
   const access = service?.access;
+  const project = access && 'saved' in access && access.saved ? access as Project : undefined;
+  const relative = config?.remotePath && path.posix.relative(config.remotePath, context.targetFsPath);
+  const encoding = project && relative ? textEncoding(project, relative) : 'utf-8';
   const generation = bridgeGeneration;
   const guard = () => {
     if (generation !== bridgeGeneration || scope?.signal.aborted) throw codeError('session_revoked', 'The conflict session expired.');
@@ -443,6 +449,7 @@ export async function captureConflict(
     updatedAt: detectedAt,
     workspaceRoot: path.resolve(workspaceRoot),
     targetId: config?.targetId,
+    encoding,
     sessionId: store.sessionId,
     batchId,
     localFile: context.srcFsPath,
@@ -1020,8 +1027,7 @@ async function submitLocalCandidate(
   if (request.expectedRevision !== session.record.revision) {
     throw new Error('stale');
   }
-  let bytes = Buffer.from(request.content, 'utf8');
-  if (bytes.length > MAX_CANDIDATE_BYTES || request.content.includes('\0') || bytes.toString('utf8') !== request.content) {
+  if (Buffer.byteLength(request.content, 'utf8') > MAX_CANDIDATE_BYTES || request.content.includes('\0')) {
     throw new Error('invalid_content');
   }
   const stat = await requireMutableLocalFile(session);
@@ -1041,12 +1047,12 @@ async function submitLocalCandidate(
   await requireRecoverySnapshot(session);
   // The text contract excludes the service BOM. Preserve it in the file
   // and in the candidate hash, including on an empty replacement.
-  const header = Buffer.alloc(3);
+  const header = Buffer.alloc(11);
   const source = await fs.promises.open(session.record.localFile, 'r');
-  try { await source.read(header, 0, 3, 0); } finally { await source.close(); }
-  if (header.equals(Buffer.from([0xef, 0xbb, 0xbf])) && !request.content.startsWith('\ufeff')) {
-    bytes = Buffer.concat([header, bytes]);
-  }
+  try { await source.read(header, 0, header.length, 0); } finally { await source.close(); }
+  const encoding = session.record.encoding || 'utf-8';
+  const bom = textBom(header, encoding);
+  const bytes = encodeText(bom && request.content.startsWith('\ufeff') ? request.content.slice(1) : request.content, encoding, bom);
   if (bytes.length > MAX_CANDIDATE_BYTES) throw new Error('invalid_content');
   control.check();
   if (!(await revalidateConflict(session, context)).valid) throw new Error('stale');
@@ -1196,6 +1202,9 @@ const messages: Record<string, string> = {
   dirty_buffer: 'Save or revert the unsaved editor buffer first.',
   unsupported_file: 'Only regular files without symbolic links are supported.',
   invalid_content: 'Use representable text within the candidate byte limit.',
+  encoding_unsupported: 'Use UTF-8 or Windows-1251 for a reversible text change.',
+  encoding_unrepresentable: 'The merged text cannot be saved in the selected encoding.',
+  binary_unsupported: 'Use a byte-preserving manual transfer for binary files.',
   recovery_unavailable: 'A required local recovery snapshot could not be verified.',
   snapshot_unavailable: 'The remote version could not be verified.',
   candidate_required: 'Submit or acknowledge merged content before requesting upload.',
@@ -1247,6 +1256,7 @@ export async function applyConflictRequest(
     } catch (error) {
       control.check();
       if (error?.code === 'session_revoked' || error?.code === 'cancelled') throw error;
+      if (Object.prototype.hasOwnProperty.call(messages, error?.code)) return response(error.code);
       const code = error instanceof Error && Object.prototype.hasOwnProperty.call(messages, error.message)
         ? error.message : 'write_failed';
       return response(code);

@@ -59,7 +59,7 @@ export type BackupSkipReason =
 export type BackupResult =
   | { status: 'created'; path: string; warnings: readonly string[]; sha256: string; size: number }
   | { status: 'skipped'; reason: BackupSkipReason }
-  | { status: 'failed'; reason: string };
+  | { status: 'failed'; reason: string; versionChanged?: boolean };
 
 export class DeleteBackupPreflightError extends TypedFailure {
   readonly created: number;
@@ -378,7 +378,10 @@ async function copyVerified(
     const sha256 = digest.digest('hex');
     check();
     const stat = await fs.lstat(destination);
-    if ((expected && expected !== sha256) || stat.type !== FileType.File || stat.size !== size ||
+    if (expected && expected !== sha256) {
+      throw codeError('stale_revision', 'The source changed while the backup was being created.');
+    }
+    if (stat.type !== FileType.File || stat.size !== size ||
         await hashStream(await fs.get(destination)) !== sha256) {
       throw codeError('backup_verification_failed', 'The backup did not match the previous bytes.');
     }
@@ -460,7 +463,7 @@ export async function createBackup(
     return { status: 'created', path: backupPath, warnings, ...saved };
   } catch (error) {
     input?.destroy();
-    return { status: 'failed', reason: redactedErrorMessage(error) };
+    return { status: 'failed', reason: redactedErrorMessage(error), versionChanged: error.code === 'stale_revision' };
   }
 }
 
@@ -514,6 +517,10 @@ export async function checkBackupLocation(ctx: BackupContext, create = false): P
     const remote = ctx.remoteMode || config.remoteMode;
     const base = remote ? backupPrivateRoot() : ctx.localBasePath;
     if (remote && create) await privateDirectory(base);
+    if (remote && !create) {
+      try { await localFs.lstat(base); }
+      catch (error) { if (missingFile(error)) return storage; throw error; }
+    }
     const validate = () => requireSafeLocalPath(base, storage.root, { type: 'directory', allowMissingLeaf: true });
     await validate();
     if (create) {
@@ -634,6 +641,9 @@ export async function prepareBackup(
     destination, check, expectedSha256: options.expectedSha256, binary: required,
   });
   if (result.status !== 'created') {
+    if (result.status === 'failed' && result.versionChanged) {
+      throw codeError('stale_revision', 'The file changed while preparing a backup.');
+    }
     if (!required && result.status === 'skipped' && result.reason === 'binary-or-unsupported') return;
     throw backupUnavailable();
   }

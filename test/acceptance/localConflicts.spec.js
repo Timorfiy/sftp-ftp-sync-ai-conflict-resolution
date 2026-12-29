@@ -32,7 +32,7 @@ const { MAX_READ_BYTES, MAX_DIFF_BYTES_PER_SIDE } = require('../../src/mcp/confl
 const { RedactionScope } = require('../../src/security/redaction');
 jest.setTimeout(15000);
 
-async function fixture(work, { protocol = 'sftp', localText = 'local line\n', remoteText = 'remote line\n',
+async function fixture(work, { protocol = 'sftp', localText = 'local line\n', remoteText = 'remote line\n', encoding = 'utf-8',
   user = false, file = 'folder/readme.txt' } = {}) {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'sync-conflicts-'));
   const root = path.join(temp, 'workspace');
@@ -58,7 +58,7 @@ async function fixture(work, { protocol = 'sftp', localText = 'local line\n', re
   const service = { id: 8, workspace: root, baseDir: root, getConfig: () => config, isConnectionFile: () => false };
   const project = {
     service, config, connectionId: randomUUID(), sessionId: randomUUID(), targetId: config.targetId,
-    generation: 1, folder: { bucket: workspaceBucketId(root) }, filesConnected: true, manual: true,
+    generation: 1, folder: { bucket: workspaceBucketId(root) }, filesConnected: true, manual: true, saved: { encoding, encodings: {} },
     policy: { files: [{ path: '.', actions: ['metadata', 'read', 'write'] }] },
   };
   service.access = project;
@@ -341,3 +341,31 @@ test('T29 conflicts_wait timeout is not terminal; current local-only edits inval
     const result = await call('conflicts_resolve', { action: 'upload', expectedRevision: ack.revision });
     expect(result).toMatchObject({ ok: false, error: { stale: true, revision: 3 } });
   }));
+
+test('T19 T20 Windows-1251 Local conflict paging, unrepresentable characters and full byte-preserving publication', async () => {
+  const { encodeText } = require('../../src/remote/text');
+  const bytes = text => encodeText(text, 'windows-1251');
+  const original = 'Старый\r\nлокальный\nтекст';
+  const published = 'Новый\r\nлокальный\nтекст';
+  await fixture(async ({ call, local, target, box, transferDone }) => {
+    const initial = await call('conflicts_read', { side: 'local', maxBytes: 2 });
+    expect(initial).toMatchObject({ ok: true, encoding: 'windows-1251', bom: false, content: 'С', bytesRead: 1,
+      offset: 0, nextOffset: 1, sha256: digest(bytes(original)) });
+    const suffix = await call('conflicts_read', { side: 'local', offset: initial.nextOffset });
+    expect(initial.content + suffix.content).toBe(original);
+    const tiny = await call('conflicts_read', { side: 'local', maxBytes: 1 });
+    expect(tiny.error.code).toBe('page_too_small');
+    expect((await call('conflicts_diff')).diff).toContain('-Сервер');
+    const args = { expectedRevision: initial.revision, expectedLocalSha256: initial.sha256 };
+    const denied = await call('conflicts_submit_local', { ...args, content: '不可表示' });
+    expect(denied.error.code).toBe('encoding_unrepresentable');
+    expect(await fs.readFile(local)).toEqual(bytes(original));
+    const merged = await call('conflicts_submit_local', { ...args, content: published });
+    expect(merged).toMatchObject({ accepted: true, candidateSha256: digest(bytes(published)) });
+    const decided = await call('conflicts_resolve', { action: 'upload', expectedRevision: merged.revision });
+    expect((await call('conflicts_wait', { expectedRevision: decided.revision })).status).toBe('uploaded');
+    expect(await transferDone).toBe('uploaded');
+    expect(await fs.readFile(local)).toEqual(bytes(published));
+    expect(await box.read(target)).toEqual(bytes(published));
+  }, { encoding: 'windows-1251', localText: bytes(original), remoteText: bytes('Сервер\r\n') });
+});

@@ -12,7 +12,7 @@ import { activityStore } from '../modules/activity';
 import type FileService from '../core/fileService';
 import type { ServiceConfig } from '../core/fileService';
 import { workspaceBucketId } from '../fileHandlers/transfer/conflictStateStore';
-import { FolderStore, localIdentity, newConnection, SavedConnection } from './state';
+import { FolderStore, localIdentity, newConnection, SavedConnection, RemoteBinding } from './state';
 import { Project, ProjectChange, ProjectHost } from './project';
 import { codeError, digest, privateDirectory, SerialWrites } from './storage';
 import { requireTrust, trusted } from './guards';
@@ -76,10 +76,14 @@ async function isolateLegacy(storage: string, workspace: string, root: string) {
 function remoteConfig(saved: SavedConnection) {
   const data = saved.remote;
   if (!data) throw codeError('binding_unavailable', 'Restore the private Remote binding.');
-  const { workingDirectory, ...files } = data;
-  return { ...files, protocol: 'sftp', connectTimeout: files.connectTimeout || 15000, name: saved.label,
-    ssh: workingDirectory ? { workingDirectory } : undefined,
-    remoteExplorer: { order: 0, enableDragAndDrop: true }, uploadOnSave: false, downloadOnOpen: false };
+  const project = (binding:RemoteBinding) => {
+    const { workingDirectory, ...files } = binding;
+    return { ...files, protocol: 'sftp', connectTimeout: files.connectTimeout ?? 15000, name: saved.label,
+      ssh: workingDirectory ? { workingDirectory } : undefined,
+      remoteExplorer: { order: 0, enableDragAndDrop: true }, uploadOnSave: false, downloadOnOpen: false };
+  };
+  const profiles = Object.fromEntries(Object.entries(saved.remoteProfiles || {}).map(([name,value])=>[name,project(value)]));
+  return { ...project(data), profiles };
 }
 interface Folder {
   store: FolderStore;
@@ -100,6 +104,7 @@ export class Projects implements ProjectHost {
   readonly root: string;
   readonly secrets: vscode.SecretStorage;
   private refreshTimer?: ReturnType<typeof setTimeout>;
+  private reloadTree = false;
   private disposed = false;
   private diagnostics = vscode.languages.createDiagnosticCollection('sftp-sync-ai');
   private selected?: Project;
@@ -112,7 +117,11 @@ export class Projects implements ProjectHost {
   get all() { return [...this.folders.values()].flatMap(folder => [...folder.services.values()].map(item => item.project)); }
   get stores() { return [...this.folders.values()].map(f => f.store); }
   get selection() { return this.selected && this.all.includes(this.selected) ? this.selected : undefined; }
-  select(project: Project) { this.selected = project; this.changed(project, 'state'); }
+  select(project: Project) {
+    if (this.selected === project) return;
+    this.selected = project;
+    this.listeners.fire({project,event:'state'});
+  }
   find(service?: FileService) { return this.all.find(p => p.service === service); }
   localConfigs(store: FolderStore) { return this.folders.get(localPathKey(store.workspace))?.configurations || []; }
 
@@ -132,20 +141,24 @@ export class Projects implements ProjectHost {
 
   changed(project: Project, event: ProjectChange) {
     if (this.disposed) return;
+    if (event === 'activity') { activityStore.changed(); return; }
     this.listeners.fire({ project, event });
     if (event === 'lost') {
       void vscode.window.showWarningMessage(project.label + ' · Connection lost. Check Activity before retrying.', 'View Activity')
         .then(choice => choice ? vscode.commands.executeCommand('sftpSyncAI.activity.open') : undefined);
     }
-    this.refresh();
+    this.refresh(event !== 'state' && event !== 'revoked');
   }
-  private refresh() {
+  private refresh(structure = true) {
+    this.reloadTree ||= structure;
     if (this.refreshTimer || this.disposed) return;
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = undefined;
       setContextValue('hasConfig', this.all.length > 0);
       activityStore.changed();
-      void app.remoteExplorer?.refresh();
+      if (this.reloadTree) void app.remoteExplorer?.refresh();
+      else app.remoteExplorer?.refreshStatus();
+      this.reloadTree = false;
     }, 100);
   }
 
@@ -303,11 +316,11 @@ export class Projects implements ProjectHost {
         void vscode.window.showErrorMessage('SFTP · Restore the Remote binding for ' + saved.label + ' in Set Up Project Access.');
         continue;
       }
-      needed.set(saved.id, {config: remoteConfig(saved), saved, signature: digest(JSON.stringify(saved.remote)), risk:false});
+      needed.set(saved.id, {config: remoteConfig(saved), saved, signature: digest(JSON.stringify([saved.remote,saved.remoteProfiles])), risk:false});
     }
     for (const [id, current] of folder.services) {
       const target = needed.get(id);
-      if (target && current.signature === target.signature && !dependenciesChanged && target.saved.fileMode ===
+      if (target && current.signature === target.signature && !dependenciesChanged && !current.project.retired && target.saved.fileMode ===
           (current.project.isRemote ? 'remote' : 'local')) {
         needed.delete(id);
         continue;
@@ -319,6 +332,7 @@ export class Projects implements ProjectHost {
       try {
         let project!: Project;
         const service = createFileService(config, workspace, service => {
+          service.completeProfiles = saved.fileMode === 'remote';
           project = new Project(service, store, saved, this, risk);
         });
         try { await project.journal.load(); }

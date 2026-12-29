@@ -14,6 +14,7 @@ import { budgets, Job, Operations, safeFailure } from './operations';
 import { OperationError, ToolData } from './operationContext';
 import { localConflict } from './localConflicts';
 import { Plan, planLocal, runLocal, UploadRunner, RemoteFileRunner } from './uploadBridge';
+import type { RemoteMcp } from './remote';
 
 const fileTools = new Set(['upload_files','move_files','rename_files','delete_files']);
 const continuation = new Set(['uploads_wait','files_wait','files_cancel','ssh_wait','ssh_cancel','ssh_output','db_cancel','db_wait']);
@@ -33,7 +34,7 @@ function summary(p:Project) {
   return {connectionId:p.connectionId,name:p.saved.label,fileMode:p.saved.fileMode,profile:p.profile,environment:p.environment};
 }
 
-export function capabilities(p:Project) {
+export function capabilities(p:Project, remote?:RemoteMcp) {
   const state = p.state();
   const allowed = state === 'granted' || state === 'readyToConnect';
   const config = p.config;
@@ -47,7 +48,7 @@ export function capabilities(p:Project) {
       ...(config.protocol==='ftp'?{ftp:p.filesConnected?'connected':'disconnected'}:{}),
     },
     supports:{shell:p.terminals.size?'available':'unknown',exec:'unknown',sftp:sftp?'available':'unknown',forwarding:'unknown'},
-    ...(p.isRemote ? {saveBehavior:p.saved.saveBehavior, replacement:'unknown'} : {
+    ...(p.isRemote ? remote?.capabilities(p) || {saveBehavior:p.saved.saveBehavior, replacement:'unknown'} : {
       automation:{uploadOnSave:!!config.uploadOnSave,downloadOnOpen:config.downloadOnOpen||false,
         watcherAutoUpload:!!(watcher?.files && watcher.autoUpload),watcherAutoDelete:!!(watcher?.files && watcher.autoDelete),
         watcherAutoRename:!!watcher?.autoRename,eligible:p.canAutomate()},
@@ -73,13 +74,16 @@ function secretFields(value: unknown): boolean {
 export interface Handlers {
   upload?: UploadRunner;
   files?: RemoteFileRunner;
+  remote?: RemoteMcp;
 }
 
 export class McpHost {
   private prompted = new WeakSet<Project>();
-  readonly operations = new Operations();
-  constructor(readonly projects: Projects, private handlers: Handlers = {}) {}
-  dispose() { this.operations.dispose(); }
+  readonly operations: Operations;
+  constructor(readonly projects: Projects, private handlers: Handlers = {}) {
+    this.operations = new Operations(handlers.remote?.verify.bind(handlers.remote));
+  }
+  dispose() { this.operations.dispose(); this.handlers.remote?.dispose(); }
 
   private suggestPolicy(p:Project) {
     if (this.prompted.has(p)) return;
@@ -173,7 +177,7 @@ export class McpHost {
       throw new OperationError('connection_required','Choose the connection ID from conflicts_workspaces.', 'blocked',
         {connections:candidates.map(summary)});
     }
-    if (name === 'get_capabilities') return {data:capabilities(p)};
+    if (name === 'get_capabilities') return {data:capabilities(p,this.handlers.remote)};
     this.authorize(p,name,input);
     const guard = p.guard(p.generation,true);
     const check = () => {
@@ -183,11 +187,11 @@ export class McpHost {
     check();
     if (name === 'ssh_actions') return {data:{ok:true,...sshActions(p,input.category)},check};
     if (name.startsWith('db_')) denied('db_disabled','Database access is disabled.');
-    if (name.startsWith('remote_') || (p.isRemote && fileTools.has(name))) blocked('remote_unavailable','Remote file operations are not available in this build.');
     if (!p.isRemote && fileTools.has(name)) plan ??= planLocal(candidates,name,input);
     const selectedProject = p;
     const action = async (job: Job) => {
       if (name === 'ssh_exec') return executeSsh(selectedProject,input,job);
+      if (selectedProject.isRemote && this.handlers.remote) return this.handlers.remote.invoke(selectedProject,name,input,job);
       if (plan) return runLocal(plan,job,this.handlers.upload,this.handlers.files);
       if (name.startsWith('conflicts_')) return localConflict(selectedProject,name,input,job);
       return blocked('unknown_tool','Review tools/list.');
@@ -199,7 +203,8 @@ export class McpHost {
     try {
       const data = await inScope({service:p.service,ai:true,owner:exchange.owner,signal:query.signal,check:query.check,
         approveLocal:p.approveLocal.bind(p)},()=>action(query));
-      return {data,check};
+      const body = name.startsWith('remote_') ? {ok:true,status:'completed',terminal:true,result:data} : data;
+      return {data:body,check:query.checkAccess};
     } catch (error) {
       check();
       return {data:rejected(safeFailure(error)),check};

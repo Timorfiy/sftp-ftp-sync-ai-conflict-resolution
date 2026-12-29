@@ -6,11 +6,12 @@ import { redactText } from '../security/redaction';
 import { codeError, readPrivate, SerialWrites, writePrivate } from './storage';
 
 export type Source = 'User' | 'AI' | 'Save' | 'Watcher' | 'Open' | 'System';
-type Step = 'not_sent' | 'sending' | 'confirmed' | 'refused' | 'unknown' | 'conflict';
+type Step = 'not_sent' | 'sending' | 'confirmed' | 'refused' | 'unknown' | 'conflict' | 'skipped' | 'unchanged';
 type Outcome = 'pending' | 'completed' | 'failed' | 'partial' | 'unknown' | 'cancelled' | 'conflict' | 'denied';
 
 interface Mutation {
   path: string;
+  destination?: string;
   state: Step;
   sha256?: string;
   backupId?: string;
@@ -34,6 +35,8 @@ export interface Entry extends TraceTarget {
   exitCode?: number;
   affectedRows?: number;
   warning?: string;
+  error?: string;
+  phase?: 'awaitingApproval' | 'running' | 'cancelRequested';
 }
 function needsReview(entry: Entry): boolean {
   return !entry.reviewed && ['unknown', 'pending', 'conflict'].includes(entry.status);
@@ -49,7 +52,7 @@ export class Journal {
   private writes = new SerialWrites();
   private loaded?: Promise<void>;
   private readonly directory: string;
-  constructor(root: string, readonly connectionId: string, private changed: () => void = () => undefined) {
+  constructor(root: string, readonly connectionId: string, private changed: (entry?:Entry) => void = () => undefined) {
     if (!idPattern.test(connectionId)) throw codeError('state_invalid', 'Invalid private connection identity.');
     this.directory = path.join(root, 'activity', connectionId);
   }
@@ -104,7 +107,7 @@ export class Journal {
       await writePrivate(this.file(entry.operationId), entry);
       this.data.set(entry.operationId, entry);
       if (entry.ended && this.data.size > 100) await this.prune(100);
-      this.changed();
+      this.changed(entry);
     });
   }
   async clearCompleted(): Promise<void> {
@@ -145,6 +148,27 @@ export class Trace {
     });
     this.guard();
   }
+  async plan(paths: {path:string;destination?:string}[]) {
+    this.guard();
+    await this.writes.run(async()=>{
+      for (const {path,destination} of paths) {
+        const name = safePath(path);
+        if (!this.entry.items.some(item=>item.path===name)) {
+          this.entry.items.push({path:name,state:'not_sent',...(destination?{destination:safePath(destination)}:{})});
+        }
+      }
+      await this.journal.save(this.entry);
+      this.started=true;
+    });
+    this.guard();
+  }
+  async phase(phase:Entry['phase']) {
+    await this.writes.run(async()=>{
+      if (!this.started || this.entry.ended) return;
+      this.entry.phase=phase;
+      await this.journal.save(this.entry);
+    });
+  }
   async mark(file: string, state: Step, sha256?: string, backupId?: string) {
     if (state === 'sending') this.guard();
     const name = safePath(file);
@@ -177,6 +201,7 @@ export class Trace {
       this.entry.status = items.some(item => item.state === 'unknown') ? 'unknown'
         : outcome === 'failed' && items.length > 1 && items.some(item => item.state === 'confirmed') ? 'partial' : outcome;
       this.entry.ended = Date.now();
+      delete this.entry.phase;
       try { await this.journal.save(this.entry); }
       catch { this.entry.warning = 'activity_write_failed'; }
     });

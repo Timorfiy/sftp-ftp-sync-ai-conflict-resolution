@@ -71,6 +71,8 @@ export type RemoteBinding = z.infer<typeof binding>;
 const connection = z.strictObject({
   id: z.string().uuid(), localKey: hash.optional(), label: name, fileMode: z.enum(['local', 'remote']),
   remote: binding.optional(), profile: name.nullable(), encoding: z.enum(['utf-8', 'windows-1251']),
+  remoteProfiles: z.record(name, binding).optional(),
+  localProfile: name.nullable().optional(),
   saveBehavior: z.enum(['local', 'server']), blocked: z.boolean(),
   targets: z.record(hash, policySchema),
   lastTarget: z.record(z.string(), hash),
@@ -149,6 +151,22 @@ export class FolderStore {
       this.failed = true;
       throw codeError('state_invalid', 'Project access settings cannot be verified. Restore the private binding or open Set Up Project Access.');
     }
+  }
+  async savedElsewhere() {
+    const directory = path.dirname(this.file);
+    const names = await fs.promises.readdir(directory).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    const choices: SavedConnection[] = [];
+    for (const file of names) {
+      if (!/^[a-f0-9]{64}\.state$/.test(file) || path.basename(this.file) === file) continue;
+      try {
+        const saved = stateSchema.parse(await readPrivate(path.join(directory,file)));
+        if (saved.bucket + '.state' === file) choices.push(...saved.connections);
+      } catch { /* Do not offer incomplete or damaged bindings for a new folder. */ }
+    }
+    return choices;
   }
   async save() {
     if (this.failed) throw codeError('state_invalid', 'Restore the private project binding first.');

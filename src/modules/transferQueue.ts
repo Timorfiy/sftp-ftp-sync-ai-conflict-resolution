@@ -3,6 +3,10 @@ import * as path from 'path';
 import { activityStore, ActivityGroup, ActivityItem, activityCounts, groupAttentionCount,
   groupIsActive, itemNeedsAttention, relativeActivityPath } from './activity';
 import { redactText } from '../security/redaction';
+import type { Projects } from '../access/registry';
+import type { Project } from '../access/project';
+import type { Entry } from '../access/trace';
+import { trusted } from '../access/guards';
 import { COMMAND_ACTIVITY_OPEN, COMMAND_ACTIVITY_DETAILS, COMMAND_ACTIVITY_FILTER, COMMAND_ACTIVITY_CANCEL } from '../constants';
 
 export const ACTIVITY_OPEN = COMMAND_ACTIVITY_OPEN;
@@ -10,10 +14,28 @@ export const ACTIVITY_DETAILS = COMMAND_ACTIVITY_DETAILS;
 export const ACTIVITY_FILTER = COMMAND_ACTIVITY_FILTER;
 export const ACTIVITY_CANCEL = COMMAND_ACTIVITY_CANCEL;
 export type ActivityFilter = 'All' | 'Active' | 'Needs Attention';
+type DateRow = {id:string;type:'date';date:string;count:number};
+type SavedRow = {id:string;type:'saved';entry:Entry;project:Project;parent:DateRow};
 export type QueueItem = { id: string; type: 'group'; group: ActivityGroup }
   | { id: string; type: 'connection'; group: ActivityGroup; connectionKey: string }
   | { id: string; type: 'item'; item: ActivityItem }
-  | { id: string; type: 'issue'; group: ActivityGroup; index: number };
+  | { id: string; type: 'issue'; group: ActivityGroup; index: number }
+  | DateRow | SavedRow | { id:string; type:'step'; index:number; parent:SavedRow };
+
+function attention(entry: Entry) {
+  return !entry.reviewed && (!!entry.warning || ['unknown','failed','partial','conflict'].includes(entry.status));
+}
+function showAction(name: string) {
+  const words = name.replace(/_/g,' ').replace(/([a-z])([A-Z])/g,'$1 $2');
+  return words.charAt(0).toUpperCase()+words.slice(1);
+}
+function detail(entry: Entry) {
+  return [entry.source,entry.profile || 'Base',entry.environment,entry.phase || entry.status,
+    entry.ended ? (entry.ended-entry.time)+' ms' : undefined,
+    entry.exitCode !== undefined ? 'Exit ' + entry.exitCode : undefined,
+    entry.affectedRows !== undefined ? entry.affectedRows+' rows affected' : undefined,
+    entry.warning,entry.error,entry.reviewed?'Reviewed':undefined].filter(Boolean).join(' · ');
+}
 
 export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>, vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<QueueItem | undefined>();
@@ -21,6 +43,7 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
   filter: ActivityFilter = 'All';
   private timer: ReturnType<typeof setTimeout> | undefined;
   private readonly unsubscribe: () => void;
+  private projects?: Projects;
   constructor() {
     this.unsubscribe = activityStore.onChange(() => {
       if (!this.timer) {
@@ -28,6 +51,28 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
         this.timer.unref?.();
       }
     });
+  }
+  bind(projects: Projects) { this.projects = projects; this.changed.fire(undefined); }
+  private history(date?:DateRow): QueueItem[] {
+    if (!this.projects || !trusted()) return [];
+    const groups = new Map<string,DateRow>();
+    const records:SavedRow[] = [];
+    for (const project of this.projects.all) {
+      if (!project.active) continue;
+      for (const entry of project.journal.entries()) {
+        if (this.filter === 'Active' && entry.ended) continue;
+        if (this.filter === 'Needs Attention' && !attention(entry)) continue;
+        const time = new Date(entry.time);
+        const day = new Date(time.getFullYear(),time.getMonth(),time.getDate()).getTime();
+        const id = 'day-'+day;
+        if (!date) {
+          const row = groups.get(id) || {id,type:'date',date:time.toLocaleDateString(),count:0};
+          ++row.count;
+          groups.set(id,row);
+        } else if (id===date.id) records.push({id:project.connectionId+'-'+entry.operationId,type:'saved',entry,project,parent:date});
+      }
+    }
+    return date ? records.sort((a,b)=>b.entry.time-a.entry.time) : [...groups.values()].sort((a,b)=>b.id.localeCompare(a.id));
   }
   setFilter(filter: ActivityFilter): void { this.filter = filter; this.changed.fire(undefined); }
   clearCompleted(): void { activityStore.clearCompleted(); }
@@ -45,7 +90,8 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
     activityStore.cancel(id);
   }
   getParent(node: QueueItem): QueueItem | undefined {
-    if (node.type === 'group') return undefined;
+    if (node.type === 'date' || node.type === 'group') return undefined;
+    if (node.type === 'saved' || node.type === 'step') return node.parent;
     const group = node.type === 'item' ? activityStore.groups.get(node.item.groupId) : node.group;
     if (!group) return undefined;
     if (node.type === 'item' && group.connections.size > 1) return { id: `${group.id}:${node.item.connection.key}`, type: 'connection', group, connectionKey: node.item.connection.key };
@@ -59,7 +105,12 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
     if (!node) return [...activityStore.groups.values()]
       .filter(group => group.entered && (this.filter === 'All' || (this.filter === 'Active' ? groupIsActive(group) : groupAttentionCount(group) > 0)))
       .sort((a, b) => Number(groupIsActive(b) || groupAttentionCount(b) > 0) - Number(groupIsActive(a) || groupAttentionCount(a) > 0) || b.startedAt - a.startedAt)
-      .map(group => ({ id: group.id, type: 'group', group }));
+      .map<QueueItem>(group => ({ id: group.id, type: 'group', group })).concat(this.history());
+    if (node.type === 'date') return this.history(node);
+    if (node.type === 'step') return [];
+    if (node.type === 'saved') return node.entry.items.map((_,index)=>({
+      id:node.id+'-step-'+index,type:'step',index,parent:node,
+    }));
     if (node.type === 'item' || node.type === 'issue') return [];
     const group = node.group;
     const issues: QueueItem[] = group.issues.flatMap((issue, index) => {
@@ -77,6 +128,27 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
       .map(item => ({ id: item.id, type: 'item' as const, item }))];
   }
   getTreeItem(node: QueueItem): vscode.TreeItem {
+    if (node.type === 'date') return {id:node.id,label:node.date,description:node.count+' operations',
+      contextValue:'activityDate',iconPath:new vscode.ThemeIcon('history'),collapsibleState:vscode.TreeItemCollapsibleState.Expanded};
+    if (node.type === 'saved' || node.type === 'step') {
+      const {entry,project} = node.type === 'saved' ? node : node.parent;
+      const details = detail(entry);
+      const command = { command:'sftpSyncAI.activity.history',title:'Review Operation',
+        arguments:[{connectionId:project.connectionId,operationId:entry.operationId}] };
+      if (node.type === 'step') {
+        const item = entry.items[node.index];
+        const label = [item.path,item.destination].filter(Boolean).join(' → ');
+        return {id:node.id,label:redactText(label),description:item.state.replace('_',' '),
+          tooltip:redactText([details,label,item.sha256].filter(Boolean).join('\n')),contextValue:'activityStep',command};
+      }
+      const when = new Date(entry.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+      return {id:node.id,label:redactText(when+' · '+entry.source+' · '+showAction(entry.action)),
+        description:redactText(project.saved.label+' · '+(entry.phase || entry.status)),
+        tooltip:redactText([project.saved.label,details,entry.requestId,entry.operationId].filter(Boolean).join('\n')),
+        iconPath:new vscode.ThemeIcon(attention(entry)?'warning':!entry.ended?'sync~spin':entry.status==='completed'?'check':'circle-slash'),
+        contextValue:'activitySaved',command,
+        collapsibleState:entry.items.length?vscode.TreeItemCollapsibleState.Collapsed:vscode.TreeItemCollapsibleState.None};
+    }
     if (node.type === 'group') {
       const group = node.group;
       const count = activityCounts(group);
@@ -107,6 +179,6 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
       collapsibleState: vscode.TreeItemCollapsibleState.None,
       command: { command: ACTIVITY_DETAILS, title: 'View Details', arguments: [node] } };
   }
-  dispose(): void { this.unsubscribe(); if (this.timer) clearTimeout(this.timer); this.changed.dispose?.(); }
+  dispose(): void { this.projects=undefined; this.unsubscribe(); if (this.timer) clearTimeout(this.timer); this.changed.dispose?.(); }
 }
 export const transferQueueProvider = new TransferQueueProvider();

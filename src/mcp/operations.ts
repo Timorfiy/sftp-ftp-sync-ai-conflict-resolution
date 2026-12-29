@@ -124,11 +124,15 @@ export class Job implements OperationContext {
   }
   async approve(title:string,details:string) {
     this.check();
+    await this.trace.phase('awaitingApproval');
+    this.check();
+    const approval = askApproval(this.project.connectionId,title,details,this.signal);
     this.status = 'awaitingApproval';
     this.wake();
-    await askApproval(this.project.connectionId,title,details,this.signal);
+    await approval;
     this.check();
     this.status = 'running';
+    await this.trace.phase('running');
   }
   async beforeSend() {
     this.check();
@@ -191,6 +195,7 @@ export class Job implements OperationContext {
       if (failure.result?.partial) value.partial = true;
     }
     const result = value.result ?? value;
+    if (typeof value.error?.code === 'string' && /^[a-z0-9_]{1,60}$/.test(value.error.code)) this.trace.entry.error = value.error.code;
     if (Number.isSafeInteger(result.exitCode)) this.trace.entry.exitCode = result.exitCode;
     if (Number.isSafeInteger(result.affectedRows)) this.trace.entry.affectedRows = result.affectedRows;
     const failed = !value.ok || value.failed || (value.uploaded !== undefined && value.uploaded !== value.total);
@@ -234,6 +239,7 @@ export class Job implements OperationContext {
     this.checkAccess();
     if (this.inFlight) {
       this.status = 'cancelRequested';
+      void this.trace.phase('cancelRequested').catch(()=>undefined);
       this.controller.abort();
       this.wake();
     }

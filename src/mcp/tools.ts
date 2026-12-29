@@ -131,9 +131,6 @@ export function validateCall(name: string, value: unknown): ToolData {
     input.mode === 'replace' && input.createParents)) {
     throw new OperationError('invalid_request','Replace requires an expected revision. Only create can add parents.', 'blocked');
   }
-  if (name === 'remote_read' && input.offset && !input.expectedRevision) {
-    throw new OperationError('stale_revision','Continue with the revision from the first page.', 'blocked');
-  }
   if (['remote_write','remote_patch','conflicts_submit_local'].includes(name)) {
     const bytes = typeof input.content === 'string' ? Buffer.byteLength(input.content)
       : input.edits.reduce((n,edit) => n + Buffer.byteLength(edit.oldText) + Buffer.byteLength(edit.newText),0);

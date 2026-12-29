@@ -47,7 +47,8 @@ export function resolveBackup(item: BackupVersion) {
       throw new Error('The active profile or backup location changed. Select the version again.');
     }
     assertChild(config.remotePath, item.originalPath);
-    if (protectedPath(path.posix.relative(config.remotePath, item.originalPath)) || config.ignore?.(file)) {
+    if (protectedPath(path.posix.relative(config.remotePath, item.originalPath)) ||
+        config.ignore?.(config.remoteMode ? item.originalPath : file)) {
       throw new Error('Backups of protected or excluded paths are not available.');
     }
   };

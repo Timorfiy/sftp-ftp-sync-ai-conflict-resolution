@@ -306,6 +306,8 @@ export interface ServiceAccess {
 
 export default class FileService {
   access?: ServiceAccess;
+  // Remote profiles are self-contained owner records. Only Local JSON uses inheritance.
+  completeProfiles = false;
   get profile(): string | null {
     return this.access ? this.access.profile : this._config.defaultProfile || app.state.profile || null;
   }
@@ -558,7 +560,7 @@ export default class FileService {
           { openConfig: true }
         );
       }
-      config = mergeProfile(config, profile);
+      config = this.completeProfiles ? profile : mergeProfile(config, profile);
     }
 
     const completeConfig = getCompleteConfig(config, this.workspace);

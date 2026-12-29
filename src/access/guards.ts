@@ -45,6 +45,7 @@ export function fileRight(policy: Policy, file: string, ...actions: FileAction[]
   if (protectedPath(file, true)) return false;
   return actions.every(action => policy.files.some(rule => {
     const prefix = rule.path;
+    if (action === 'metadata' && rule.actions.includes(action) && (file === '.' || prefix.startsWith(file + '/'))) return true;
     return (prefix === '.' || file === prefix || file.startsWith(prefix + '/')) && rule.actions.includes(action);
   }));
 }

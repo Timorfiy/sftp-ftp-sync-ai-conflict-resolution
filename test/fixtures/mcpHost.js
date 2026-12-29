@@ -8,10 +8,10 @@ const {McpHost}=require('../../src/mcp/host');
 const {listen}=require('../../src/mcp/ipc');
 const {initBackupCatalog}=require('../../src/core/backup');
 
-async function serve({service,storage,other,handlers={},legacy=true,profile=null}) {
+async function serve({service,storage,other,handlers={},legacy=true,profile=null,remote=false}) {
   const marker={get:()=>undefined,update:async()=>{}};
   const store=new FolderStore(storage,service.workspace,marker);
-  const saved=newConnection(service.name||'Synthetic project','a'.repeat(64),profile);
+  const saved=newConnection(service.name||'Synthetic project',remote?undefined:'a'.repeat(64),profile);
   store.state.connections.push(saved);
   const support={changed:()=>{},canUse:()=>true,legacyCredential:()=>false,secrets:{get:async()=>undefined}};
   const project=new Project(service,store,saved,support,false);

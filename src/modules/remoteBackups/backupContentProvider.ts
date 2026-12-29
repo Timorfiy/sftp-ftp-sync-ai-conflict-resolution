@@ -4,6 +4,8 @@ import * as path from 'path';
 import { backupContext, BackupVersion, checkedBackupSource, resolveBackup } from './backupItem';
 import { digest } from '../../access/storage';
 import { isBinaryContentSample } from '../../core/backup';
+import type { Project } from '../../access/project';
+import { decodeText, textEncoding } from '../../remote/text';
 
 export const BACKUP_SCHEME = 'sftp-backup';
 const previews = new Map<string, BackupVersion>();
@@ -41,7 +43,9 @@ export class BackupContentProvider implements vscode.TextDocumentContentProvider
       const content = Buffer.concat(chunks);
       if (digest(content) !== sha256) throw new Error('The backup changed while it was being read.');
       if (isBinaryContentSample(content.subarray(0, 8192))) throw new Error('Binary backup. Use Restore to keep the original bytes.');
-      return new TextDecoder('utf-8', { fatal: true }).decode(content);
+      const project = service.access as Project | undefined;
+      const encoding = project?.saved ? textEncoding(project, path.posix.relative(config.remotePath, item.originalPath)) : 'utf-8';
+      return decodeText(content, encoding).text;
     };
     return service.access ? service.access.run(config, 'preview backup', item.originalPath, read) : read();
   }

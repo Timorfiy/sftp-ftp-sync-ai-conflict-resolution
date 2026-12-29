@@ -38,3 +38,33 @@ containers, networks and lab image tags. Dispose of the private directory
 after reviewing results. Keep only the redacted measurements. A run without
 `SFTP_SYNC_TEST_LAB` skips the OpenSSH integration suite and does not qualify
 as a real-server run.
+
+## Manual file transfer measurements
+
+Before `down`, keep the editor and server isolated and run the functional and
+timed cases separately. The test drives the product SFTP writer, destination
+checks, storage and transfer controller with modeled editor dialogs. It does
+not qualify as an installed-editor or MCP run.
+
+```powershell
+node node_modules/jest/bin/jest.js --runInBand --detectOpenHandles --runTestsByPath test/acceptance/remoteTransfers.openssh.spec.js test/acceptance/remoteTransfers.spec.js
+$env:SFTP_SYNC_TRANSFER_BENCH = 'full'
+foreach ($condition in @('0', '1')) {
+  $env:SFTP_SYNC_TEST_WITHOUT_BACKUP = $condition
+  node --expose-gc --max-old-space-size=512 node_modules/jest/bin/jest.js --runInBand --runTestsByPath test/acceptance/remoteTransfers.performance.spec.js
+}
+$env:SFTP_SYNC_TRANSFER_BENCH = $null
+$env:SFTP_SYNC_TEST_WITHOUT_BACKUP = $null
+```
+
+The two `transfer-measurements-*.json` files in the private lab directory cover
+20 replacements and 20 downloads per size, with a warm SSH connection and no
+artificial delay. Source files are generated in fixed chunks. After each
+replacement the test checks the live SHA-256, the old copy when required and
+the downloaded bytes. Those independent checks are outside the timed interval.
+`firstProgressMs` measures time to the first payload progress callback.
+`requests` counts public SFTP operations seen by the extension's adapter.
+`rxBytes` and `txBytes` measure the encrypted TCP connection. Memory values
+refer to the whole test process, including Jest. The retained memory check
+uses the predeclared 128 MiB post-warmup budget. Use `smoke` instead of
+`full` for one repetition per size during development.

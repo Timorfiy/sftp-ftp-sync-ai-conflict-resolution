@@ -12,7 +12,7 @@ import { codeError } from './storage';
 import { currentTrace, Journal, Source, Trace, withTrace } from './trace';
 import { Transport } from './transport';
 
-export type ProjectChange = 'state' | 'profile' | 'lost' | 'revoked' | 'closed';
+export type ProjectChange = 'state' | 'profile' | 'lost' | 'revoked' | 'closed' | 'activity' | 'files';
 export interface ProjectHost {
   secrets: vscode.SecretStorage;
   changed(project: Project, event: ProjectChange): void;
@@ -52,7 +52,8 @@ export class Project implements ServiceAccess {
   constructor(readonly service: FileService, readonly folder: FolderStore, readonly saved: SavedConnection,
     private host: ProjectHost, pauseAutomation: boolean) {
     this.initialProfile = saved.profile;
-    this.journal = new Journal(folder.root, saved.id, () => host.changed(this, 'state'));
+    this.journal = new Journal(folder.root, saved.id, entry =>
+      host.changed(this, entry?.ended && !/^(?:db_|ssh_)/.test(entry.action) ? 'files' : 'activity'));
     const profiles = service.getAvailableProfiles();
     this.missingProfile = !!saved.profile && !profiles.includes(saved.profile);
     if (this.missingProfile) this.initialProfile = null;
@@ -87,6 +88,7 @@ export class Project implements ServiceAccess {
   get label() { return [this.saved.label, this.profile, this.environment].filter(Boolean).join(' · '); }
   get blocked() { return this.saved.blocked || this.folder.state.emergency; }
   get active() { return !this.disposed && !this.folder.failed && this.host.canUse(this); }
+  get retired() { return this.disposed; }
   get switching() { return this.pause || this.draining; }
   get manual() { return this.isRemote || this.policy.connectionMode === 'manual'; }
   get legacyFiles() {
@@ -239,7 +241,9 @@ export class Project implements ServiceAccess {
     requireTrust();
     if (this.disposed || generation !== this.generation) throw codeError('session_revoked', 'The selected connection has changed.');
     if (!this.active) throw codeError('binding_unavailable', 'Check the private binding and other windows using this folder.');
-    if (this.blocked) throw codeError('disconnected', 'Connect the project explicitly to resume.');
+    const scope = activeScope();
+    const resuming = scope?.resuming && !scope.ai && scope.service === this.service;
+    if (this.blocked && (!resuming || this.folder.state.emergency)) throw codeError('disconnected', 'Connect the project explicitly to resume.');
     if (this.missingProfile || !this.policy.targetConfirmed) throw codeError('target_required', 'Confirm the destination in Set Up Project Access.');
     if (this.switching && !continuation) throw codeError('switch_pending', 'Finish or cancel the profile change first.');
   }
@@ -385,15 +389,23 @@ export class Project implements ServiceAccess {
     requireTrust();
     if (this.folder.state.emergency) throw codeError('disconnected', 'Clear the workspace emergency block first.');
     const epoch = this.generation;
-    const consent = this.saved.blocked || this.policy.revoked;
-    if (consent) {
+    if (!this.saved.blocked && !this.policy.revoked) return this.connect(family, true);
+    // Keep an explicit block in place until the requested login succeeds.
+    // Failed or cancelled authentication cannot re-enable background work.
+    const prior = this.accessId;
+    return inScope({service:this.service,ai:false,resuming:true,signal:this.signal,
+      check:()=>{ if (this.generation !== epoch || this.accessId !== prior) throw codeError('session_revoked','Sign-in cancelled.'); },
+      approveLocal:async()=>false},async()=>{
+      const connection = await this.connect(family,true);
+      this.assertLive(epoch);
+      if (this.accessId !== prior) throw codeError('session_revoked','Sign-in cancelled.');
       this.saved.blocked = false;
       this.policy.revoked = false;
       this.newAccess();
       await this.folder.save();
-    }
-    this.assertLive(epoch);
-    return this.connect(family, true);
+      this.changed();
+      return connection;
+    });
   }
   async grant() {
     this.assertLive(this.generation);
@@ -413,7 +425,10 @@ export class Project implements ServiceAccess {
     await this.folder.save();
   }
   async changePolicy(next: Policy) {
-    this.assertLive(this.generation);
+    requireTrust();
+    if (!this.active || this.switching || this.missingProfile || !this.policy.targetConfirmed) {
+      throw codeError('target_required','Choose and confirm the current profile first.');
+    }
     const prior = this.policy;
     const modeChanged = prior.connectionMode !== next.connectionMode;
     if (this.isRemote && next.connectionMode !== 'manual') throw codeError('manual_required', 'Remote requires a manual connection.');
@@ -502,7 +517,7 @@ export class Project implements ServiceAccess {
     return true;
   }
 
-  run<T>(config: ServiceConfig, action: string, file: string, fn: () => Promise<T>): Promise<T> {
+  run<T>(config: ServiceConfig, action: string, file: string, fn: () => Promise<T>, finalSave = false): Promise<T> {
     const inherited = activeScope();
     if (inherited) {
       config.assertCurrent?.();
@@ -510,12 +525,13 @@ export class Project implements ServiceAccess {
     }
     const source = origin();
     if (source !== 'User' && !this.canAutomate()) throw codeError('automation_paused', 'Automatic transfers are paused.');
-    config.assertCurrent?.();
+    if (!finalSave) config.assertCurrent?.();
     if (config.requireManualConnection && !this.filesConnected) throw codeError('session_required', 'Connect the project first.');
     const check = this.guard();
     const scope = { service: this.service, ai: false, signal: this.signal, check, approveLocal: this.approveLocal.bind(this) };
     return this.track(inScope(scope, async () => {
-      if (currentTrace() || !/^(?:upload|sync|removeRemote|rename|create|download|restore)/.test(action)) return fn();
+      config.assertCurrent?.();
+      if (currentTrace() || !/^(?:upload|sync|removeRemote|rename|move|create|download|restore)/.test(action)) return fn();
       const trace = new Trace(this.journal, { ...this.traceTarget(), targetId: config.targetId! }, source, action, check);
       return withTrace(trace, async () => {
         try {

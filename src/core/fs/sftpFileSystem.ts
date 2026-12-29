@@ -8,10 +8,11 @@ import FileSystem, {
 } from './fileSystem';
 import RemoteFileSystem from './remoteFileSystem';
 import { SSHClient } from '../remote-client';
+import { codeError } from '../../access/storage';
 
 type FileHandle = Buffer;
 
-interface SFTPFileDescriptor {
+export interface SFTPFileDescriptor {
   handle: FileHandle;
   path: string;
 }
@@ -30,6 +31,24 @@ function toSimpleFileMode(mode: number) {
 }
 
 export default class SFTPFileSystem extends RemoteFileSystem {
+  // SFTP handle bytes are meaningful only on the channel that issued them.
+  // A new subsystem can reuse the same bytes after a server-side close.
+  private readonly owners = new WeakMap<SFTPFileDescriptor, any>();
+
+  private descriptor(path: string, handle: Buffer, channel: any): SFTPFileDescriptor {
+    const fd = { path, handle };
+    this.owners.set(fd, channel);
+    return fd;
+  }
+
+  private bound(fd: SFTPFileDescriptor) {
+    const owner = this.owners.get(fd);
+    if (!owner || owner !== this.sftp) {
+      throw codeError('sftp_channel_closed', 'The original SFTP channel is no longer available.');
+    }
+    return owner;
+  }
+
   get sftp() {
     return this.getClient().getFsClient();
   }
@@ -78,15 +97,13 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     mode?: number
   ): Promise<SFTPFileDescriptor> {
     return new Promise((resolve, reject) => {
-      this.sftp.open(path, flags, mode, (err, handle) => {
+      const channel = this.sftp;
+      channel.open(path, flags, mode, (err, handle) => {
         if (err) {
           return reject(err);
         }
 
-        resolve({
-          path,
-          handle,
-        });
+        resolve(this.descriptor(path, handle, channel));
       });
     });
   }
@@ -95,6 +112,33 @@ export default class SFTPFileSystem extends RemoteFileSystem {
   openExisting(path: string): Promise<SFTPFileDescriptor> {
     const flags = utils.sftp.OPEN_MODE;
     return this.open(path, flags.WRITE | flags.TRUNC);
+  }
+
+  readBlock(fd: SFTPFileDescriptor, output: Buffer, offset: number): Promise<number> {
+    return new Promise((resolve, reject) => {
+      this.bound(fd).read(fd.handle, output, 0, output.length, offset,
+        (error, count) => error ? reject(error) : resolve(count));
+    });
+  }
+
+  openDirectory(path: string): Promise<SFTPFileDescriptor> {
+    return new Promise((resolve, reject) => {
+      const channel = this.sftp;
+      channel.opendir(path, (error, handle) => error ? reject(error) : resolve(this.descriptor(path, handle, channel)));
+    });
+  }
+
+  /** A string argument would make ssh2 collect the entire directory. */
+  directoryPacket(fd: SFTPFileDescriptor): Promise<FileEntry[] | undefined> {
+    return new Promise((resolve, reject) => {
+      this.bound(fd).readdir(fd.handle, (error, names) => {
+        if (error?.code === utils.sftp.STATUS_CODE.EOF) return resolve(undefined);
+        if (error) return reject(error);
+        try {
+          resolve(names.map(item => this.toFileEntry(this.pathResolver.join(fd.path, item.filename), item)));
+        } catch { reject(new Error('Invalid SFTP directory entries.')); }
+      });
+    });
   }
 
   supportsAtomicReplacement(): boolean | undefined {
@@ -121,16 +165,16 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     // A filename fallback could target a replacement entry. Mandatory
     // attributes must be checked on the actual staged descriptor.
     const read = () => new Promise<FileStats>((resolve, reject) => {
-      this.sftp.fstat(fd.handle, (error, stat) => error ? reject(error) : resolve(this.toFileStat(stat)));
+      this.bound(fd).fstat(fd.handle, (error, stat) => error ? reject(error) : resolve(this.toFileStat(stat)));
     });
     const actual = await read();
     if (actual.uid !== expected.uid || actual.gid !== expected.gid) {
       await new Promise<void>((resolve, reject) => {
-        this.sftp.fchown(fd.handle, expected.uid, expected.gid, error => error ? reject(error) : resolve());
+        this.bound(fd).fchown(fd.handle, expected.uid, expected.gid, error => error ? reject(error) : resolve());
       });
     }
     await new Promise<void>((resolve, reject) => {
-      this.sftp.fchmod(fd.handle, expected.mode, error => error ? reject(error) : resolve());
+      this.bound(fd).fchmod(fd.handle, expected.mode, error => error ? reject(error) : resolve());
     });
     const after = await read();
     if (after.uid !== expected.uid || after.gid !== expected.gid || after.mode !== expected.mode) {
@@ -140,7 +184,10 @@ export default class SFTPFileSystem extends RemoteFileSystem {
 
   close(fd: SFTPFileDescriptor): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.sftp.close(fd.handle, err => {
+      const channel = this.owners.get(fd);
+      if (!channel) return reject(codeError('sftp_channel_closed', 'The SFTP descriptor is no longer active.'));
+      this.owners.delete(fd);
+      channel.close(fd.handle, err => {
         if (err) {
           reject(err);
           return;
@@ -153,12 +200,13 @@ export default class SFTPFileSystem extends RemoteFileSystem {
 
   fstat(fd: SFTPFileDescriptor): Promise<FileStats> {
     return new Promise((resolve, reject) => {
-      this.sftp.fstat(fd.handle, (err, stat) => {
+      const channel = this.bound(fd);
+      channel.fstat(fd.handle, (err, stat) => {
         if (err) {
           // Try stat() for sftp servers that may not support fstat() for
           // whatever reason
           // see WriteStream.prototype.open in ssh2-streams.
-          this.sftp.stat(fd.path, (_err, _stat) => {
+          channel.stat(fd.path, (_err, _stat) => {
             if (_err) {
               reject(err);
               return;
@@ -176,7 +224,7 @@ export default class SFTPFileSystem extends RemoteFileSystem {
 
   futimes(fd: SFTPFileDescriptor, atime: number, mtime: number): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.sftp.futimes(
+      this.bound(fd).futimes(
         fd.handle,
         this.toRemoteTimeInSecnonds(atime),
         this.toRemoteTimeInSecnonds(mtime),
@@ -194,12 +242,13 @@ export default class SFTPFileSystem extends RemoteFileSystem {
 
   fchmod(fd: SFTPFileDescriptor, mode: number): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.sftp.fchmod(fd.handle, mode, err => {
+      const channel = this.bound(fd);
+      channel.fchmod(fd.handle, mode, err => {
         if (err) {
           // Try chmod() for sftp servers that may not support fchmod() for
           // whatever reason
           // see WriteStream.prototype.open in ssh2-streams.
-          this.sftp.chmod(fd.path, mode, _err => {
+          channel.chmod(fd.path, mode, _err => {
             if (_err) {
               reject(err);
               return;
@@ -319,6 +368,7 @@ export default class SFTPFileSystem extends RemoteFileSystem {
       if (!fd) fd = await this.open(path, option?.flags || 'w', option?.mode);
       if (option?.mode !== undefined) await this.fchmod(fd, option.mode);
       if (sourceError || input.errored) throw sourceError || input.errored;
+      this.bound(fd);
       await this._put(input, path, { handle: fd.handle, autoClose: false, encoding: option?.encoding });
     } finally {
       input.removeListener('error', capture);

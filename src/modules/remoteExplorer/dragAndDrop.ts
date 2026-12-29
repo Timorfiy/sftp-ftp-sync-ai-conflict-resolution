@@ -6,6 +6,7 @@ import { reportError } from '../../helper';
 import logger from '../../logger';
 import RemoteTreeData, { ExplorerItem, ExplorerRoot } from './treeDataProvider';
 import { MoveCandidate, planMoves } from './movePlan';
+import type { Project } from '../../access/project';
 
 /**
  * A tree's own drag payload travels under `application/vnd.code.tree.<id>`.
@@ -32,7 +33,7 @@ function toCandidate(item: ExplorerItem): MoveCandidate {
 
 export default class RemoteExplorerDragAndDropController
   implements vscode.TreeDragAndDropController<ExplorerItem> {
-  readonly dropMimeTypes = MIME_TYPES;
+  readonly dropMimeTypes = [...MIME_TYPES, 'text/uri-list', 'files'];
 
   // The tree's own mime type is added automatically; we offer nothing else, so
   // dragging out of the Remote Explorer does nothing.
@@ -65,6 +66,19 @@ export default class RemoteExplorerDragAndDropController
     dataTransfer: vscode.DataTransfer
   ): Promise<void> {
     const sources = this._readSources(dataTransfer);
+    if (target && this._treeDataProvider.remote) {
+      const root = this._treeDataProvider.findRoot(target.resource.uri);
+      const project = root?.explorerContext.fileService.access as Project | undefined;
+      if (project?.isRemote) {
+        try { await this._treeDataProvider.remote.drop(target,project,sources,dataTransfer); }
+        catch (error) { reportError(error); }
+        return;
+      }
+      if (sources?.some(source => !!source.managed)) {
+        void vscode.window.showWarningMessage('Select a folder on the same Remote connection.');
+        return;
+      }
+    }
     if (!sources) {
       logger.trace('[drag-drop] drop carried no Remote Explorer items; ignoring');
       return;

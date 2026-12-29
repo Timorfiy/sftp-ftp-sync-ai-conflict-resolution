@@ -7,6 +7,8 @@ export interface AccessScope {
   ai: boolean;
   owner?: string;
   implicitLocal?: boolean;
+  /** Private, one-shot exception only for an owner-confirmed reconnect. */
+  resuming?: boolean;
   check(): void;
   signal: AbortSignal;
   approveLocal(kind: string, command: string, signature: string, stable: boolean): Promise<boolean>;

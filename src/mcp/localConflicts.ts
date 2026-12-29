@@ -16,6 +16,7 @@ import { containsSecret, secretWindow } from '../security/redaction';
 import { MAX_DIFF_BYTES_PER_SIDE } from './conflictContract';
 import { OperationContext, OperationError, ToolData } from './operationContext';
 import { validateCall } from './tools';
+import { textEncoding, textRangePage } from '../remote/text';
 
 type Side = 'local' | 'remote';
 const terminal = new Set(['uploaded', 'cancelled', 'failed', 'orphaned']);
@@ -41,6 +42,7 @@ function access(project: Project, session: ConflictSession, ctx: OperationContex
       !localPathContains(service.baseDir, record.localFile)) return;
   const relative = path.relative(service.baseDir, record.localFile).split(path.sep).join('/');
   const config = project.config;
+  if (project.saved && record.encoding && record.encoding !== textEncoding(project, relative)) return;
   if (!relative || protectedPath(relative, true) || containsSecret(relative) || containsSecret(record.remoteFile) ||
       isConflictStatePath(record.localFile) ||
       service.isConnectionFile(record.localFile, config) || config.ignore?.(record.localFile) ||
@@ -100,6 +102,7 @@ interface Scan {
   identity: string;
   sha256: string;
   secretRevision: number;
+  bom: boolean;
 }
 const inspected = new WeakMap<ConflictSession, Partial<Record<Side, Scan>>>();
 function identity(stat: fs.Stats) {
@@ -123,6 +126,8 @@ async function scan(
   const hash = createHash('sha256');
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const buffer = Buffer.allocUnsafe(64 * 1024);
+  const encoding = session.record.encoding || 'utf-8';
+  let bom = false;
   let overlap = '';
   for (let offset = 0; offset < stat.size;) {
     check();
@@ -130,7 +135,9 @@ async function scan(
     if (!bytesRead) fail('stale', 'The conflict changed during reading.');
     const bytes = buffer.subarray(0, bytesRead);
     hash.update(bytes);
-    const text = overlap + decoder.decode(bytes, { stream: true });
+    if (offset === 0) bom = bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]));
+    const text = overlap + (encoding === 'utf-8' ? decoder.decode(bytes, { stream: true })
+      : textRangePage(bytes, encoding, offset, bytes.length * 3, offset + bytes.length, false).content);
     exactText(text);
     overlap = policy.maxChars > 1 ? text.slice(1 - policy.maxChars) : '';
     offset += bytesRead;
@@ -142,7 +149,7 @@ async function scan(
   }
   const sha256 = hash.digest('hex');
   if (side === 'remote' && sha256 !== session.record.remote.sha256) fail('invalid_record', 'The stored snapshot changed.');
-  const result = { identity: version, sha256, secretRevision: policy.revision };
+  const result = { identity: version, sha256, secretRevision: policy.revision, bom };
   known[side] = result;
   inspected.set(session, known);
   return result;
@@ -173,7 +180,8 @@ async function chunk(
       if (!bytesRead) fail('stale', 'The file changed while paging.');
       received += bytesRead;
     }
-    const continuation = (p: number) => p < stat.size && (bytes[p - base] & 0xc0) === 0x80;
+    const encoding = record.encoding || 'utf-8';
+    const continuation = (p: number) => encoding === 'utf-8' && p < stat.size && (bytes[p - base] & 0xc0) === 0x80;
     let actual = start;
     while (actual > base && continuation(actual)) --actual;
     let end = Math.min(stat.size, actual + max);
@@ -183,8 +191,15 @@ async function chunk(
       ++end;
       while (continuation(end)) ++end;
     }
-    const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: actual !== 0 })
-      .decode(bytes.subarray(actual - base, end - base));
+    let content: string;
+    if (encoding === 'windows-1251' && max) {
+      const page = textRangePage(bytes.subarray(actual - base), encoding, actual, max, stat.size, false);
+      content = page.content;
+      end = page.nextOffset ?? stat.size;
+    } else {
+      content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: actual !== 0 })
+        .decode(bytes.subarray(actual - base, end - base));
+    }
     const after = (await requireSafeLocalPath(root, filename, { type: 'file' }))!;
     if (identity(after) !== version.identity || version.secretRevision !== secretWindow().revision ||
         (side === 'remote' && record.remoteSnapshot !== filename)) fail('stale', 'The file changed while paging.');
@@ -193,10 +208,11 @@ async function chunk(
     return {
       side, offset: actual, ...(actual === offset ? {} : { requestedOffset: offset }),
       bytesRead: end - actual, nextOffset: end < stat.size ? end : null, truncated: end < stat.size,
-      sha256: version.sha256, content,
+      sha256: version.sha256, content, encoding, bom: version.bom, size: stat.size,
     };
   } catch (error) {
     if (error?.code === 'ERR_ENCODING_INVALID_ENCODED_DATA') fail('binary_content', 'Conflict content is not valid UTF-8.');
+    if (['encoding_unsupported', 'binary_unsupported', 'page_too_small'].includes(error?.code)) fail(error.code, error.message);
     throw error;
   } finally { await file.close(); }
 }

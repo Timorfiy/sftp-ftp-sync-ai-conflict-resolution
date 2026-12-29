@@ -13,6 +13,7 @@ import { REMOTE_SCHEME } from '../../constants';
 import { getFileService } from '../serviceManager';
 import RemoteTreeDataProvider, { ExplorerItem } from './treeDataProvider';
 import RemoteExplorerDragAndDropController from './dragAndDrop';
+import type { RemoteView } from '../../remote/explorer';
 
 const REMOTE_TO_LOCAL_COMMAND_URI = `file:///\${command:${COMMAND_SYNC_REMOTE_TO_LOCAL}}`;
 
@@ -20,8 +21,8 @@ export default class RemoteExplorer {
   private _explorerView: vscode.TreeView<ExplorerItem>;
   private _treeDataProvider: RemoteTreeDataProvider;
 
-  constructor(context: vscode.ExtensionContext) {
-    this._treeDataProvider = new RemoteTreeDataProvider();
+  constructor(context: vscode.ExtensionContext, remote?: RemoteView) {
+    this._treeDataProvider = new RemoteTreeDataProvider(remote);
     context.subscriptions.push(
       vscode.workspace.registerTextDocumentContentProvider(REMOTE_SCHEME, this._treeDataProvider)
     );
@@ -34,6 +35,7 @@ export default class RemoteExplorer {
       canSelectMany: true,
       dragAndDropController: new RemoteExplorerDragAndDropController(this._treeDataProvider),
     });
+    context.subscriptions.push(this._explorerView);
 
     registerCommand(context, COMMAND_REMOTEEXPLORER_REFRESH, () => this._refreshSelection());
     registerCommand(context, COMMAND_REMOTEEXPLORER_VIEW_CONTENT, (item: ExplorerItem) =>
@@ -89,6 +91,15 @@ export default class RemoteExplorer {
 
   get onDidChangeSelection(): vscode.Event<vscode.TreeViewSelectionChangeEvent<ExplorerItem>> {
     return this._explorerView.onDidChangeSelection;
+  }
+
+  refreshLoaded(item: ExplorerItem) { this._treeDataProvider.refreshLoaded(item); }
+  refreshStatus() { this._treeDataProvider.refreshStatus(); }
+
+  async showProject(serviceId: number) {
+    await this._treeDataProvider.refresh();
+    const root = (await this._treeDataProvider.getChildren()).find(item=>item.resource.remoteId === serviceId);
+    if (root) await this._explorerView.reveal(root,{select:true,expand:1,focus:true});
   }
 
   reveal(item: ExplorerItem): Thenable<void> {

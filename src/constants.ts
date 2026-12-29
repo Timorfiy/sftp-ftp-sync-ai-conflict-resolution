@@ -114,3 +114,17 @@ export const COMMAND_ACTIVITY_CLEAR_COMPLETED = command('activity.clearCompleted
 export const COMMAND_REMOTE_BACKUPS_DELETED = command('remoteBackups.deleted');
 
 export const COMMAND_MANAGE_SSH_ACTIONS = command('manageSshActions');
+
+export const COMMAND_OPEN_REMOTE_FILE = command('openRemoteFile');
+export const COMMAND_SAVE_TO_SERVER = command('saveToServer');
+export const COMMAND_REMOTE_SAVE = command('remoteSave');
+export const COMMAND_RELOAD_FROM_SERVER = command('reloadFromServer');
+export const COMMAND_COMPARE_WITH_SERVER = command('compareWithServer');
+export const COMMAND_DISCARD_LOCAL_CHANGES = command('discardLocalChanges');
+export const COMMAND_DOCUMENT_ENCODING = command('documentEncoding');
+export const COMMAND_CLEAR_REMOTE_CACHE = command('clearRemoteCache');
+export const COMMAND_UNPUBLISHED_CHANGES = command('unpublishedChanges');
+export const COMMAND_REMOTE_UPLOAD_FILES = command('remoteUploadFiles');
+export const COMMAND_REMOTE_REPLACE = command('remoteReplace');
+export const COMMAND_REMOTE_DOWNLOAD_AS = command('remoteDownloadAs');
+export const COMMAND_REMOTE_MORE = command('remoteMore');

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import app from '../app';
 import { getFileService } from '../modules/serviceManager';
 import { setProfile } from '../commands/commandSetProfile';
 import { systemSsh } from '../commands/commandOpenSshConnection';
@@ -17,6 +18,8 @@ import { checkChoice, choose, confirm, Dismissed, endpoint } from './choices';
 import { permissions, setup, setOptions } from './setup';
 import { codeError } from './storage';
 import { COMMAND_NAMESPACE } from '../constants';
+import type { RemoteDocuments } from '../remote/documents';
+import { fileCapabilities, replacementState, pendingRemoteCleanup, cleanupRemoteStages } from '../remote/files';
 
 export const displayPolicy: Record<string, string> = {
   onConnect:'On Connect', manual:'Manual', disabled:'Disabled', policyRequired:'Choose access',
@@ -37,7 +40,7 @@ type Item = {label:string; description?:string; detail?:string; run?: () => Prom
 export class ProjectControls {
   readonly actions = new Map<string, Action>();
   readonly status = vscode.window.createStatusBarItem('sftpSyncAI.projectAccess', vscode.StatusBarAlignment.Left, 99);
-  constructor(readonly projects: Projects) {
+  constructor(readonly projects: Projects, readonly documents?: RemoteDocuments) {
     const {context} = projects;
     this.status.name = 'SFTP Project Access';
     this.status.command = COMMAND_NAMESPACE + '.projectAccess';
@@ -67,7 +70,7 @@ export class ProjectControls {
     this.register('remoteBackups.deleted', async () => { await remoteBackupsProvider.showDeleted(); });
     this.add('projectAccess', p => this.card(p));
     this.add('projectSettings', p => setOptions(projects, p));
-    this.add('setProfile', p => setProfile(p));
+    this.add('setProfile', p => setProfile(p,p.isRemote ? () => this.documents!.beforeClose(p) : undefined));
     this.add('connectProject', p => this.connect(p));
     this.add('disconnectProject', p => this.disconnect(p));
     this.add('testConnection', p => this.test(p, false));
@@ -86,7 +89,7 @@ export class ProjectControls {
       check();
       await p.grant();
     });
-    this.add('activity.history', p => this.history(p));
+    this.add('activity.history', (p,target) => this.history(p,target?.operationId));
     this.add('activity.clearCompleted', async p => {
       const check = checkChoice(p);
       await confirm(p.label + ' · Clear completed activity?', 'Clear Completed',
@@ -121,6 +124,7 @@ export class ProjectControls {
   async select(target?: any) {
     let candidate: Project | undefined;
     if (typeof target === 'string') candidate = this.projects.all.find(p => p.connectionId === target);
+    else if (target?.operationId && target?.connectionId) candidate = this.projects.all.find(p=>p.connectionId===target.connectionId);
     else if (target?.resource) candidate = this.projects.all.find(p => p.service.id === target.resource.remoteId);
     else if (target instanceof vscode.Uri) candidate = this.projects.find(getFileService(target));
     else if (!target && this.projects.all.length === 1) candidate = this.projects.all[0];
@@ -138,7 +142,7 @@ export class ProjectControls {
   render() {
     const projects = this.projects;
     const uri = vscode.window.activeTextEditor?.document.uri;
-    const current = uri?.scheme === 'file' ? projects.find(getFileService(uri)) : projects.selection;
+    const current = this.documents?.activeProject() || (uri?.scheme === 'file' ? projects.find(getFileService(uri)) : projects.selection);
     const p = current || (projects.all.length === 1 && !uri ? projects.all[0] : undefined);
     this.status.command = projects.all.length ? {title: 'Project Access', command: 'sftpSyncAI.projectAccess',
       arguments: p ? [p.connectionId] : []} : 'sftpSyncAI.setUpProjectAccess';
@@ -178,6 +182,13 @@ export class ProjectControls {
     if (p.missingProfile || p.service.getAvailableProfiles().length) add('setProfile', 'Set Profile', undefined, p.missingProfile ? 'Choose a replacement' : p.profile || 'Base');
     if (!p.filesConnected || (!!p.sshOptions && !p.sshConnected)) add('connectProject', 'Connect Project', endpoint(p), displayPolicy[p.policy.connectionMode]);
     if (active) add('disconnectProject', 'Disconnect Project', 'Stop all managed resources for this connection');
+    if (p.isRemote && this.documents) {
+      if (p.filesConnected) add('openRemoteFile', 'Open Remote File', 'Read a single file by its relative path');
+      rows.push({label:'Unpublished Changes',description:String(this.documents.list(p).length),
+        run:()=>this.documents!.showChanges(p)});
+      rows.push({label:'Replacement · ' + replacementState(p),
+        detail:Object.entries(fileCapabilities(p)).map(([key,state])=>key + ' ' + state).join(' · ')});
+    }
     if (p.state() === 'granted' || p.state() === 'readyToConnect') add('revokeAiAccess', 'Revoke AI Access', 'Stop all agents, keep personal resources');
     else if (active && p.policy.aiAccess && p.policy.aiAccess !== 'disabled') add('grantAiAccess','Grant AI Access');
     add('manageAiPermissions', 'Manage AI Permissions', this.summary(p).split('\n').slice(2).join(' · '), projectDescription(p));
@@ -218,13 +229,37 @@ export class ProjectControls {
     check();
     if (choice !== 'ssh') await p.explicit('files');
     if (choice !== 'files') { check(); await p.explicit('ssh'); }
+    if (p.isRemote && p.filesConnected && !sshOnly) {
+      await this.revealRemote(p);
+      void this.offerCleanup(p).catch(()=>undefined);
+    }
     this.render();
+  }
+
+  private async offerCleanup(p: Project) {
+    const check = checkChoice(p);
+    const count = await pendingRemoteCleanup(p);
+    if (!count) return;
+    check();
+    const action = await vscode.window.showInformationMessage(
+      p.label + ' · ' + count + ' staged files may remain after interrupted transfers.', 'Clean Verified Files');
+    if (!action) return;
+    check();
+    const result = await p.run(p.config,'removeRemoteStages','.',()=>cleanupRemoteStages(p));
+    void vscode.window.showInformationMessage(p.label + ' · Removed ' + result.removed + ' verified files. Review ' + result.retained + ' remaining files.');
+  }
+
+  private async revealRemote(project: Project) {
+    try {
+      await app.remoteExplorer?.showProject(project.service.id);
+    } catch { void vscode.window.showWarningMessage(project.label + ' · Connected. Refresh Remote Explorer to view the files.'); }
   }
 
   async disconnect(p: Project) {
     const check = checkChoice(p);
     p.setPaused(true);
     try {
+      if (p.isRemote) await this.documents?.beforeClose(p);
       if (p.busy) await confirm(p.label + ' · Disconnect?', 'Disconnect',
         'Terminals and tunnels will close. Check unfinished server changes before retrying.');
       check();
@@ -290,20 +325,22 @@ export class ProjectControls {
     }
   }
 
-  async history(p: Project) {
+  async history(p: Project,operationId?:string) {
     const entries = p.journal.entries();
     const rows = entries.map(entry => ({
       label:new Date(entry.time).toLocaleString() + ' · ' + entry.source + ' · ' + entry.action,
       description:(entry.profile || 'Base') + ' · ' + entry.environment + ' · ' + entry.status,
       detail:[entry.requestId,entry.operationId,entry.reviewed ? 'Reviewed' : undefined].filter(Boolean).join(' · '), entry,
     }));
-    const item = await vscode.window.showQuickPick(rows,{title:p.saved.label + ' · Activity History', matchOnDetail:true,
+    const item = operationId ? rows.find(row=>row.entry.operationId===operationId) :
+      await vscode.window.showQuickPick(rows,{title:p.saved.label + ' · Activity History', matchOnDetail:true,
       placeHolder:'Find an operation or request ID'});
     if (!item) return;
     const {entry} = item;
     const review = !entry.reviewed && entry.ended && ['unknown','conflict'].includes(entry.status);
     const choice = await vscode.window.showQuickPick([
-      ...entry.items.map(step => ({label:step.path, description:step.state, detail:step.sha256})),
+      {label:entry.source + ' · ' + entry.action, description:entry.status, detail:entry.warning || entry.error},
+      ...entry.items.map(step => ({label:[step.path,step.destination].filter(Boolean).join(' → '), description:step.state, detail:step.sha256})),
       {label:'Check the actual server state before repeating an unconfirmed change.',
         detail:'Compare file bytes and both names after a move. For commands or SQL check their independent effects.'},
       ...(review ? [{label:'Mark Verification Reviewed', review:true}] : []),
