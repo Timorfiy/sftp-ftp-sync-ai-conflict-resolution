@@ -302,4 +302,21 @@ describe('Remote document state and controlled provider races', () => {
     expect(writes).toEqual([file]);
     expect(project.run.mock.calls.at(-1)[4]).toBe(true);
   });
+
+  test('T48: a discard decision does not cover text typed after disconnect review began', async () => {
+    await docs.open(project, file);
+    ui.replace('original edit');
+    const choice = deferred();
+    const prompt = jest.spyOn(ui.window, 'showWarningMessage').mockImplementationOnce(() => choice.promise);
+    try {
+      const closing = docs.beforeClose(project);
+      ui.replace('more recent edit');
+      ui.answers.push('Discard Changes');
+      choice.release('Discard Local Changes');
+      await expect(closing).rejects.toMatchObject({ code: 'local_changed' });
+      expect(ui.current().text).toBe('more recent edit');
+      expect(ui.current().isDirty).toBe(true);
+      expect(writes).toEqual([]);
+    } finally { prompt.mockRestore(); }
+  });
 });

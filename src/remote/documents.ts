@@ -633,6 +633,7 @@ export class RemoteDocuments implements vscode.Disposable {
   async showChanges(p: Project): Promise<void> {
     requireTrust();
     if (!p.active || !p.isRemote || !this.registry.all.includes(p)) return fail('target_changed');
+    const generation = p.generation;
     const items = this.cache.all(p).flatMap(meta => {
       const state = this.state(meta);
       return state ? [{ label: meta.path, description: (meta.profile || 'Base') + ' · ' + labels[state],
@@ -644,6 +645,7 @@ export class RemoteDocuments implements vscode.Disposable {
     }
     const selected = await vscode.window.showQuickPick(items, { title: p.label + ' · Unpublished Changes', ignoreFocusOut: true });
     if (!selected) return;
+    if (!p.active || p.generation !== generation) fail('session_revoked');
     const meta = selected.meta;
     const check = this.provider.checkpoint(meta);
     const action = await choose(identity(meta), [
@@ -652,6 +654,7 @@ export class RemoteDocuments implements vscode.Disposable {
       ['discard', 'Discard Local Changes'],
     ]);
     check();
+    if (!p.active || p.generation !== generation) fail('session_revoked');
     if (action === 'open') await this.provider.show(meta);
     else if (action === 'compare') await this.compare(meta);
     else if (action === 'discard') await this.discard(meta);
@@ -664,6 +667,7 @@ export class RemoteDocuments implements vscode.Disposable {
     const entries = changes();
     if (!entries.length) return;
     const generation = p.generation;
+    const review = entries.map(meta => this.provider.checkpoint(meta));
     const answer = await vscode.window.showWarningMessage(p.label + ' · Keep unpublished work?', {
       modal: true, detail: entries.length + ' working copies. Keeping them does not publish on the next connection.',
     }, 'Keep Locally', ...(p.filesConnected ? ['Save to Server'] : []), 'Discard Local Changes');
@@ -672,8 +676,9 @@ export class RemoteDocuments implements vscode.Disposable {
       await confirm('Discard all selected working changes?', 'Discard Changes',
         entries.map(meta => meta.path).slice(0, 10).join('\n') + '\nUnpublished edits may be your only copy.');
     }
-    for (const meta of entries) {
+    for (const [index, meta] of entries.entries()) {
       if (!p.active || p.generation !== generation || this.target(meta) !== p) fail('session_revoked');
+      review[index]();
       if (answer === 'Save to Server') await this.publish(p, meta, true);
       else if (answer === 'Discard Local Changes') await this.discard(meta, true);
       else await this.provider.save(meta);
