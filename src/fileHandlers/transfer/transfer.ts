@@ -17,9 +17,14 @@ import {
   isConflictStatePathOrAncestor,
 } from './conflictStateIsolation';
 import { withPathFailure } from '../../errors/actionable';
-import { createDownloadDirectory } from '../../modules/watcherSuppression';
+import { createDownloadDirectory, suppressWatcherFor } from '../../modules/watcherSuppression';
 import { assertActivityNotCancelled, discoverActivityItem, recordActivityAction, settleActivityChildren, currentActivity } from '../../modules/activity';
 import { toLocalPath } from '../../helper/paths';
+import { localPathKey } from '../../helper/localPaths';
+import { requireSafeLocalPath } from '../../helper/safeLocalPath';
+import { codeError } from '../../access/storage';
+import { changeRemote, inspectPath } from '../../core/fs/guardedPath';
+import { recordBackupChange } from '../../core/backup';
 
 export interface FileTransferContext {
   srcFsPath: string;
@@ -33,9 +38,14 @@ export interface FileTransferContext {
   sha256?: string;
   conflictOverwrite?: boolean;
   conflictReport?: ConflictReportRef;
+  expectedRemoteSha256?: string;
+  expectedLocalSha256?: string;
 }
 
 export interface TransferLifecycleOption {
+  serviceConfig?: TransferTaskTransferOption['serviceConfig'];
+  localBasePath?: string;
+  agentUpload?: boolean;
   skipUpload?: (remotePath: string) => Promise<boolean>;
   beforeFileTransfer?: (context: FileTransferContext) => Promise<void>;
   afterFileTransfer?: (context: FileTransferContext) => Promise<void>;
@@ -95,9 +105,10 @@ interface BaseTransferHandleConfig {
   srcFs: FileSystem;
   targetFs: FileSystem;
   transferDirection: TransferDirection;
+  transferOption: TransferLifecycleOption;
 }
 
-interface TransferHandleConfig<T> extends BaseTransferHandleConfig {
+interface TransferHandleConfig<T extends TransferLifecycleOption> extends BaseTransferHandleConfig {
   transferOption: T;
 }
 
@@ -129,14 +140,25 @@ function targetOperation<T>(
   return withPathFailure(targetPathKind(direction), operation);
 }
 
-function ensureTargetDirectory(config: BaseTransferHandleConfig, dir: string) {
+async function ensureTargetDirectory(config: BaseTransferHandleConfig, dir: string) {
   const connection = currentActivity()?.connection;
   const localPath = config.transferDirection === TransferDirection.REMOTE_TO_LOCAL ? dir
     : connection ? toLocalPath(dir, connection.remotePath, connection.basePath) : config.srcFsPath;
-  return recordActivityAction('mkdir', localPath, config.transferDirection === TransferDirection.LOCAL_TO_REMOTE ? dir : '', () => targetOperation(config.transferDirection, () =>
-    config.transferDirection === TransferDirection.REMOTE_TO_LOCAL
-      ? createDownloadDirectory(dir, () => config.targetFs.ensureDir(dir))
-      : config.targetFs.ensureDir(dir)
+  const managed = config.transferOption.serviceConfig;
+  const download = config.transferDirection === TransferDirection.REMOTE_TO_LOCAL;
+  const check = () => {
+    managed?.assertCurrent?.(localPath);
+    if (!download) managed?.assertCurrent?.(config.srcFsPath);
+  };
+  check();
+  if (managed?.assertCurrent) {
+    if (download && config.transferOption.localBasePath) {
+      await requireSafeLocalPath(config.transferOption.localBasePath, dir, { type: 'directory', allowMissingLeaf: true });
+    } else if (!download && await inspectPath(config.targetFs, dir, FileType.Directory, check)) return;
+  }
+  return recordActivityAction('mkdir', localPath, download ? '' : dir, () => targetOperation(config.transferDirection, () =>
+    download ? createDownloadDirectory(dir, () => { check(); return config.targetFs.ensureDir(dir); })
+      : changeRemote(dir, check, () => config.targetFs.ensureDir(dir))
   ));
 }
 
@@ -175,7 +197,14 @@ function toHash<T, R = T>(items: T[], key: string, transform?: (a: T) => R): { [
     const transformedItem = transform ? transform(item) : item;
     hash[transformedItem[key]] = transformedItem;
     return hash;
-  }, {});
+  }, Object.create(null));
+}
+
+function assertListedEntry(entry: FileEntry, parent: string, fs: FileSystem) {
+  if (!entry.name || /[\\/\p{Cc}]/u.test(entry.name) || entry.name === '.' || entry.name === '..' ||
+      entry.fspath !== fs.pathResolver.join(parent, entry.name)) {
+    throw codeError('unsafe_path', 'The directory contains an ambiguous filename.');
+  }
 }
 
 async function transferFolder(
@@ -190,6 +219,8 @@ async function transferFolder(
   if (transferOption.ignore && transferOption.ignore(srcFsPath)) {
     return;
   }
+
+  await checkFolder(config);
 
   // Need this to make sure file can correct transfer
   await ensureTargetDirectory(config, targetFsPath);
@@ -210,6 +241,8 @@ async function transferFolder(
   );
   await settleActivityChildren(
     fileEntries.map(async file => {
+      if (transferOption.serviceConfig?.assertCurrent) assertListedEntry(file, srcFsPath, srcFs);
+      if (transferOption.ignore?.(file.fspath)) return;
       const accurateFile = await sourceOperation(
         config.transferDirection,
         () => ensureAccurateFileEntry(file, srcFs)
@@ -250,6 +283,15 @@ async function transferFile(
 
   if (config.transferDirection === TransferDirection.LOCAL_TO_REMOTE &&
       await config.transferOption.skipUpload?.(config.targetFsPath)) return;
+  const security = config.transferOption.serviceConfig;
+  const localPath = localPathForTransfer(config.transferDirection, config.srcFsPath, config.targetFsPath);
+  security?.assertCurrent?.(localPath);
+  if (security?.assertCurrent && config.transferOption.localBasePath) {
+    const upload = config.transferDirection === TransferDirection.LOCAL_TO_REMOTE;
+    await requireSafeLocalPath(config.transferOption.localBasePath, localPath, { type: 'file', allowMissingLeaf: !upload });
+    if (upload && security.conflictCheck) await inspectPath(config.targetFs, config.targetFsPath, FileType.File,
+      () => security.assertCurrent?.(localPath));
+  }
   const lifecycleContext: FileTransferContext = {
     srcFsPath: config.srcFsPath,
     targetFsPath: config.targetFsPath,
@@ -274,6 +316,8 @@ async function transferFile(
     ...config.transferOption,
     mtime: lifecycleContext.sourceMtime,
     sourceSize: lifecycleContext.sourceSize,
+    expectedRemoteSha256: lifecycleContext.expectedRemoteSha256,
+    expectedLocalSha256: lifecycleContext.expectedLocalSha256,
     backupPriority: lifecycleContext.conflictOverwrite ? 'conflict' as const : 'normal' as const,
     onTransferSuccess: config.transferOption.afterFileTransfer
       ? (sha256?: string) => {
@@ -315,6 +359,10 @@ async function transferWithType(
   if (accessesConflictState(config)) {
     return;
   }
+  if (config.transferOption.ignore?.(config.srcFsPath)) return;
+  if (fileType === FileType.SymbolicLink && config.transferOption.serviceConfig?.assertCurrent) {
+    throw codeError('unsafe_path', 'Symbolic links cannot be transferred.');
+  }
   switch (fileType) {
     case FileType.Directory:
       await transferFolder(config, collect);
@@ -335,12 +383,14 @@ async function transferWithType(
           );
         }
       }
-      // <<< save before upload: start
       if (config.transferDirection === TransferDirection.LOCAL_TO_REMOTE) {
+        config.transferOption.serviceConfig?.assertCurrent?.(config.srcFsPath);
         const textDocuments = getOpenTextDocuments();
-        const document = textDocuments.find(doc => doc.fileName === config.srcFsPath);
+        const document = textDocuments.find(doc => doc.fileName && localPathKey(doc.fileName) === localPathKey(config.srcFsPath));
         if (document && !document.isClosed && document.isDirty) {
-          await document.save();
+          if (config.transferOption.agentUpload || !await document.save()) {
+            throw codeError('dirty_local_buffer', 'Save or revert the unsaved editor buffer before publishing this file.');
+          }
           // Update mtime after file was saved
           const stat = await sourceOperation(config.transferDirection, () =>
             config.srcFs.lstat(config.srcFsPath)
@@ -350,7 +400,6 @@ async function transferWithType(
           logger.info('save before upload.');
         }
       }
-      // save before upload: end >>>
       await transferFile(config, fileType, collect);
       break;
     default:
@@ -381,27 +430,57 @@ async function removeFile(
     direction === TransferDirection.LOCAL_TO_REMOTE ? 'remote' : 'local';
 
   const connection = currentActivity()?.connection;
-  const localPath = direction === TransferDirection.REMOTE_TO_LOCAL ? file
+  const security = option.serviceConfig;
+  const remote = direction === TransferDirection.LOCAL_TO_REMOTE;
+  const localPath = !remote ? file : security && option.localBasePath
+    ? toLocalPath(file, security.remotePath, option.localBasePath)
     : connection ? toLocalPath(file, connection.remotePath, connection.basePath) : file;
-  await recordActivityAction('delete', localPath, direction === TransferDirection.LOCAL_TO_REMOTE ? file : '', async () => {
-  switch (fileType) {
-    case FileType.Directory:
-      await targetOperation(direction, () =>
-        fileOperations.removeDir(file, fs, option)
-      );
-      logger.info(`${side} folder removed: ${file}`);
-      break;
-    case FileType.File:
-    case FileType.SymbolicLink:
-      await targetOperation(direction, () =>
-        fileOperations.removeFile(file, fs, option)
-      );
-      logger.info(`${side} file removed: ${file}`);
-      break;
-    default:
-      break;
-  }
+  await recordActivityAction('delete', localPath, remote ? file : '', async () => {
+    const check = () => security?.assertCurrent?.(localPath);
+    check();
+    if (security?.assertCurrent) {
+      if (fileType !== FileType.File && fileType !== FileType.Directory) {
+        throw codeError('unsafe_path', 'Only regular files and directories can be removed by sync.');
+      }
+      if (remote) await inspectPath(fs, file, fileType, check);
+      else if (option.localBasePath) {
+        await requireSafeLocalPath(option.localBasePath, file, { type: fileType === FileType.Directory ? 'directory' : 'file' });
+      }
+      // syncOption.delete deliberately does not promise deletion backups,
+      // but it must not recursively remove excluded or newly appeared files.
+      if (fileType === FileType.Directory) {
+        for (const child of await fs.list(file)) {
+          assertListedEntry(child, file, fs);
+          await removeFile(child.fspath, fs, child.type, option, direction);
+        }
+      }
+      check();
+      const remove = () => fileType === FileType.Directory ? fs.rmdir(file, false) : fs.unlink(file);
+      if (remote) {
+        await changeRemote(file, check, remove);
+        await recordBackupChange(security, file).catch(() => logger.warn('Refresh the backup history after sync.'));
+      } else {
+        suppressWatcherFor(file);
+        await remove();
+      }
+      return;
+    }
+    if (fileType === FileType.Directory) await targetOperation(direction, () => fileOperations.removeDir(file, fs, option));
+    else if (fileType === FileType.File || fileType === FileType.SymbolicLink) {
+      await targetOperation(direction, () => fileOperations.removeFile(file, fs, option));
+    }
+    logger.info(`${side} entry removed: ${file}`);
   });
+}
+
+async function checkFolder(config: BaseTransferHandleConfig) {
+  const { serviceConfig, localBasePath } = config.transferOption;
+  if (!serviceConfig?.assertCurrent || !localBasePath) return;
+  const download = config.transferDirection === TransferDirection.REMOTE_TO_LOCAL;
+  const file = download ? config.targetFsPath : config.srcFsPath;
+  serviceConfig.assertCurrent(file);
+  await requireSafeLocalPath(localBasePath, file, { type: 'directory', allowMissingLeaf: download });
+  if (download) await inspectPath(config.srcFs, config.srcFsPath, FileType.Directory, () => serviceConfig.assertCurrent?.(file));
 }
 
 async function _sync(
@@ -418,8 +497,14 @@ async function _sync(
     return;
   }
 
+  await checkFolder(config);
+
   const altDirection = getAltDirection(transferDirection);
   const syncFiles = async (srcFileEntries: FileEntry[], desFileEntries: FileEntry[]) => {
+    if (transferOption.serviceConfig?.assertCurrent) {
+      for (const file of srcFileEntries) assertListedEntry(file, srcFsPath, srcFs);
+      for (const file of desFileEntries) assertListedEntry(file, targetFsPath, targetFs);
+    }
     const srcFileTable = toHash(srcFileEntries, 'id', fileEntry => ({
       ...fileEntry,
       id: fileEntry.name,
@@ -444,6 +529,10 @@ async function _sync(
 
       // files exist on both side
       if (desFile) {
+        if (transferOption.serviceConfig?.assertCurrent &&
+          (srcFile.type !== desFile.type || srcFile.type === FileType.SymbolicLink || srcFile.type === FileType.Unknown)) {
+          throw codeError('unsafe_path', 'Sync cannot replace a different entry type or follow links.');
+        }
         if (transferOption.ignoreExisting) {
           continue;
         }

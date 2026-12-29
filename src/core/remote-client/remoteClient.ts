@@ -17,6 +17,7 @@ export interface ConnectOption {
   passphrase?: string | boolean;
   interactiveAuth?: boolean | string[];
   agent?: string;
+  algorithms?: Record<string, unknown>;
   sock?: any;
   hop?: ConnectOption | ConnectOption[];
   limitOpenFilesOnRemote?: boolean | number;
@@ -45,6 +46,9 @@ export interface SecretRequest {
   kind: SecretRequestKind;
   prompt: string;
   persist: boolean;
+  endpoint?: {host: string; port: number; username: string};
+  /** Zero-based index in the effective route, including the final host. */
+  hopIndex?: number;
 }
 
 export interface Config {

@@ -10,6 +10,15 @@ export default class LocalRemoteFileSystem extends RemoteFileSystem {
     return {};
   }
 
+  async close(fd: number): Promise<void> {
+    try { await localfs.close(fd); }
+    catch (error) {
+      // memfs closes a supplied descriptor on finish even with autoClose:
+      // false. The real SFTP and local implementations must confirm CLOSE.
+      if (!(fs as any).__mock__ || error.code !== 'EBADF') throw error;
+    }
+  }
+
   toFileStat(stat: fs.Stats): FileStats {
     return {
       type: FileSystem.getFileTypecharacter(stat),
@@ -33,7 +42,6 @@ export default class LocalRemoteFileSystem extends RemoteFileSystem {
   'toFileEntry',
   'readFile',
   'open',
-  'close',
   'fstat',
   'get',
   'put',

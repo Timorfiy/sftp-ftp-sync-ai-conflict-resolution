@@ -1,182 +1,81 @@
-'use strict';
-// The module 'vscode' contains the VS Code extensibility API
-// Import the module and reference it with the alias vscode in your code below
 import * as vscode from 'vscode';
-import { initializeUploadBridge } from './mcp/uploadBridge';
-import { runMcpUpload } from './mcp/uploadRunner';
-import { runMcpFiles } from './mcp/fileRunner';
-import { getConflictMcpConfiguration } from './fileHandlers/transfer/conflictBridge';
+import * as path from 'path';
 import app from './app';
 import initCommands from './initCommands';
 import { reportError } from './helper';
 import fileActivityMonitor from './modules/fileActivityMonitor';
-import { tryLoadConfigs } from './modules/config';
-import {
-  getAllFileService,
-  createFileService,
-  disposeFileService,
-  migrateLoadedServiceCredentials,
-} from './modules/serviceManager';
-import { getWorkspaceFolders, setContextValue } from './host';
+import { getWorkspaceFolders, setContextValue, registerCommand } from './host';
 import RemoteExplorer from './modules/remoteExplorer';
 import { initSecrets } from './modules/secrets';
 import { transferQueueProvider } from './modules/transferQueue';
 import { remoteBackupsProvider, backupContentProvider, BACKUP_SCHEME } from './modules/remoteBackups';
-import { registerCommand } from './host';
+import { initBackupCatalog } from './core/backup';
 import { initRemoteBaselineStore } from './fileHandlers/transfer/remoteBaseline';
-import {
-  disposeConflictBridge,
-  initializeConflictBridge,
-} from './fileHandlers/transfer/conflictBridge';
-import {
-  COMMAND_TRANSFER_QUEUE_CANCEL,
-  COMMAND_TRANSFER_QUEUE_CLEAR,
-} from './constants';
-import { registerConflictMcpProvider } from './mcp/registration';
+import { disposeConflictBridge, initializeConflictBridge, listConflictState } from './fileHandlers/transfer/conflictBridge';
+import { COMMAND_TRANSFER_QUEUE_CANCEL, COMMAND_TRANSFER_QUEUE_CLEAR } from './constants';
 import { initializeErrorReporter } from './errors';
 import { initializeActivityUi } from './ui/activity';
 import { activityStore } from './modules/activity';
-import { listConflictState } from './fileHandlers/transfer/conflictBridge';
-import { registerLocalPathRoot } from './helper/localPaths';
+import { Projects } from './access/registry';
+import { ProjectControls } from './access/controls';
+import { trusted } from './access/guards';
 
-async function setupWorkspaceFolder(dir) {
-  const configs = await tryLoadConfigs(dir);
-  configs.forEach(config => {
-    createFileService(config, dir);
-  });
-}
+let projects: Projects | undefined;
 
-function setup(workspaceFolders: readonly vscode.WorkspaceFolder[]) {
-  fileActivityMonitor.init();
-  const pendingInits = workspaceFolders.map(folder => setupWorkspaceFolder(folder.uri.fsPath));
-
-  return Promise.all(pendingInits);
-}
-
-// this method is called when your extension is activated
-// your extension is activated the very first time the command is executed
 export async function activate(context: vscode.ExtensionContext) {
   initializeErrorReporter(context);
-  initRemoteBaselineStore(context.workspaceState);
-  initSecrets(context);
-
-  try {
-    initCommands(context);
-  } catch (error) {
-    reportError(error, 'initCommands');
-  }
-
-  const workspaceFolders = getWorkspaceFolders();
-  if (!workspaceFolders) {
-    return;
-  }
-
-  const pathRoots = new Map<string, () => void>();
-  const addPathRoot = (folder: vscode.WorkspaceFolder) => {
-    if (!pathRoots.has(folder.uri.fsPath)) pathRoots.set(folder.uri.fsPath, registerLocalPathRoot(folder.uri.fsPath));
-  };
-  workspaceFolders.forEach(addPathRoot);
-  context.subscriptions.push({ dispose: () => {
-    for (const release of pathRoots.values()) release();
-    pathRoots.clear();
-  } });
-  context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(event => {
-    for (const folder of event.removed) {
-      pathRoots.get(folder.uri.fsPath)?.();
-      pathRoots.delete(folder.uri.fsPath);
-    }
-    event.added.forEach(addPathRoot);
-  }));
-
-  await initializeConflictBridge(
-    workspaceFolders.map(folder => folder.uri.fsPath),
-    String(context.extension.packageJSON.version || '0.1.0'),
-    { globalStorageRoot: context.globalStorageUri.fsPath }
-  );
-  context.subscriptions.push(registerConflictMcpProvider(context, workspaceFolders));
-  context.subscriptions.push(await initializeUploadBridge(
-    getConflictMcpConfiguration(String(context.extension.packageJSON.version), new Map()),
-    runMcpUpload, runMcpFiles
-  ));
-  initializeActivityUi(context);
-  for (const record of await listConflictState(workspaceFolders.map(folder => folder.uri.fsPath))) {
-    if (record.status === 'uploaded' || record.status === 'cancelled') continue;
-    activityStore.registerConflict({ id: record.id, status: record.status, revision: record.revision, reason: record.reason },
-      record.localFile, record.remoteFile, record.workspaceRoot);
-  }
-
-  setContextValue('enabled', true);
-  app.sftpBarItem.show();
-  // Note: AppState holds a single observer, so this must stay the only
-  // subscribe call - a second one would silently replace this handler.
-  app.state.subscribe(_ => {
-    activityStore.changed();
-    const currentText = app.sftpBarItem.getText();
-    // current is showing profile
-    if (currentText.startsWith('SFTP')) {
-      app.sftpBarItem.reset();
-    }
-    if (app.remoteExplorer) {
-      app.remoteExplorer.refresh();
-    }
-
-    // The watcher config is resolved per profile, so it has to be rebuilt.
-    getAllFileService().forEach(fileService => {
-      try {
-        fileService.reloadWatcher();
-      } catch (error) {
-        // A profile that fails validation shouldn't stop the others.
-        reportError(error, `reload watcher for ${fileService.name || fileService.baseDir}`);
-      }
+  const registry = projects = new Projects(context);
+  const controls = new ProjectControls(registry);
+  let started = false;
+  const start = async () => {
+    if (started || !trusted()) return;
+    started = true;
+    const folders = (getWorkspaceFolders() || []).filter(folder => folder.uri.scheme === 'file');
+    initRemoteBaselineStore(context.workspaceState);
+    initSecrets(context);
+    initBackupCatalog(path.join(context.globalStorageUri.fsPath, 'backup-catalog'));
+    await registry.start();
+    const roots = folders.map(folder => folder.uri.fsPath);
+    await initializeConflictBridge(roots, String(context.extension.packageJSON.version), {
+      globalStorageRoot: registry.root,
     });
-  });
-  try {
-    await setup(workspaceFolders);
-    await migrateLoadedServiceCredentials();
-    setContextValue('hasConfig', getAllFileService().length > 0);
+    try { initCommands(context); }
+    catch (error) { reportError(error, 'initCommands'); }
+    initializeActivityUi(context);
+    for (const record of await listConflictState(roots)) {
+      if (record.status === 'uploaded' || record.status === 'cancelled') continue;
+      activityStore.registerConflict({ id:record.id, status:record.status, revision:record.revision, reason:record.reason },
+        record.localFile, record.remoteFile, record.workspaceRoot);
+    }
+    fileActivityMonitor.init();
+    setContextValue('enabled', true);
+    setContextValue('hasConfig', registry.all.length > 0);
+    app.sftpBarItem.show();
     app.remoteExplorer = new RemoteExplorer(context);
-
-    context.subscriptions.push(
-      vscode.window.registerTreeDataProvider('remoteBackups', remoteBackupsProvider)
-    );
-
-    const remoteBackupsView = vscode.window.createTreeView('remoteBackups', {
-      treeDataProvider: remoteBackupsProvider,
-    });
-    remoteBackupsProvider.setTreeView(remoteBackupsView);
-    context.subscriptions.push(remoteBackupsView);
-
-    context.subscriptions.push(
-      vscode.workspace.registerTextDocumentContentProvider(BACKUP_SCHEME, backupContentProvider)
-    );
-
-    context.subscriptions.push(
+    const backups = vscode.window.createTreeView('remoteBackups', {treeDataProvider:remoteBackupsProvider});
+    remoteBackupsProvider.setTreeView(backups);
+    context.subscriptions.push(backups, vscode.workspace.registerTextDocumentContentProvider(BACKUP_SCHEME, backupContentProvider),
       app.remoteExplorer.onDidChangeSelection(event => {
-        const selectedFile = event.selection.find(item => !item.isDirectory);
-        if (selectedFile) {
-          remoteBackupsProvider.setSelectedFile(selectedFile.resource.remoteId, selectedFile.resource.fsPath);
-        } else {
-          remoteBackupsProvider.clearSelectedFile();
-        }
-      })
-    );
-
-    registerCommand(context, COMMAND_TRANSFER_QUEUE_CANCEL, (item: any) => {
-      if (item && item.id) {
-        transferQueueProvider.cancel(item.id);
-      }
+        const selected = event.selection[0];
+        const project = selected && registry.all.find(p => p.service.id === selected.resource.remoteId);
+        if (project) registry.select(project);
+        if (selected && !selected.isDirectory) {
+          remoteBackupsProvider.setSelectedFile(selected.resource.remoteId, selected.resource.fsPath);
+        } else remoteBackupsProvider.clearSelectedFile();
+      }));
+    registerCommand(context, COMMAND_TRANSFER_QUEUE_CANCEL, item => {
+      if (item?.id) transferQueueProvider.cancel(item.id);
     });
-
-    registerCommand(context, COMMAND_TRANSFER_QUEUE_CLEAR, () => {
-      transferQueueProvider.clearCompleted();
-    });
-  } catch (error) {
-    reportError(error);
-  }
+    registerCommand(context, COMMAND_TRANSFER_QUEUE_CLEAR, () => transferQueueProvider.clearCompleted());
+    controls.render();
+  };
+  context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => void start().catch(error => reportError(error))));
+  await start();
 }
 
 export async function deactivate() {
   fileActivityMonitor.destory();
-  getAllFileService().forEach(disposeFileService);
+  await projects?.dispose();
+  projects = undefined;
   await disposeConflictBridge();
 }

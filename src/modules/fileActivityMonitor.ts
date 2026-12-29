@@ -29,6 +29,10 @@ import {
 import { isConflictPathActive } from '../fileHandlers/transfer/conflictBridge';
 import { withActivityOrigin } from './activity';
 
+let reload: ((workspace: string) => Promise<void>) | undefined;
+export function setConfigurationReload(handler?: (workspace: string) => Promise<void>) {
+  reload = handler;
+}
 let workspaceWatcher: vscode.Disposable;
 let willRenameWatcher: vscode.Disposable;
 let didRenameWatcher: vscode.Disposable;
@@ -41,6 +45,7 @@ export async function handleConfigSave(uri: vscode.Uri) {
   }
 
   const workspacePath = workspaceFolder.uri.fsPath;
+  if (reload) return reload(workspacePath);
 
   try {
     const configs = await readConfigsFromFile(uri.fsPath);
@@ -74,7 +79,9 @@ async function handleFileSave(uri: vscode.Uri) {
 
   const config = fileService.getConfig();
   if (config.uploadOnSave) {
-    const fspath = await realpathSync.native(uri.fsPath);
+    if (fileService.access && !fileService.access.canAutomate()) return;
+    const fspath = realpathSync.native(uri.fsPath);
+    if (fileService.access && getFileService(vscode.Uri.file(fspath)) !== fileService) return;
     uri = vscode.Uri.file(fspath);
     logger.info(`[file-save] ${fspath}`);
     try {
@@ -155,12 +162,16 @@ async function downloadOnOpen(uri: vscode.Uri) {
 
   const config = fileService.getConfig();
   if (config.downloadOnOpen) {
+    if (fileService.access && !fileService.access.canAutomate()) return;
+    const epoch = fileService.access?.generation;
     if (config.downloadOnOpen === 'confirm') {
       const isConfirm = await showConfirmMessage('Do you want SFTP to download this file?');
       if (!isConfirm) return;
     }
 
     const fspath = uri.fsPath;
+    if (fileService.access && (!fileService.access.canAutomate() || fileService.access.generation !== epoch ||
+      getFileService(uri) !== fileService)) return;
     logger.info(`[file-open] ${fspath}`);
     try {
       await withActivityOrigin('open', () => downloadFile(uri));
@@ -176,6 +187,7 @@ function autoRenameEnabled(fileService: ReturnType<typeof getFileService>) {
     return false;
   }
 
+  if (fileService.access && !fileService.access.canAutomate()) return false;
   const { watcher } = fileService.getConfig();
   return Boolean(watcher && watcher.autoRename);
 }
@@ -196,13 +208,17 @@ function suppressWatcherForRename(e: vscode.FileWillRenameEvent) {
 }
 
 async function handleFileRename(e: vscode.FileRenameEvent) {
-  for (const { oldUri, newUri } of e.files) {
+  const files = e.files.map(pair => {
+    const service = getFileService(pair.oldUri);
+    return { ...pair, service, generation: service?.access?.generation };
+  });
+  for (const { oldUri, newUri, service, generation } of files) {
     if (!isValidFile(oldUri) || !isInWorkspace(oldUri.fsPath)) {
       continue;
     }
 
     const fileService = getFileService(oldUri);
-    if (!autoRenameEnabled(fileService)) {
+    if (service !== fileService || generation !== fileService?.access?.generation || !autoRenameEnabled(fileService)) {
       continue;
     }
 
@@ -234,11 +250,12 @@ async function handleFileRename(e: vscode.FileRenameEvent) {
     } catch (error) {
       logger.error(error, `rename ${oldUri.fsPath}`);
 
-      // The rename didn't happen, so nothing is holding the new path on the
-      // server. Most often the source was never uploaded in the first place,
-      // and a plain upload is the right answer.
-      releaseWatcherSuppression(newUri.fsPath);
-      if (config.watcher && config.watcher.autoUpload) {
+      // Only a positively verified missing source and free target can become a new upload.
+      suppressWatcherFor(oldUri.fsPath);
+      suppressWatcherFor(newUri.fsPath);
+      if (error?.code === 'SOURCE_NOT_FOUND_TARGET_FREE' && config.watcher?.autoUpload &&
+        (!fileService.access || (fileService.access.canAutomate() && generation === fileService.access.generation))) {
+        releaseWatcherSuppression(newUri.fsPath);
         try {
           await withActivityOrigin('watcher', () => upload(newUri));
         } catch (uploadError) {
@@ -289,11 +306,11 @@ function init() {
       return;
     }
 
-    downloadOnOpen(doc.uri);
+    void downloadOnOpen(doc.uri).catch(error => reportError(error));
   });
 
   watchWorkspace({
-    onDidSaveFile: handleFileSave,
+    onDidSaveFile: uri => { void handleFileSave(uri).catch(error => reportError(error)); },
     onDidSaveSftpConfig: handleConfigSave,
   });
 

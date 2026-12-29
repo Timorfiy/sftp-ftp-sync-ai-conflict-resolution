@@ -1,0 +1,368 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import { randomUUID } from 'crypto';
+import { getConfigPath, loadConfigEntries } from '../modules/config';
+import { createFileService, disposeFileService, migrateLoadedServiceCredentials, setInvalidContexts } from '../modules/serviceManager';
+import { setConfigurationReload } from '../modules/fileActivityMonitor';
+import { localPathContains, localPathKey, registerLocalPathRoot } from '../helper/localPaths';
+import { setContextValue } from '../host';
+import { SETTING_KEY_REMOTE } from '../constants';
+import { activityStore } from '../modules/activity';
+import type FileService from '../core/fileService';
+import type { ServiceConfig } from '../core/fileService';
+import { workspaceBucketId } from '../fileHandlers/transfer/conflictStateStore';
+import { FolderStore, localIdentity, newConnection, SavedConnection } from './state';
+import { Project, ProjectChange, ProjectHost } from './project';
+import { codeError, digest, privateDirectory, SerialWrites } from './storage';
+import { requireTrust, trusted } from './guards';
+import app from '../app';
+
+function sameLocation(a: ServiceConfig, b: ServiceConfig) {
+  return a.host?.toLowerCase() === b.host?.toLowerCase() && a.username === b.username &&
+    a.port === b.port && a.protocol === b.protocol && a.secure === b.secure;
+}
+function exists(pid: number) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; }
+}
+
+/** Only one extension host in the same editor data directory can own an open root. */
+async function claimWindow(root: string, bucket: string) {
+  const parent = path.join(root, 'owners');
+  await privateDirectory(parent);
+  const filename = path.join(parent, bucket + '.owner');
+  const token = randomUUID();
+  const marker = process.pid + ' ' + token;
+  try {
+    await fs.promises.writeFile(filename, marker, { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    const stat = await fs.promises.lstat(filename);
+    if (!stat.isFile() || stat.size > 100) throw codeError('state_invalid', 'Check the private window record.');
+    const previous = await fs.promises.readFile(filename, 'utf8');
+    const pid = Number(previous.split(' ')[0]);
+    if (!pid || exists(pid)) throw codeError('ambiguous_workspace', 'This folder is already open in another SFTP window. Close it and reload.');
+    const recovery = filename + '.recovery';
+    await fs.promises.writeFile(recovery, marker, { mode: 0o600, flag: 'wx' });
+    try {
+      if (await fs.promises.readFile(filename, 'utf8') !== previous) throw codeError('ambiguous_workspace', 'Reload the workspace.');
+      await fs.promises.unlink(filename);
+      await fs.promises.writeFile(filename, marker, { mode: 0o600, flag: 'wx' });
+    } finally { await fs.promises.unlink(recovery); }
+  }
+  return async () => {
+    if (await fs.promises.readFile(filename, 'utf8').catch(() => '') === marker) {
+      await fs.promises.unlink(filename);
+    }
+  };
+}
+
+/** A 0.10 process knows the v2 path and can read a new local file through it even without an editor. */
+async function isolateLegacy(storage: string, workspace: string, root: string) {
+  const bucket = workspaceBucketId(workspace);
+  const source = path.join(storage, 'conflict-state-v2', 'workspaces', bucket);
+  const stat = await fs.promises.lstat(source).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!stat) return false;
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw codeError('state_invalid', 'The old conflict directory cannot be verified.');
+  const parent = path.join(root, 'legacy', bucket);
+  await privateDirectory(parent);
+  await fs.promises.rename(source, path.join(parent, randomUUID()));
+  return true;
+}
+
+function remoteConfig(saved: SavedConnection) {
+  const data = saved.remote;
+  if (!data) throw codeError('binding_unavailable', 'Restore the private Remote binding.');
+  const { workingDirectory, ...files } = data;
+  return { ...files, protocol: 'sftp', connectTimeout: files.connectTimeout || 15000, name: saved.label,
+    ssh: workingDirectory ? { workingDirectory } : undefined,
+    remoteExplorer: { order: 0, enableDragAndDrop: true }, uploadOnSave: false, downloadOnOpen: false };
+}
+interface Folder {
+  store: FolderStore;
+  release?: () => Promise<void>;
+  releasePath: () => void;
+  ready: boolean;
+  watchers: vscode.Disposable[];
+  queue: SerialWrites;
+  services: Map<string, { project: Project; signature: string }>;
+  configurations: any[];
+  failed?: string;
+}
+
+export class Projects implements ProjectHost {
+  private folders = new Map<string, Folder>();
+  private listeners = new vscode.EventEmitter<{ project?: Project; event: ProjectChange | 'roots' }>();
+  readonly onChange = this.listeners.event;
+  readonly root: string;
+  readonly secrets: vscode.SecretStorage;
+  private refreshTimer?: ReturnType<typeof setTimeout>;
+  private disposed = false;
+  private diagnostics = vscode.languages.createDiagnosticCollection('sftp-sync-ai');
+  private selected?: Project;
+  private subscriptions: vscode.Disposable[] = [];
+
+  constructor(readonly context: vscode.ExtensionContext) {
+    this.root = path.join(context.globalStorageUri.fsPath, 'access-v1');
+    this.secrets = context.secrets;
+  }
+  get all() { return [...this.folders.values()].flatMap(folder => [...folder.services.values()].map(item => item.project)); }
+  get stores() { return [...this.folders.values()].map(f => f.store); }
+  get selection() { return this.selected && this.all.includes(this.selected) ? this.selected : undefined; }
+  select(project: Project) { this.selected = project; this.changed(project, 'state'); }
+  find(service?: FileService) { return this.all.find(p => p.service === service); }
+  localConfigs(store: FolderStore) { return this.folders.get(localPathKey(store.workspace))?.configurations || []; }
+
+  canUse(project: Project) {
+    const folder = this.folders.get(localPathKey(project.service.workspace));
+    return !this.disposed && !!folder?.ready && !!folder.release &&
+      folder.services.get(project.connectionId)?.project === project;
+  }
+  legacyCredential(project: Project, config: ServiceConfig): boolean {
+    if (project.isRemote || config.hop) return false;
+    const matches = this.all.filter(p => !p.isRemote).flatMap(p =>
+      [null, ...p.service.getAvailableProfiles()].map(profile => ({ p, config: p.service.getConfig(profile) })))
+      .filter(item => sameLocation(item.config, config));
+    // The v2 tuple has no route or profile. Never guess across different logical bindings.
+    return matches.every(item => item.p === project && !item.config.hop && item.config.remotePath === config.remotePath);
+  }
+
+  changed(project: Project, event: ProjectChange) {
+    if (this.disposed) return;
+    this.listeners.fire({ project, event });
+    if (event === 'lost') {
+      void vscode.window.showWarningMessage(project.label + ' · Connection lost. Check Activity before retrying.', 'View Activity')
+        .then(choice => choice ? vscode.commands.executeCommand('sftpSyncAI.activity.open') : undefined);
+    }
+    this.refresh();
+  }
+  private refresh() {
+    if (this.refreshTimer || this.disposed) return;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      setContextValue('hasConfig', this.all.length > 0);
+      activityStore.changed();
+      void app.remoteExplorer?.refresh();
+    }, 100);
+  }
+
+  async start() {
+    if (!trusted()) return;
+    await privateDirectory(this.root);
+    setConfigurationReload(workspace => this.reload(workspace));
+    for (const folder of vscode.workspace.workspaceFolders || []) await this.add(folder);
+    await this.migrate();
+    this.subscriptions.push(
+      vscode.workspace.onDidChangeWorkspaceFolders(event => {
+        for (const folder of event.removed) void this.remove(folder.uri.fsPath);
+        void Promise.all(event.added.map(folder => this.add(folder))).then(() => this.migrate());
+        this.listeners.fire({event: 'roots'});
+      }),
+      vscode.workspace.onDidChangeConfiguration(event => {
+        if (!trusted()) {
+          for (const p of this.all) p.dispose();
+          this.listeners.fire({event: 'roots'});
+        } else if (event.affectsConfiguration(SETTING_KEY_REMOTE)) {
+          for (const folder of this.folders.values()) void this.reload(folder.store.workspace, true);
+        }
+      }),
+    );
+  }
+  private async migrate() {
+    try { await migrateLoadedServiceCredentials(); }
+    catch { void vscode.window.showWarningMessage('Saved credentials could not be verified. Check Secret Storage.'); }
+  }
+  private async add(folder: vscode.WorkspaceFolder) {
+    if (folder.uri.scheme !== 'file' || this.disposed || !trusted()) return;
+    const workspace = folder.uri.fsPath;
+    const key = localPathKey(workspace);
+    if (this.folders.has(key)) return;
+    const releasePath = registerLocalPathRoot(workspace);
+    try {
+      const store = new FolderStore(this.root, workspace, this.context.globalState);
+      const entry: Folder = { store, releasePath, ready: false, watchers: [], queue: new SerialWrites(),
+        services: new Map(), configurations: [] };
+      this.folders.set(key, entry);
+      entry.release = await claimWindow(this.root, store.bucket);
+      if (await isolateLegacy(this.context.globalStorageUri.fsPath, workspace, this.root)) {
+        void vscode.window.showInformationMessage('SFTP Sync AI has been updated. Restart your MCP connection to continue.', 'View Instructions')
+          .then(choice => choice ? vscode.commands.executeCommand('sftpSyncAI.projectHelp') : undefined);
+      }
+      await store.load();
+      await this.reload(workspace);
+    } catch (error) {
+      const current = this.folders.get(key);
+      if (!current) releasePath();
+      else current.failed = error.code || 'state_invalid';
+      void vscode.window.showErrorMessage('SFTP · ' + folder.name + ' · ' +
+        (error.code === 'ambiguous_workspace' ? 'Already in use by another window. Close it and reload.'
+          : 'Private settings could not be verified. Use Set Up Project Access to recover the binding.'));
+    } finally { this.listeners.fire({event: 'roots'}); }
+  }
+  private async remove(workspace: string) {
+    const key = localPathKey(workspace);
+    const folder = this.folders.get(key);
+    if (!folder) return;
+    folder.ready = false;
+    this.folders.delete(key);
+    for (const {project} of folder.services.values()) disposeFileService(project.service);
+    folder.watchers.forEach(w => w.dispose());
+    setInvalidContexts(workspace, []);
+    folder.releasePath();
+    this.diagnostics.delete(vscode.Uri.file(getConfigPath(workspace)));
+    await folder.queue.flush();
+    await folder.store.flush();
+    await Promise.all([...folder.services.values()].map(item => item.project.journal.flush()));
+    await folder.release?.();
+    this.refresh();
+    this.listeners.fire({event:'roots'});
+  }
+  reload(workspace: string, dependenciesChanged = false) {
+    const folder = this.folders.get(localPathKey(workspace));
+    if (!folder || !folder.release || this.disposed || folder.store.failed) return Promise.resolve();
+    folder.ready = false;
+    app.fsCache.clear();
+    return folder.queue.run(async () => {
+      try {
+        requireTrust();
+        await this.load(folder, dependenciesChanged);
+        folder.failed = undefined;
+        folder.ready = true;
+      } catch {
+        for (const {project} of folder.services.values()) {
+          if (!project.isRemote) {
+            disposeFileService(project.service);
+            folder.services.delete(project.connectionId);
+          }
+        }
+        folder.ready = !folder.store.failed;
+        this.watch(folder, []);
+        setInvalidContexts(workspace, ['.']);
+        void vscode.window.showErrorMessage('SFTP · Local services paused. Fix the project configuration or private storage.');
+      } finally {
+        this.refresh();
+        this.listeners.fire({event:'roots'});
+      }
+    });
+  }
+
+  private watch(folder: Folder, dependencies: string[]) {
+    for (const old of folder.watchers) old.dispose();
+    folder.watchers = [];
+    const config = getConfigPath(folder.store.workspace);
+    for (const file of new Set([config, ...dependencies])) {
+      const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(path.dirname(file), path.basename(file)));
+      const reload = () => { void this.reload(folder.store.workspace, file !== config); };
+      folder.watchers.push(watcher, watcher.onDidChange(reload), watcher.onDidCreate(reload), watcher.onDidDelete(reload));
+    }
+  }
+
+  private async load(folder: Folder, dependenciesChanged: boolean) {
+    const {store} = folder;
+    const state = store.state;
+    const workspace = store.workspace;
+    const loaded = await loadConfigEntries(workspace);
+    if (this.disposed || !this.folders.has(localPathKey(workspace))) return;
+    const {configs, errors} = loaded;
+    folder.configurations = configs;
+    this.watch(folder, loaded.dependencies || []);
+    const before = JSON.stringify(state);
+    const needed = new Map<string, {config: any; saved: SavedConnection; signature: string; risk: boolean}>();
+    const indexes = new Set<string>();
+    const invalid: string[] = errors.map(e => e.context || '.');
+    const diagnostics = [...errors.map(e => new vscode.Diagnostic(new vscode.Range(e.line ?? 0, e.column ?? 0, e.line ?? 0, e.endColumn ?? 1),
+      e.message, vscode.DiagnosticSeverity.Error))];
+    for (const warning of loaded.warnings || []) {
+      diagnostics.push(new vscode.Diagnostic(new vscode.Range(warning.line ?? 0, warning.column ?? 0, warning.line ?? 0,
+        warning.endColumn ?? 1), warning.message, vscode.DiagnosticSeverity.Warning));
+    }
+    const defaults = new Set(configs.map(c => c.defaultProfile).filter(Boolean));
+    for (const raw of configs) {
+      const key = localIdentity(raw);
+      if (indexes.has(key) || configs.filter(c => localIdentity(c) === key).length > 1) {
+        invalid.push(raw.context || '.');
+        diagnostics.push(new vscode.Diagnostic(new vscode.Range(0, 0, 0, 1),
+          'Duplicate service name and context. Use distinct connection names.', vscode.DiagnosticSeverity.Error));
+        continue;
+      }
+      indexes.add(key);
+      let saved = state.connections.find(c => c.localKey === key);
+      if (!saved) {
+        saved = newConnection(raw.name || path.basename(workspace), key, raw.defaultProfile);
+        state.connections.push(saved);
+      }
+      if (saved.fileMode === 'remote') continue;
+      const risk = [...defaults].some(other => other !== saved!.profile && raw.profiles?.[String(other)]);
+      needed.set(saved.id, {config: raw, saved, signature: digest(JSON.stringify(raw)), risk});
+    }
+    for (const saved of state.connections.filter(c => c.fileMode === 'remote')) {
+      if (!saved.remote) {
+        void vscode.window.showErrorMessage('SFTP · Restore the Remote binding for ' + saved.label + ' in Set Up Project Access.');
+        continue;
+      }
+      needed.set(saved.id, {config: remoteConfig(saved), saved, signature: digest(JSON.stringify(saved.remote)), risk:false});
+    }
+    for (const [id, current] of folder.services) {
+      const target = needed.get(id);
+      if (target && current.signature === target.signature && !dependenciesChanged && target.saved.fileMode ===
+          (current.project.isRemote ? 'remote' : 'local')) {
+        needed.delete(id);
+        continue;
+      }
+      disposeFileService(current.project.service);
+      folder.services.delete(id);
+    }
+    for (const {config, saved, signature, risk} of needed.values()) {
+      try {
+        let project!: Project;
+        const service = createFileService(config, workspace, service => {
+          project = new Project(service, store, saved, this, risk);
+        });
+        try { await project.journal.load(); }
+        catch (error) { disposeFileService(service); throw error; }
+        folder.services.set(saved.id, {project, signature});
+        if (project.missingProfile || !project.policy.targetConfirmed || !project.policy.automationConfirmed) {
+          const message = project.missingProfile ? 'Choose a replacement for the missing profile.'
+            : 'Automatic transfers paused. Check ' + (project.profile || 'base') + ' on ' +
+              project.config.host + ':' + project.config.port + ' before sending files.';
+          void vscode.window.showWarningMessage(saved.label + ' · ' + message, 'Review Destination')
+            .then(choice => choice ? vscode.commands.executeCommand('sftpSyncAI.projectAccess', project.connectionId) : undefined);
+        }
+      } catch {
+        invalid.push(config.context || '.');
+        diagnostics.push(new vscode.Diagnostic(new vscode.Range(0,0,0,1),
+          saved.label + ' could not be activated. Verify the profile, route, paths and private storage.', vscode.DiagnosticSeverity.Error));
+      }
+    }
+    if (before !== JSON.stringify(state)) await store.save();
+    setInvalidContexts(workspace, invalid);
+    this.diagnostics.set(vscode.Uri.file(getConfigPath(workspace)), diagnostics);
+  }
+
+  async emergency() {
+    // All revocations in this turn, before waiting for a single persistence or transport callback.
+    const writes: Promise<unknown>[] = [];
+    for (const folder of this.folders.values()) {
+      if (!folder.release) continue;
+      folder.store.state.emergency = true;
+      for (const c of folder.store.state.connections) c.blocked = true;
+      for (const item of folder.services.values()) writes.push(item.project.disconnect());
+      writes.push(folder.store.save());
+    }
+    await Promise.all(writes);
+  }
+
+  isPrivate(file: string) { return localPathContains(this.context.globalStorageUri.fsPath, file); }
+  async dispose() {
+    this.disposed = true;
+    setConfigurationReload(undefined);
+    for (const item of this.subscriptions) item.dispose();
+    clearTimeout(this.refreshTimer);
+    await Promise.all(this.stores.map(store => this.remove(store.workspace)));
+    this.listeners.dispose();
+    this.diagnostics.dispose();
+  }
+}

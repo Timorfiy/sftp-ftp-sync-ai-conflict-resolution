@@ -267,13 +267,6 @@ async function captureLocalRecovery(
   }
 }
 
-function metadataMatches(
-  a: Pick<FileStats, 'mtime' | 'size'>,
-  b: Pick<FileStats, 'mtime' | 'size'>
-): boolean {
-  return Math.floor(a.mtime / 1000) === Math.floor(b.mtime / 1000) && a.size === b.size;
-}
-
 export interface ConflictBridgeInitializationOptions {
   globalStorageRoot: string;
   policy?: Partial<ConflictRetentionPolicy>;
@@ -686,12 +679,10 @@ export async function revalidateConflict(
   }
 
   if (remote) {
-    const metadataChanged = !metadataMatches(remote, session.record.remote);
-    if (metadataChanged || remote.mtime <= 0) {
-      const refreshed = await refreshRemoteSnapshot(session, context, remote);
-      remoteChanged = refreshed.changed;
-      supersededSnapshot = refreshed.supersededSnapshot;
-    }
+    // Revalidate content before a conflict decision, even within one server timestamp tick.
+    const refreshed = await refreshRemoteSnapshot(session, context, remote);
+    remoteChanged = refreshed.changed;
+    supersededSnapshot = refreshed.supersededSnapshot;
   }
 
   if (localChanged || remoteChanged) {

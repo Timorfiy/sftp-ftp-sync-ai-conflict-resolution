@@ -17,7 +17,7 @@ export default function init(context: ExtensionContext) {
       // Do not look in subdirectories
       false,
       // Only include "_base-" prefixed .vue files
-      /command.*.ts$/
+      /command(?!OpenSshConnection|SetProfile|TestConnection).*\.ts$/
     ),
     /command(.*)/,
     createCommand,

@@ -22,6 +22,7 @@ export function initRemoteBaselineStore(state: Memento) {
 }
 
 function baselineKey(config: ServiceConfig, remoteFsPath: string): string {
+  if (config.targetId) return JSON.stringify([config.targetId, remoteFsPath]);
   return [
     config.protocol,
     config.username,

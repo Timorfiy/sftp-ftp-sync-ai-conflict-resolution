@@ -60,7 +60,7 @@ describe('hook diagnostic redaction', () => {
     mockExecError = null;
   });
 
-  test('redacts hook stdout and stderr at the output sink', async () => {
+  test('omits the hook command and both output streams from diagnostics', async () => {
     const scope = new RedactionScope();
     const canary = 'hook-answer-canary-1856b7';
     scope.register(canary);
@@ -74,8 +74,9 @@ describe('hook diagnostic redaction', () => {
     );
 
     const output = mockAppendLine.mock.calls.flat().join('\n');
-    expect(output).toContain('[hook] stdout: stdout [REDACTED]');
-    expect(output).toContain('[hook] stderr: stderr [REDACTED]');
+    expect(output).not.toContain('echo hook output');
+    expect(output).not.toContain('stdout');
+    expect(output).not.toContain('stderr');
     expect(output).not.toContain(canary);
     scope.dispose();
   });
@@ -92,11 +93,13 @@ describe('hook diagnostic redaction', () => {
         { postDownload: 'failing hook' },
         hookContext
       )
-    ).rejects.toBe(mockExecError);
+    ).rejects.toThrow('The local hook failed');
 
     expect(mockShowErrorMessage).toHaveBeenCalledWith(
-      'Hook "postDownload" failed: command rejected [REDACTED]'
+      expect.stringContaining('The local hook failed')
     );
+    expect(JSON.stringify(mockShowErrorMessage.mock.calls)).not.toContain('command rejected');
+    expect(JSON.stringify(mockShowErrorMessage.mock.calls)).not.toContain(canary);
     expect(mockAppendLine.mock.calls.flat().join('\n')).not.toContain(canary);
     scope.dispose();
   });

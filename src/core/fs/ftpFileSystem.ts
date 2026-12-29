@@ -66,7 +66,7 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   async lstat(path: string): Promise<FileStats> {
-    if (path === '/') {
+    if (path === '/' || path === '.' || path === './') {
       return {
         type: FileType.Directory,
         mode: 0o666,
@@ -83,6 +83,9 @@ export default class FTPFileSystem extends RemoteFileSystem {
     const fileStat = stats.find(ns => ns.name === nameIdentity);
 
     if (!fileStat) {
+      if (!await this.confirmsMissing(path)) {
+        throw new Error('FTP listing and SIZE disagree. Cannot safely identify the file.');
+      }
       const error = new Error('file not exist') as NodeJS.ErrnoException;
       error.code = 'ENOENT';
       throw error;
@@ -236,7 +239,11 @@ export default class FTPFileSystem extends RemoteFileSystem {
   async confirmsMissing(name: string): Promise<boolean> {
     try { await this.ftp.size(name); }
     catch (error) {
-      if (error?.code === 550 && !/denied|permission|forbidden|not allowed/i.test(error.message)) return true;
+      // 550 also means access denied or an incompatible file type. A bare
+      // code or a hidden entry in LIST must never turn into "safe to create".
+      const message = String(error?.message || '').replace(name, '');
+      if (error?.code === 550 && !/denied|permission|forbidden|not allowed/i.test(message) &&
+          /\b(?:no such file(?: or directory)?|file not found|file does not exist|cannot find the file)\b/i.test(message)) return true;
       throw error;
     }
     return false;
@@ -271,7 +278,8 @@ export default class FTPFileSystem extends RemoteFileSystem {
   }
 
   async renameAtomic(srcPath: string, destPath: string): Promise<void> {
-    // basic-ftp does not support atomic rename; fall back to regular rename
+    // A single RNFR/RNTO pair, never DELE + RNTO. FTP servers can refuse an
+    // occupied target and do not guarantee POSIX atomicity.
     await this.ftp.rename(srcPath, destPath);
   }
 

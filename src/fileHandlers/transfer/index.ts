@@ -14,9 +14,35 @@ import {
 } from '../../core/transferOperation';
 import { reportError } from '../../helper';
 import { TypedFailure } from '../../errors/actionable';
-import { activityPrepared, currentActivity } from '../../modules/activity';
+import { activityPrepared, activityStore, currentActivity } from '../../modules/activity';
+import { currentTrace } from '../../access/trace';
+import logger from '../../logger';
 
 export { createTransferRetryOptions } from './retryOptions';
+
+function followUpWarning(message: string) {
+  const trace = currentTrace();
+  if (trace) trace.entry.warning = 'follow_up_failed';
+  const group = currentActivity()?.group;
+  const item = group && [...group.items.values()].find(row => row.status === 'completed' && row.kind !== 'mkdir');
+  if (item) activityStore.update(item, { warnings: [...item.warnings, message] });
+  logger.warn(message);
+}
+
+async function postHook(...args: Parameters<typeof runHook>) {
+  try { await runHook(...args); }
+  catch { followUpWarning('Transfer confirmed. Check the post-transfer hook before running it separately.'); }
+}
+
+function refreshBackups() {
+  try { remoteBackupsProvider.refresh(); }
+  catch { followUpWarning('Transfer confirmed. Refresh Backups.'); }
+}
+
+async function refreshTree(...args: Parameters<typeof refreshRemoteExplorer>) {
+  try { await refreshRemoteExplorer(...args); }
+  catch { followUpWarning('Transfer confirmed. Refresh Remote Explorer.'); }
+}
 
 async function collectAndRun(scheduler, collect: () => Promise<unknown>): Promise<TransferOperationResult> {
   try {
@@ -66,11 +92,13 @@ function createTransferHandle(direction: TransferDirection) {
 
     const isUpload = direction === TransferDirection.LOCAL_TO_REMOTE;
     const preHook = isUpload ? 'preUpload' : 'preDownload';
-    const postHook = isUpload ? 'postUpload' : 'postDownload';
+    const postHookType = isUpload ? 'postUpload' : 'postDownload';
     const lifecycle = createConflictLifecycle(this, currentActivity()?.origin === 'watcher');
     const operation = new TransferOperation();
 
+    this.config.assertCurrent?.(localFsPath);
     await runHook(preHook, hooks, hookCtx, workspacePath);
+    this.config.assertCurrent?.(localFsPath);
 
     let result: TransferOperationResult;
     try {
@@ -112,7 +140,7 @@ function createTransferHandle(direction: TransferDirection) {
           const transferResult = await collectAndRun(scheduler, () => transfer(transferConfig, task => scheduler.add(task)));
 
           if (isUpload) {
-            remoteBackupsProvider.refresh();
+            refreshBackups();
           }
           return transferResult;
         },
@@ -125,7 +153,7 @@ function createTransferHandle(direction: TransferDirection) {
       throw error;
     }
 
-    await runHook(postHook, hooks, hookCtx, workspacePath);
+    await postHook(postHookType, hooks, hookCtx, workspacePath);
     reportTransferWarnings(result, isUpload ? 'upload' : 'download', this.config.protocol);
   };
 }
@@ -203,7 +231,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
             task => scheduler.add(task)
           ));
 
-          remoteBackupsProvider.refresh();
+          refreshBackups();
           return transferResult;
         },
         createTransferRetryOptions(this, TransferDirection.LOCAL_TO_REMOTE)
@@ -215,7 +243,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
       throw error;
     }
 
-    await runHook('postSync', hooks, hookCtx, workspacePath);
+    await postHook('postSync', hooks, hookCtx, workspacePath);
     reportTransferWarnings(result, 'sync local to remote', this.config.protocol);
   },
   transformOption() {
@@ -236,7 +264,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
     };
   },
   afterHandle() {
-    refreshRemoteExplorer(this.target, true);
+    void refreshTree(this.target, true);
   },
 });
 
@@ -296,7 +324,7 @@ export const sync2Local = createFileHandler<SyncOption>({
       createTransferRetryOptions(this, TransferDirection.REMOTE_TO_LOCAL)
     );
 
-    await runHook('postSync', hooks, hookCtx, workspacePath);
+    await postHook('postSync', hooks, hookCtx, workspacePath);
   },
   transformOption() {
     const config = this.config;
@@ -328,7 +356,7 @@ export const upload = createFileHandler<TransferOption>({
     };
   },
   afterHandle() {
-    refreshRemoteExplorer(this.target, this.fileService);
+    void refreshTree(this.target, this.fileService);
   },
 });
 
@@ -348,7 +376,7 @@ export const uploadFile = createFileHandler<TransferOption>({
     };
   },
   afterHandle() {
-    refreshRemoteExplorer(this.target, false);
+    void refreshTree(this.target, false);
   },
 });
 
@@ -368,7 +396,7 @@ export const uploadFolder = createFileHandler<TransferOption>({
     };
   },
   afterHandle() {
-    refreshRemoteExplorer(this.target, true);
+    void refreshTree(this.target, true);
   },
 });
 

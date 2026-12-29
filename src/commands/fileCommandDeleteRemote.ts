@@ -6,15 +6,7 @@ import { getFileService } from '../modules/serviceManager';
 import { checkFileCommand } from './abstract/createCommand';
 import { getActiveDocumentUri, uriFromExplorerContextOrEditorContext } from './shared';
 
-function backsUpOnDelete(uri: Uri) {
-  const fileService = getFileService(uri);
-  if (!fileService) {
-    return false;
-  }
-
-  const { backup } = fileService.getConfig();
-  return Boolean(backup && backup.enabled && backup.onDelete && backup.versions > 0);
-}
+const approved = new WeakMap<Uri, { targetId?: string; serviceId: number; check?: () => void }>();
 
 export default checkFileCommand({
   id: COMMAND_DELETE_REMOTE,
@@ -32,10 +24,19 @@ export default checkFileCommand({
       ? targets.map(t => upath.basename(t.fsPath)).join(', ')
       : upath.basename(targets.fsPath);
 
-    const first = Array.isArray(targets) ? targets[0] : targets;
-    const detail = backsUpOnDelete(first)
-      ? 'A copy is saved to the backup folder first, so this can be restored. Deleting a folder backs up every file inside it and may take a while.'
-      : 'This cannot be undone.';
+    const destinations = new Map<string, number>();
+    const planned = (Array.isArray(targets) ? targets : [targets]).map(uri => {
+      const service = getFileService(uri);
+      if (!service) throw new Error('Select a configured project.');
+      const config = service.getConfig();
+      const backup = config.backup;
+      const coverage = backup?.enabled && backup.onDelete && backup.versions > 0
+        ? 'Verified ' + (backup.location || 'remote') + ' backup required' : 'No backup. Cannot undo';
+      const label = service.getConnectionLabel() + ' — ' + coverage;
+      destinations.set(label, (destinations.get(label) || 0) + 1);
+      return { uri, binding: { targetId: config.targetId, serviceId: service.id, check: config.assertCurrent } };
+    });
+    const detail = [...destinations].map(([label, count]) => label + ' (' + count + ')').join('\n');
 
     // Modal: this deletes on the server, and the command is now reachable from
     // the local explorer and the Command Palette, where it is easy to mistake
@@ -46,8 +47,19 @@ export default checkFileCommand({
       'Delete'
     );
 
-    return result === 'Delete' ? targets : undefined;
+    if (result !== 'Delete') return;
+    for (const { uri, binding } of planned) approved.set(uri, binding);
+    return targets;
   },
 
-  handleFile: removeRemote,
+  async handleFile(ctx) {
+    const key = approved.has(ctx.target.localUri) ? ctx.target.localUri : ctx.target.remoteUri;
+    const binding = approved.get(key);
+    approved.delete(key);
+    if (!binding || binding.targetId !== ctx.config.targetId || binding.serviceId !== ctx.fileService.id) {
+      throw new Error('The selected project changed. Review the destination again.');
+    }
+    binding.check?.();
+    return removeRemote(ctx);
+  },
 });

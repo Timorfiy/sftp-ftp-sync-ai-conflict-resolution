@@ -1,0 +1,159 @@
+import * as path from 'path';
+import { randomUUID } from 'crypto';
+import { codeError, digest, privateDirectory, readPrivate, SerialWrites, writePrivate } from '../access/storage';
+import type { ServiceConfig } from './fileService';
+import { assertChild } from './fs/guardedPath';
+
+export interface BackupEntry {
+  id: string;
+  time: number;
+  size: number;
+  sha256: string;
+  protected: boolean;
+  priority: 'normal' | 'conflict';
+}
+
+export interface BackupHistory {
+  id: string;
+  originalPath: string;
+  deleted: boolean;
+}
+
+interface Catalog {
+  target: string;
+  histories: BackupHistory[];
+}
+const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+const sha = /^[a-f\d]{64}$/i;
+const indexLimit = 16 * 1024 * 1024;
+let root = '';
+const queues = new Map<string, { writes: SerialWrites; count: number }>();
+
+export function initBackupCatalog(privateRoot: string): void {
+  if (!path.isAbsolute(privateRoot)) throw new Error('Expected private backup storage.');
+  root = privateRoot;
+}
+
+export function backupPrivateRoot(): string {
+  if (!root) throw codeError('backup_unavailable', 'Private backup storage is unavailable.');
+  return root;
+}
+
+function checkTarget(config: ServiceConfig): string {
+  if (!config.targetId || !sha.test(config.targetId)) {
+    throw codeError('backup_unavailable', 'The backup destination has no verified identity.');
+  }
+  return config.targetId;
+}
+
+function storageId(config: ServiceConfig): string {
+  const { location, folder } = config.backup;
+  return digest(JSON.stringify([checkTarget(config), location || 'remote', folder]));
+}
+
+// The index maps current and deleted paths to stable histories. A rename updates
+// one private file. No archive traversal or remote metadata search is needed.
+function indexFile(config: ServiceConfig) {
+  return path.join(backupPrivateRoot(), 'index', storageId(config) + '.state');
+}
+
+async function serial<T>(config: ServiceConfig, task: () => Promise<T>): Promise<T> {
+  const id = storageId(config);
+  const slot = queues.get(id) || { writes: new SerialWrites(), count: 0 };
+  queues.set(id, slot);
+  slot.count++;
+  try { return await slot.writes.run(task); }
+  finally { if (!--slot.count) queues.delete(id); }
+}
+
+async function readIndex(config: ServiceConfig): Promise<Catalog> {
+  const data = await readPrivate(indexFile(config), indexLimit) as Catalog | undefined;
+  if (data === undefined) return { target: checkTarget(config), histories: [] };
+  if (data.target !== config.targetId || !Array.isArray(data.histories)) throw invalidCatalog();
+  for (const row of data.histories) {
+    if (!uuid.test(row.id) || typeof row.originalPath !== 'string' || typeof row.deleted !== 'boolean') throw invalidCatalog();
+    assertChild(config.remotePath, row.originalPath);
+  }
+  return data;
+}
+
+function invalidCatalog(): Error {
+  return codeError('backup_unavailable', 'The backup index is damaged. Keep the saved copies and restore the private index.');
+}
+
+export async function backupHistories(config: ServiceConfig, file?: string): Promise<BackupHistory[]> {
+  if (!config.targetId || !config.backup) return [];
+  const { histories } = await readIndex(config);
+  return histories.filter(row => file ? row.originalPath === file : row.deleted);
+}
+
+export async function activeHistory(config: ServiceConfig, file: string): Promise<BackupHistory> {
+  assertChild(config.remotePath, file);
+  return serial(config, async () => {
+    const index = await readIndex(config);
+    let history = index.histories.find(row => !row.deleted && row.originalPath === file);
+    if (!history) {
+      history = { id: randomUUID(), originalPath: file, deleted: false };
+      index.histories.push(history);
+      await writePrivate(indexFile(config), index, indexLimit);
+    }
+    return history;
+  });
+}
+
+/** Only confirmed moves carry history. A recreated pathname never revives a deleted identity. */
+export async function recordBackupChange(config: ServiceConfig, from: string, to?: string): Promise<void> {
+  if (!config.targetId || !config.backup || !root) return;
+  assertChild(config.remotePath, from);
+  if (to) assertChild(config.remotePath, to);
+  await serial(config, async () => {
+    const index = await readIndex(config);
+    let changed = false;
+    for (const history of index.histories) {
+      if (history.deleted || (history.originalPath !== from && !history.originalPath.startsWith(from + '/'))) continue;
+      if (to) {
+        const next = to + history.originalPath.slice(from.length);
+        const previous = index.histories.find(row => row.originalPath === next && !row.deleted);
+        if (previous && previous !== history) previous.deleted = true;
+        history.originalPath = next;
+      } else {
+        history.deleted = true;
+      }
+      changed = true;
+    }
+    if (changed) await writePrivate(indexFile(config), index, indexLimit);
+  });
+}
+
+export async function recordBackupCreation(config: ServiceConfig, file: string): Promise<void> {
+  // A stale active record implies an external deletion before this creation.
+  // Leave the old copies accessible as a separate, retired history.
+  await recordBackupChange(config, file);
+}
+
+function entriesFile(config: ServiceConfig, history: BackupHistory): string {
+  if (!uuid.test(history.id)) throw invalidCatalog();
+  return path.join(backupPrivateRoot(), 'versions', storageId(config), history.id + '.state');
+}
+
+export async function backupEntries(config: ServiceConfig, history: BackupHistory): Promise<BackupEntry[]> {
+  const data = await readPrivate(entriesFile(config, history)) as { history: string; entries: BackupEntry[] } | undefined;
+  if (data === undefined) return [];
+  if (data.history !== history.id || !Array.isArray(data.entries) || data.entries.some(entry =>
+    !uuid.test(entry.id) || !sha.test(entry.sha256) || !Number.isSafeInteger(entry.size) ||
+    entry.size < 0 || !Number.isSafeInteger(entry.time) || typeof entry.protected !== 'boolean')) {
+    throw invalidCatalog();
+  }
+  return data.entries;
+}
+
+/** Only the extension's checked catalog is writable. Never derive deletion paths from server names. */
+export async function setBackupEntries(config: ServiceConfig, history: BackupHistory, entries: BackupEntry[]): Promise<void> {
+  await writePrivate(entriesFile(config, history), { history: history.id, entries });
+}
+
+export async function privateSpool(): Promise<string> {
+  const dir = path.join(backupPrivateRoot(), 'temporary');
+  await privateDirectory(dir);
+  return path.join(dir, randomUUID() + '.tmp');
+}

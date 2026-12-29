@@ -1,7 +1,6 @@
 import { FileSystem } from './fs';
-import { window } from 'vscode';
 import { Readable } from 'stream';
-import logger from '../logger';
+import { statOrMissing } from './fs/guardedPath';
 
 interface FileOption {
   mode?: number;
@@ -53,18 +52,8 @@ export function createDir(path: string, fs: FileSystem, _option): Promise<void> 
 }
 
 export async function createFile(path: string, fs: FileSystem, _option): Promise<void> {
-  try {
-    await fs.lstat(path);
-    logger.warn(`Can't create file becase file already exist`);
-    window.showErrorMessage(`Can't create file becase file already exist`);
-    return;
-  } catch (error) {
-    // lstat throws when the path doesn't exist, which is the expected case here.
-  }
-
-  const targetFd = await fs.open(path, 'w');
-  const s = new Readable();
-  s._read = () => { };
-  s.push(null);
-  return fs.put(s, path, { fd: targetFd });
+  if (await statOrMissing(fs, path)) throw new Error('The destination already exists.');
+  const fd = await fs.open(path, 'wx');
+  try { await fs.put(Readable.from([]), path, { fd, autoClose: false }); }
+  finally { await fs.close(fd); }
 }

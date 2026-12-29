@@ -997,6 +997,7 @@ export function createConflictMcpServer(
 }
 
 export async function runConflictMcpServer(): Promise<void> {
+  if (extensionVersion === '1.0.0') throw new Error('protocol_mismatch: Restart MCP after installing the managed IPC build.');
   const externalIndex = process.argv.indexOf('--external-directory');
   const workspaceIndex = process.argv.indexOf('--workspace');
   const directory = externalIndex >= 0 ? process.argv[externalIndex + 1] : undefined;

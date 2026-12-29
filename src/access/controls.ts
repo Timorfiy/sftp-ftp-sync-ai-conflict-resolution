@@ -1,0 +1,317 @@
+import * as vscode from 'vscode';
+import * as path from 'path';
+import { getFileService } from '../modules/serviceManager';
+import { setProfile } from '../commands/commandSetProfile';
+import { systemSsh } from '../commands/commandOpenSshConnection';
+import { remoteBackupsProvider } from '../modules/remoteBackups';
+import { testSsh } from '../ssh/diagnostics';
+import { openTerminal } from '../ssh/terminal';
+import { SSHClient } from '../core/remote-client';
+import { releaseReviewedBackup } from '../core/backup';
+import { redactedErrorMessage } from '../security/redaction';
+import { requireTrust, trusted } from './guards';
+import { Project } from './project';
+import { Projects } from './registry';
+import { checkChoice, choose, confirm, Dismissed, endpoint } from './choices';
+import { permissions, setup, setOptions } from './setup';
+import { codeError } from './storage';
+import { COMMAND_NAMESPACE } from '../constants';
+
+export const displayPolicy: Record<string, string> = {
+  onConnect:'On Connect', manual:'Manual', disabled:'Disabled', policyRequired:'Choose access',
+  awaitingGrant:'Awaiting grant', granted:'Active', revoked:'Revoked', disconnected:'Disconnected',
+  readyToConnect:'Ready to connect', blocked:'Blocked', untrusted:'Untrusted', automatic:'Automatic',
+  askEveryTime:'Ask Every Time', fullAccess:'Full Access', approvedActions:'Approved Actions', readOnly:'Read Only',
+};
+export function projectDescription(project: Project) {
+  const state = project.state();
+  const access = project.policy.aiAccess;
+  const mode = project.isRemote ? 'Remote' : 'Local';
+  const ai = !access || state === 'disabled' ? displayPolicy[state] : displayPolicy[access] + ' · ' + displayPolicy[state];
+  return mode + ' · ' + (project.blocked ? 'Blocked' : project.filesConnected ? 'Connected' : 'Offline') + ' · AI ' + ai;
+}
+type Action = (project: Project, target?: any) => Promise<unknown>;
+type Item = {label:string; description?:string; detail?:string; run?: () => Promise<unknown>};
+
+export class ProjectControls {
+  readonly actions = new Map<string, Action>();
+  readonly status = vscode.window.createStatusBarItem('sftpSyncAI.projectAccess', vscode.StatusBarAlignment.Left, 99);
+  constructor(readonly projects: Projects) {
+    const {context} = projects;
+    this.status.name = 'SFTP Project Access';
+    this.status.command = COMMAND_NAMESPACE + '.projectAccess';
+    this.status.tooltip = 'Review the destination, AI permissions and open connections';
+    context.subscriptions.push(this.status, projects.onChange(() => this.render()),
+      vscode.window.onDidChangeActiveTextEditor(() => this.render()));
+    this.register('projectHelp', async () => {
+      await vscode.commands.executeCommand('markdown.showPreview', vscode.Uri.joinPath(context.extensionUri, 'docs', 'project-access.md'));
+    }, false);
+    this.register('setUpProjectAccess', async () => {
+      const project = await setup(projects);
+      if (project) await this.card(project);
+    });
+    this.register('emergencyDisconnect', async () => {
+      await projects.emergency();
+      void vscode.window.showWarningMessage('SFTP · All managed connections in this window stopped. Automatic sign-in is blocked.', 'Review Block')
+        .then(choice => choice ? vscode.commands.executeCommand('sftpSyncAI.clearEmergencyBlock') : undefined);
+    }, false);
+    this.register('clearEmergencyBlock', async () => {
+      const affected = projects.stores.filter(store => store.state.emergency);
+      if (!affected.length) return;
+      await confirm('Clear the emergency block for this workspace?', 'Clear Block',
+        'Each disconnected connection stays blocked until you choose Connect Project.\n' + affected.map(s => s.workspace).join('\n'));
+      for (const store of affected) { store.state.emergency = false; await store.save(); }
+      this.render();
+    });
+    this.register('remoteBackups.deleted', async () => { await remoteBackupsProvider.showDeleted(); });
+    this.add('projectAccess', p => this.card(p));
+    this.add('projectSettings', p => setOptions(projects, p));
+    this.add('setProfile', p => setProfile(p));
+    this.add('connectProject', p => this.connect(p));
+    this.add('disconnectProject', p => this.disconnect(p));
+    this.add('testConnection', p => this.test(p, false));
+    this.add('testSshConnection', p => this.test(p, true));
+    this.add('openConnectInTerminal', (p, target) => this.terminal(p, target));
+    this.add('systemSsh', p => systemSsh(p));
+    this.add('disconnectSshTerminal', p => this.closeTerminal(p, false));
+    this.add('reconnectSshTerminal', p => this.closeTerminal(p, true));
+    this.add('manageAiPermissions', p => permissions(p));
+    this.add('revokeAiAccess', p => p.revoke());
+    this.add('grantAiAccess', async p => {
+      const check = checkChoice(p);
+      if (!p.policy.aiAccess || p.policy.aiAccess === 'disabled') return permissions(p);
+      await confirm(p.label + ' · Grant all connected agents access?', 'Grant Access', this.summary(p));
+      check();
+      await p.grant();
+    });
+    this.add('activity.history', p => this.history(p));
+    this.add('activity.clearCompleted', async p => {
+      const check = checkChoice(p);
+      await confirm(p.label + ' · Clear completed activity?', 'Clear Completed',
+        'Unfinished work, verification records, working files and backups are kept.');
+      check();
+      await p.journal.clearCompleted();
+    });
+    this.render();
+  }
+
+  private register(id: string, handler: (target?: any) => Promise<unknown>, sensitive = true) {
+    this.projects.context.subscriptions.push(vscode.commands.registerCommand(COMMAND_NAMESPACE + '.' + id, async target => {
+      try {
+        if (sensitive) requireTrust();
+        return await handler(target);
+      } catch (error) {
+        if (error instanceof Dismissed) return;
+        const message = redactedErrorMessage(error).replace(/[\p{Cc}]/gu, ' ').slice(0, 512);
+        void vscode.window.showErrorMessage('SFTP · ' + message, 'View Instructions').then(choice =>
+          choice ? vscode.commands.executeCommand('sftpSyncAI.projectHelp') : undefined);
+      }
+    }));
+  }
+  add(id: string, action: Action) {
+    this.actions.set(id, action);
+    this.register(id, async target => {
+      const project = await this.select(target);
+      if (!project) return;
+      return action(project, target);
+    });
+  }
+  async select(target?: any) {
+    let candidate: Project | undefined;
+    if (typeof target === 'string') candidate = this.projects.all.find(p => p.connectionId === target);
+    else if (target?.resource) candidate = this.projects.all.find(p => p.service.id === target.resource.remoteId);
+    else if (target instanceof vscode.Uri) candidate = this.projects.find(getFileService(target));
+    else if (!target && this.projects.all.length === 1) candidate = this.projects.all[0];
+    else if (!target && this.projects.all.length) {
+      const chosen = await vscode.window.showQuickPick(this.projects.all.map(p => ({
+        label:p.label, description:projectDescription(p), detail:p.service.workspace + ' · ' + endpoint(p), project:p,
+      })), {title:'Choose a connection and profile',matchOnDescription:true,matchOnDetail:true});
+      if (!chosen) return;
+      candidate = chosen.project;
+    }
+    if (!candidate?.active) throw codeError('connection_required', 'No current destination. Choose Set Up Project Access or refresh the tree.');
+    this.projects.select(candidate);
+    return candidate;
+  }
+  render() {
+    const projects = this.projects;
+    const uri = vscode.window.activeTextEditor?.document.uri;
+    const current = uri?.scheme === 'file' ? projects.find(getFileService(uri)) : projects.selection;
+    const p = current || (projects.all.length === 1 && !uri ? projects.all[0] : undefined);
+    this.status.command = projects.all.length ? {title: 'Project Access', command: 'sftpSyncAI.projectAccess',
+      arguments: p ? [p.connectionId] : []} : 'sftpSyncAI.setUpProjectAccess';
+    this.status.text = !trusted() ? '$(lock) SFTP · Restricted' :
+      projects.stores.some(s => s.state.emergency) ? '$(debug-stop) SFTP · Blocked' :
+        p ? '$(plug) ' + p.label + ' · ' + projectDescription(p) :
+          projects.all.length ? '$(plug) ' + projects.all.length + ' projects · ' + projects.all.filter(c => c.connected).length + ' connected' :
+            '$(plug) Set Up Project Access';
+    this.status.show();
+  }
+
+  private summary(p: Project) {
+    const policy = p.policy;
+    const files = policy.files.map(rule => rule.path + ' · ' + rule.actions.join(', ')).join('\n');
+    return [endpoint(p), projectDescription(p), files || 'No AI file access',
+      'SSH commands · ' + displayPolicy[policy.sshCommands],
+      ...policy.databases.map(database => 'MySQL · ' + database.alias + ' · ' + displayPolicy[database.policy])].join('\n');
+  }
+  async card(p: Project) {
+    const config = p.config;
+    const active = p.connected;
+    const approval = p.missingProfile || !p.policy.automationConfirmed || !p.policy.targetConfirmed;
+    const rows: Item[] = [];
+    const add = (id: string, label: string, detail?: string, description?: string) =>
+      rows.push({label, description, detail, run: () => this.actions.get(id)!(p)});
+    if (p.folder.state.emergency) rows.push({ label:'Clear Emergency Block', run: async () => vscode.commands.executeCommand('sftpSyncAI.clearEmergencyBlock') });
+    if (approval && !p.missingProfile) rows.push({
+      label:'Confirm Destination', description:endpoint(p), detail:config.remotePath,
+      run:async () => {
+        const check = checkChoice(p);
+        await confirm(p.label + ' · Use this destination?', 'Confirm Destination',
+          endpoint(p) + '\n' + config.remotePath + '\nNew events may be sent here. Skipped events will not be replayed. This does not grant AI access.');
+        check();
+        await p.confirmTarget();
+      },
+    });
+    if (p.missingProfile || p.service.getAvailableProfiles().length) add('setProfile', 'Set Profile', undefined, p.missingProfile ? 'Choose a replacement' : p.profile || 'Base');
+    if (!p.filesConnected || (!!p.sshOptions && !p.sshConnected)) add('connectProject', 'Connect Project', endpoint(p), displayPolicy[p.policy.connectionMode]);
+    if (active) add('disconnectProject', 'Disconnect Project', 'Stop all managed resources for this connection');
+    if (p.state() === 'granted' || p.state() === 'readyToConnect') add('revokeAiAccess', 'Revoke AI Access', 'Stop all agents, keep personal resources');
+    else if (active && p.policy.aiAccess && p.policy.aiAccess !== 'disabled') add('grantAiAccess','Grant AI Access');
+    add('manageAiPermissions', 'Manage AI Permissions', this.summary(p).split('\n').slice(2).join(' · '), projectDescription(p));
+    if (p.sshOptions) {
+      add('openConnectInTerminal', 'Open SSH in Terminal', endpoint(p,true), (p.sshConnected?'Connected':'Offline') + ' · ' + p.terminals.size + ' terminals');
+      add('testSshConnection', 'Test SSH Connection');
+    }
+    add('projectSettings', 'Project Settings', 'File mode, profiles, directories, encoding and backups', p.environment);
+    add('activity.history', 'Activity History', 'Review unfinished changes and request IDs', String(p.journal.entries().length));
+    rows.push({label: 'Files · ' + (p.isRemote ? 'Remote' : 'Local'),description:config.remotePath,detail:p.isRemote ?
+      'Ctrl+S · ' + (p.saved.saveBehavior === 'server' ? 'Save to server' : 'Save locally') + ' · ' + p.saved.encoding :
+      'Upload on save ' + (config.uploadOnSave ? 'on' : 'off') + ' · Watcher ' + (config.watcher?.files && config.watcher.autoUpload ? 'on' : 'off') +
+      ' · Legacy MCP off · ' + p.saved.encoding});
+    rows.push({label:'Backups', description:config.backup.enabled && config.backup.versions > 0 ? config.backup.location + ' · ' + config.backup.versions : 'Off',
+      detail:'Delete protection ' + (config.backup.enabled && config.backup.versions && config.backup.onDelete ? 'on' : 'off')});
+    const check = checkChoice(p);
+    const item = await vscode.window.showQuickPick(rows,{title:p.label, placeHolder:'Review access or choose an action', matchOnDescription:true});
+    if (item?.run) { check(); await item.run(); }
+  }
+
+  async connect(p: Project, sshOnly = false) {
+    const check = checkChoice(p);
+    const config = p.config;
+    if (p.blocked && p.folder.state.emergency) throw codeError('blocked', 'Run SFTP: Clear Emergency Block before reconnecting.');
+    const separate = p.sshOptions && (config.protocol === 'ftp' || !p.sharedSsh);
+    const choice = sshOnly ? 'ssh' : separate ? await choose('Connect · ' + p.label, [
+      ['files','Files Only', endpoint(p)], ['ssh','SSH Only', endpoint(p,true)], ['both','Files and SSH'],
+    ]) : 'files';
+    const ftp = !sshOnly && choice !== 'ssh' && config.protocol === 'ftp' && !config.secure;
+    await confirm(p.label + ' · Connect Project?', 'Connect', [
+      ...(choice !== 'ssh' ? [endpoint(p), config.remotePath] : []),
+      ...(choice !== 'files' ? [endpoint(p, true)] : []),
+      ftp ? 'Plain FTP does not encrypt credentials or file contents.' : '',
+      'AI · ' + (p.policy.aiAccess ? displayPolicy[p.policy.aiAccess] : 'Not configured'),
+      p.policy.aiAccess === 'onConnect' ? this.summary(p) : '',
+    ].filter(Boolean).join('\n'));
+    check();
+    if (choice !== 'ssh') await p.explicit('files');
+    if (choice !== 'files') { check(); await p.explicit('ssh'); }
+    this.render();
+  }
+
+  async disconnect(p: Project) {
+    const check = checkChoice(p);
+    p.setPaused(true);
+    try {
+      if (p.busy) await confirm(p.label + ' · Disconnect?', 'Disconnect',
+        'Terminals and tunnels will close. Check unfinished server changes before retrying.');
+      check();
+      await p.disconnect();
+    } finally { p.setPaused(false); }
+  }
+  async test(p: Project, ssh: boolean) {
+    const check = checkChoice(p);
+    const config = p.config;
+    const plain = config.protocol === 'ftp' && !config.secure && !ssh;
+    await confirm(p.label + ' · Test ' + (ssh ? 'SSH' : 'File') + ' Connection?', 'Continue',
+      endpoint(p,ssh) + '\n' + (plain ? 'Plain FTP sends credentials and file contents without encryption.' :
+        'Signing in can run server login scripts. Diagnostic sign-in does not grant AI access.'));
+    check();
+    const result = await p.diagnostic(ssh ? 'ssh' : 'files', async fs => {
+      const client = fs.getClient();
+      if (ssh) {
+        if (!(client instanceof SSHClient)) throw new Error('SSH is not configured.');
+        const report = await testSsh(client, p.policy.workingDirectory || p.sshOptions?.workingDirectory, p.policy.tunnels[0]);
+        return Object.entries(report).map(([name,value]) => name + ' · ' + value).join('\n');
+      }
+      if (client instanceof SSHClient) await client.ensureSftp(p.guard());
+      await fs.lstat(config.remotePath);
+      return 'Connected to ' + endpoint(p) + ' · ' + config.remotePath + '\nNo remote data was changed.';
+    });
+    void vscode.window.showInformationMessage(p.label + ' · Connection test', {modal:true,detail:result});
+  }
+
+  async terminal(p: Project, target?: any, startDir?: string) {
+    if (!p.sshConnected) await this.connect(p, true);
+    const client = p.sshClient;
+    if (!client) return;
+    const check = p.guard();
+    const base = p.policy.workingDirectory || p.sshOptions?.workingDirectory;
+    let directory = startDir ?? base;
+    if (!startDir && target && base) {
+      const rel = target instanceof vscode.Uri ? path.relative(p.service.baseDir, target.fsPath).replace(/\\/g,'/')
+        : target.resource?.fsPath ? path.posix.relative(p.config.remotePath,target.resource.fsPath) : '';
+      if (rel && !rel.split('/').includes('..') && !path.posix.isAbsolute(rel)) directory = path.posix.join(base,rel);
+    }
+    if (directory && !p.policy.directoryConfirmed && directory !== p.config.remotePath) {
+      await confirm(p.label + ' · Open the shell directory?', 'Open Terminal',
+        'The file and shell roots have not been verified as the same site.\n' + directory);
+    }
+    check();
+    const terminal = await openTerminal(client,p.label,directory,() => {
+      p.terminals.delete(terminal);
+      this.projects.changed(p,'state');
+    });
+    try { check(); } catch (error) { terminal.dispose(); throw error; }
+    p.terminals.set(terminal,directory);
+    this.projects.changed(p,'state');
+  }
+  private async closeTerminal(p: Project, restart: boolean) {
+    const terminals = [...p.terminals.entries()];
+    if (!terminals.length) throw new Error('No managed terminal is open for this project.');
+    const item = await vscode.window.showQuickPick(terminals.map(([terminal,directory],index) => ({
+      label:terminal.name + ' · ' + (index + 1),description:directory,terminal,directory,
+    })),{title:restart?'Reconnect SSH Terminal':'Disconnect SSH Terminal'});
+    if (item && p.terminals.has(item.terminal)) {
+      item.terminal.dispose();
+      if (restart) await this.terminal(p,undefined,item.directory);
+    }
+  }
+
+  async history(p: Project) {
+    const entries = p.journal.entries();
+    const rows = entries.map(entry => ({
+      label:new Date(entry.time).toLocaleString() + ' · ' + entry.source + ' · ' + entry.action,
+      description:(entry.profile || 'Base') + ' · ' + entry.environment + ' · ' + entry.status,
+      detail:[entry.requestId,entry.operationId,entry.reviewed ? 'Reviewed' : undefined].filter(Boolean).join(' · '), entry,
+    }));
+    const item = await vscode.window.showQuickPick(rows,{title:p.saved.label + ' · Activity History', matchOnDetail:true,
+      placeHolder:'Find an operation or request ID'});
+    if (!item) return;
+    const {entry} = item;
+    const review = !entry.reviewed && entry.ended && ['unknown','conflict'].includes(entry.status);
+    const choice = await vscode.window.showQuickPick([
+      ...entry.items.map(step => ({label:step.path, description:step.state, detail:step.sha256})),
+      {label:'Check the actual server state before repeating an unconfirmed change.',
+        detail:'Compare file bytes and both names after a move. For commands or SQL check their independent effects.'},
+      ...(review ? [{label:'Mark Verification Reviewed', review:true}] : []),
+    ],{ title: item.label + ' · ' + item.description, placeHolder:item.detail });
+    if (choice && 'review' in choice) {
+      await confirm('Finish verification?', 'Mark Reviewed', 'This does not mark the operation as successful.');
+      if (p.targetId !== entry.targetId) throw new Error('Select the original profile before reviewing this result.');
+      for (const step of entry.items) {
+        if (step.backupId) await releaseReviewedBackup(p.config, step.path, step.backupId);
+      }
+      await p.journal.review(entry.operationId);
+    }
+  }
+}

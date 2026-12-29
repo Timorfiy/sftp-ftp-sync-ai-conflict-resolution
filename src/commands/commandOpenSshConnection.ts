@@ -1,9 +1,8 @@
 import * as vscode from 'vscode';
-import { COMMAND_OPEN_CONNECTION_IN_TERMINAL } from '../constants';
-import { getAllFileService } from '../modules/serviceManager';
-import { ExplorerRoot } from '../modules/remoteExplorer';
+import type { Project } from '../access/project';
+import { localProgramSignature } from '../access/guards';
+import { confirm } from '../access/choices';
 import { interpolate } from '../utils';
-import { checkCommand } from './abstract/createCommand';
 import { replaceHomePath } from '../helper/paths';
 
 const isWindows = process.platform === 'win32';
@@ -44,46 +43,24 @@ function getSshCommand(
   return sshStr;
 }
 
-export default checkCommand({
-  id: COMMAND_OPEN_CONNECTION_IN_TERMINAL,
-
-  async handleCommand(exploreItem?: ExplorerRoot) {
-    let remoteConfig;
-    if (exploreItem && exploreItem.explorerContext) {
-      remoteConfig = exploreItem.explorerContext.config;
-      if (remoteConfig.protocol !== 'sftp') {
-        return;
-      }
-    } else {
-      const remoteItems = getAllFileService().reduce<
-        { label: string; description: string; config: any }[]
-      >((result, fileService) => {
-        const config = fileService.getConfig();
-        if (config.protocol === 'sftp') {
-          result.push({
-            label: config.name || config.remotePath,
-            description: config.host,
-            config,
-          });
-        }
-        return result;
-      }, []);
-      if (remoteItems.length <= 0) {
-        return;
-      }
-
-      const item = await vscode.window.showQuickPick(remoteItems, {
-        placeHolder: 'Select a folder...',
-      });
-      if (item === undefined) {
-        return;
-      }
-
-      remoteConfig = item.config;
-    }
-
-    const terminal = vscode.window.createTerminal(remoteConfig.name);
-    terminal.sendText(buildSshCommand(remoteConfig));
-    terminal.show();
-  },
-});
+export async function systemSsh(project: Project) {
+  const config = project.config;
+  if (project.isRemote || project.manual || config.protocol !== 'sftp') throw new Error('System SSH requires an Automatic Local SFTP connection.');
+  config.assertCurrent!();
+  if (!/^[\w.:-]+$/.test(config.host) || !/^[\w.-]+$/.test(config.username) ||
+    /[\r\n"&#|<>%$]/.test(config.privateKeyPath || '')) throw new Error('Choose a safe System SSH host, login and key path.');
+  const command = buildSshCommand(config);
+  if (/[\r\n\0]/.test(command)) throw new Error('System SSH accepts a single command line.');
+  await confirm(project.label + ' · Start an unmanaged system shell?', 'Start System SSH',
+    'This process stays open after Disconnect Project. Review the exact command.\n' + JSON.stringify(command));
+  config.assertCurrent!();
+  if (config.sshCustomParams) {
+    const {signature, stable} = localProgramSignature(command, project.service.workspace);
+    if (!await project.approveLocal('sshCustomParams', command, signature, stable)) return;
+    if (signature !== localProgramSignature(command, project.service.workspace).signature) throw new Error('Local SSH settings changed.');
+  }
+  config.assertCurrent!();
+  const terminal = vscode.window.createTerminal({ name: project.label + ' · System SSH', cwd: project.service.workspace });
+  terminal.sendText(command);
+  terminal.show();
+}

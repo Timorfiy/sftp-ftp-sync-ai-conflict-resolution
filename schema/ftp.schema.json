@@ -1,31 +1,55 @@
 {
   "allOf": [
-    { "$ref": "definitions.json#/rootOption" },
-    { "$ref": "definitions.json#/option" },
-    { "$ref": "definitions.json#/host" },
-    { "$ref": "definitions.json#/ftp" },
+    {
+      "$ref": "definitions.json#/rootOption"
+    },
+    {
+      "$ref": "definitions.json#/option"
+    },
+    {
+      "$ref": "definitions.json#/host"
+    },
+    {
+      "$ref": "definitions.json#/ftp"
+    },
+    {
+      "$ref": "definitions.json#/sftp"
+    },
+    {
+      "if": { "required": ["ssh"], "not": { "required": ["remote"] } },
+      "then": { "properties": { "ssh": { "required": ["host", "username"] } } }
+    },
+    {
+      "$ref": "definitions.json#/connection"
+    },
     {
       "type": "object",
-      "required": ["host", "username", "protocol"],
+      "anyOf": [
+        {
+          "required": [
+            "host",
+            "username",
+            "protocol"
+          ]
+        },
+        {
+          "required": [
+            "remote",
+            "protocol"
+          ]
+        }
+      ],
       "properties": {
         "protocol": {
-          "enum": ["ftp"]
+          "enum": [
+            "ftp"
+          ]
         },
         "port": {
           "type": "integer",
           "minimum": 1,
           "maximum": 65535,
           "default": 21
-        },
-        "profiles": {
-          "type": "object",
-          "additionalProperties": {
-            "allOf": [
-              { "$ref": "definitions.json#/option" },
-              { "$ref": "definitions.json#/host" },
-              { "$ref": "definitions.json#/ftp" }
-            ]
-          }
         }
       }
     }

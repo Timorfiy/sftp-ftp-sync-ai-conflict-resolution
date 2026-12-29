@@ -77,6 +77,7 @@ const fileOutcome = z.object({
   backupCreated: z.boolean().optional(),
   backupRequired: z.boolean().optional(),
   directoriesCreated: z.boolean().optional(),
+  createdDirectories: z.array(filePath).optional(),
   directoriesNeeded: z.array(filePath).optional(),
   reason: z.string().optional(),
 });

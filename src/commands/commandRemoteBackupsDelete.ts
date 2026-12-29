@@ -1,38 +1,39 @@
 import * as vscode from 'vscode';
 import { COMMAND_REMOTE_BACKUPS_DELETE } from '../constants';
-import { BackupVersion, remoteBackupsProvider } from '../modules/remoteBackups';
+import { BackupVersion, backupContext, checkedBackupSource, remoteBackupsProvider, resolveBackup } from '../modules/remoteBackups';
 import { checkCommand } from './abstract/createCommand';
-import localFs from '../core/localFs';
-import * as fileOperations from '../core/fileBaseOperations';
-import { reportError } from '../helper';
+import { deleteManagedBackup } from '../core/backup';
+import { reservePaths } from '../access/locks';
+import { withFileDispatch } from '../core/fs/dispatch';
 
 export default checkCommand({
   id: COMMAND_REMOTE_BACKUPS_DELETE,
-
   async handleCommand(item: BackupVersion) {
-    if (!item || !item.backupPath) {
-      return;
-    }
-
-    const confirm = await vscode.window.showWarningMessage(
-      `Delete backup from ${item.timestamp.toLocaleString()}?`,
-      { modal: true },
-      'Delete'
-    );
-    if (confirm !== 'Delete') {
-      return;
-    }
-
-    try {
-      const config = item.fileService.getConfig();
-      const backupFs = item.location === 'local' ? localFs : await item.fileService.getRemoteFileSystem(config);
-      await fileOperations.removeFile(item.backupPath, backupFs, undefined);
+    if (!item) return;
+    const { service, config, check } = resolveBackup(item);
+    const remove = async () => {
+      const ctx = await backupContext(service, config);
+      const { sha256 } = await checkedBackupSource(ctx, item);
+      if (item.protected) throw new Error('Review the unfinished operation before deleting its backup.');
+      const confirmed = await vscode.window.showWarningMessage('Delete this backup?', {
+        modal: true,
+        detail: [service.getConnectionLabel(), item.originalPath, item.timestamp.toLocaleString(),
+          item.id ? 'This cannot be undone.' : 'Legacy copy. Its original destination is unknown. This cannot be undone.'].join('\n'),
+      }, 'Delete');
+      if (confirmed !== 'Delete') return;
+      check();
+      const release = reservePaths(config, [item.originalPath]);
+      try {
+        if (item.id) await deleteManagedBackup(ctx, item.originalPath, item.id);
+        else {
+          const selected = await checkedBackupSource(ctx, item);
+          if (selected.sha256 !== sha256) throw new Error('The selected copy changed. Refresh Backups.');
+          check();
+          await withFileDispatch(check, () => selected.fs.unlink(item.backupPath));
+        }
+      } finally { release(); }
       remoteBackupsProvider.refresh();
-    } catch (error) {
-      void reportError(error, {
-        operation: 'delete backup',
-        retrySafety: 'unsafe',
-      });
-    }
+    };
+    return service.access ? service.access.run(config, 'delete backup', item.originalPath, remove) : remove();
   },
 });

@@ -1,92 +1,137 @@
 import * as path from 'path';
 import { refreshRemoteExplorer } from './shared';
-import { backup, fileOperations, FileType, FileSystem } from '../core';
+import { backup, FileType, FileSystem } from '../core';
+import { assertChild, changeRemote, inspectPath } from '../core/fs/guardedPath';
+import { toLocalPath } from '../helper/paths';
 import localFs from '../core/localFs';
 import createFileHandler, { FileHandlerContext } from './createFileHandler';
 import { FileHandleOption } from './option';
 import { remoteBackupsProvider } from '../modules/remoteBackups';
 import logger from '../logger';
 import { isConflictStatePathOrAncestor } from './transfer/conflictStateIsolation';
+import { recordRemoteChange } from './transfer/remoteBaseline';
 
-/**
- * Copy everything the delete is about to destroy into the backup folder.
- *
- * Throws if any copy fails, so the caller never deletes on a partial backup.
- */
-export async function backupFilesBeingDeleted(
-  ctx: FileHandlerContext,
-  remoteFsPath: string,
-  remoteFs: FileSystem,
-  expectedSha256?: string
-): Promise<number> {
-  const config = ctx.config;
-  if (!config.backup || !config.backup.enabled || !config.backup.onDelete) {
-    return 0;
+export async function prepareDeletion(
+  ctx: FileHandlerContext, file: string, remoteFs: FileSystem, expectedSha256: string
+): Promise<backup.PreparedBackup | undefined> {
+  const { config, fileService } = ctx;
+  const settings = config.backup;
+  if (!settings?.enabled || !settings.onDelete || settings.versions <= 0) return;
+  if (config.targetId) {
+    return backup.prepareBackup({ config, remoteFs, localBasePath: fileService.baseDir }, file,
+      { deleting: true, expectedSha256 });
   }
+  if (settings.location !== 'local') throw new backup.DeleteBackupPreflightError(0, 1);
+  const storage = { fs: localFs, root: path.join(fileService.baseDir, settings.folder), pathResolver: path };
+  const n = await backup.backupBeforeDelete(file, remoteFs, settings, config.remotePath, storage, expectedSha256);
+  if (n !== 1) throw new backup.DeleteBackupPreflightError(0, 1);
+  return { id: '', sha256: expectedSha256, finish: async () => {} };
+}
 
-  let storage: backup.BackupStorage | undefined;
-  if (config.backup.location === 'local') {
-    storage = {
-      fs: localFs,
-      root: path.join(ctx.fileService.baseDir, config.backup.folder),
-      pathResolver: path,
-    };
-  }
+interface Removal {
+  name: string;
+  type: FileType;
+  sha256?: string;
+}
 
-  return backup.backupBeforeDelete(
-    remoteFsPath,
-    remoteFs,
-    config.backup,
-    config.remotePath,
-    storage,
-    expectedSha256
-  );
+async function inventory(ctx: FileHandlerContext, fs: FileSystem, root: string, required: boolean) {
+  const rows: Removal[] = [];
+  const { config, fileService } = ctx;
+  const visit = async (name: string) => {
+    const file = toLocalPath(name, config.remotePath, fileService.baseDir);
+    const check = () => config.assertCurrent?.(file);
+    check();
+    if (config.ignore?.(file) || isConflictStatePathOrAncestor(file)) throw new Error('The folder contains a protected or excluded entry.');
+    const stat = await inspectPath(fs, name, undefined, check);
+    if (!stat) throw new Error('The deletion target changed. Refresh Remote Explorer.');
+    if (stat.type === FileType.Directory) {
+      const entries = await fs.list(name);
+      for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name === b.name ? 0 : 1)) {
+        if (!entry.name || /[\\/\p{Cc}]/u.test(entry.name) || entry.name === '.' || entry.name === '..') {
+          throw new Error('The folder contains an ambiguous filename.');
+        }
+        await visit(path.posix.join(name, entry.name));
+      }
+    }
+    const sha256 = required && stat.type === FileType.File ? await backup.hashStream(await fs.get(name)) : undefined;
+    rows.push({ name, type: stat.type, sha256 });
+  };
+  await visit(root);
+  return rows;
 }
 
 export const removeRemote = createFileHandler<FileHandleOption & { skipDir?: boolean }>({
   name: 'removeRemote',
   async handle(option) {
-    if (isConflictStatePathOrAncestor(this.target.localFsPath)) {
-      logger.warn(`Blocked deletion of private conflict state: ${this.target.localFsPath}`);
-      return;
-    }
-    const remoteFs = await this.fileService.getRemoteFileSystem(this.config);
-    const { remoteFsPath } = this.target;
-    const stat = await remoteFs.lstat(remoteFsPath);
-
-    if (stat.type === FileType.Directory && option.skipDir) {
-      return;
-    }
-
-    // Deletes are irreversible, so this runs before anything is removed and
-    // throws rather than letting the delete proceed on a partial backup.
-    const backedUp = await backupFilesBeingDeleted(this, remoteFsPath, remoteFs);
-
-    let promise;
-    switch (stat.type) {
-      case FileType.Directory:
-        promise = fileOperations.removeDir(remoteFsPath, remoteFs, {});
-        break;
-      case FileType.File:
-      case FileType.SymbolicLink:
-        promise = fileOperations.removeFile(remoteFsPath, remoteFs, {});
-        break;
-      default:
-        logger.warn(`Unsupported file type (type = ${stat.type}). File ${remoteFsPath}`);
-    }
-    await promise;
-
-    if (backedUp > 0) {
-      remoteBackupsProvider.refresh();
-    }
-  },
-  transformOption() {
-    const config = this.config;
-    return {
-      ignore: config.ignore,
+    const { config, target, fileService } = this;
+    const root = target.remoteFsPath;
+    assertChild(config.remotePath, root);
+    if (isConflictStatePathOrAncestor(target.localFsPath)) throw new Error('Private conflict state is protected.');
+    const fs = await fileService.getRemoteFileSystem(config);
+    if (option.skipDir && (await inspectPath(fs, root))?.type === FileType.Directory) return;
+    const required = !!(config.backup?.enabled && config.backup.onDelete && config.backup.versions > 0);
+    const prepared = new Map<string, backup.PreparedBackup>();
+    const finish = async (name: string, outcome: backup.CopyOutcome) => {
+      const copy = prepared.get(name);
+      prepared.delete(name);
+      await copy?.finish(outcome).catch(() => logger.warn('Review the retained backups before cleaning up.'));
     };
+    try {
+      let rows = await inventory(this, fs, root, required);
+      if (required) {
+        for (let attempt = 0; ; ++attempt) {
+          const files = rows.filter(row => row.type === FileType.File);
+          for (const row of files) {
+            if (prepared.get(row.name)?.sha256 === row.sha256) continue;
+            await finish(row.name, 'unchanged');
+            try {
+              const copy = await prepareDeletion(this, row.name, fs, row.sha256!);
+              if (!copy) throw new Error('Backup missing.');
+              prepared.set(row.name, copy);
+            } catch (error) {
+              throw new backup.DeleteBackupPreflightError(prepared.size, files.length, error);
+            }
+          }
+          const current = await inventory(this, fs, root, true);
+          if (JSON.stringify(current) === JSON.stringify(rows)) break;
+          if (attempt === 2) throw new Error('The folder keeps changing. No files were deleted. Review it and try again.');
+          rows = current;
+        }
+      }
+      // Never recursively delete a newly discovered child after preflight.
+      // An unexpected addition makes the final non-recursive rmdir fail.
+      for (const { name, type, sha256 } of rows) {
+        const check = () => config.assertCurrent?.(toLocalPath(name, config.remotePath, fileService.baseDir));
+        const stat = await inspectPath(fs, name, type, check);
+        if (!stat || (sha256 && await backup.hashStream(await fs.get(name)) !== sha256)) {
+          throw new Error('The target changed during deletion. Review the remaining entries.');
+        }
+        try {
+          await changeRemote(name, check, () => type === FileType.Directory ? fs.rmdir(name, false) : fs.unlink(name), {
+            sha256, backupId: prepared.get(name)?.id,
+            verify: async () => {
+              if (await inspectPath(fs, name, undefined, check)) throw new Error('Cannot verify removal.');
+            },
+          });
+        } catch (error) {
+          if (error.code === 'outcome_unknown') await finish(name, 'unknown');
+          throw error;
+        }
+        await finish(name, 'confirmed');
+        try {
+          await backup.recordBackupChange(config, name);
+          await recordRemoteChange(config, name);
+        } catch { logger.warn('Deletion confirmed. Review the saved file history.'); }
+      }
+      try { remoteBackupsProvider.refresh(); }
+      catch { logger.warn('Deletion confirmed. Refresh Backups.'); }
+    } finally {
+      for (const name of prepared.keys()) await finish(name, 'unchanged');
+    }
   },
-  afterHandle() {
-    refreshRemoteExplorer(this.target, false);
+  transformOption() { return { ignore: this.config.ignore }; },
+  async afterHandle() {
+    try { await refreshRemoteExplorer(this.target, false); }
+    catch { logger.warn('Deletion confirmed. Refresh Remote Explorer.'); }
   },
 });

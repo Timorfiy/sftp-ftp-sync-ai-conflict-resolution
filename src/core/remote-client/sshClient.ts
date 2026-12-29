@@ -1,500 +1,323 @@
-import * as crypto from 'crypto';
 import { Client } from 'ssh2';
-import upath from '../upath';
-import RemoteClient, { ErrorCode, ConnectOption, Config } from './remoteClient';
-import localFs from '../localFs';
-import { FileSystem, RemoteFileSystem, SFTPFileSystem } from '../fs';
-import logger from '../../logger';
-import CustomError from '../customError';
+import { Duplex } from 'stream';
+import { performance } from 'perf_hooks';
+import { setTimeout as delay } from 'timers/promises';
 import { TypedFailure } from '../../errors/actionable';
+import { authenticate, connectionTimeout, disconnected, endpoint, hasAuth } from '../../ssh/authentication';
+import { SftpSession } from '../../ssh/sftpSession';
 import { hasInterfaceAddress, resolveNetworkInterface } from '../networkInterface';
+import RemoteClient, { ConnectOption, Config } from './remoteClient';
 
-let MAX_OPEN_FD_NUM = 222;
+type Guard = () => void;
+type OpenChannel = (callback: (error: any, channel: any) => void) => void;
+type Service = 'SFTP' | 'terminal' | 'command' | 'forwarding';
 
-async function readConfiguredPrivateKey(
-  fs: FileSystem | RemoteFileSystem,
-  privateKeyPath: string
-): Promise<string> {
-  try {
-    return (await fs.readFile(privateKeyPath)).toString();
-  } catch (error) {
-    const code =
-      error && typeof error === 'object' && 'code' in error
-        ? String((error as { code?: unknown }).code || '').toUpperCase()
-        : '';
-    if (
-      code === 'ENOENT' ||
-      /no such file|not found|file unavailable/i.test(
-        error instanceof Error ? error.message : String(error)
-      )
-    ) {
-      throw new TypedFailure(
-        'configuration.invalid',
-        `Configured privateKeyPath "${privateKeyPath}" could not be read.`,
-        { openConfig: true },
-        error
-      );
-    }
-    throw error;
-  }
+function closeChannel(channel: any) {
+  // ssh2 delays the close event while unread data is buffered.
+  channel.resume?.();
+  channel.stderr?.resume?.();
+  if (channel.close) channel.close();
+  else channel.end?.();
 }
 
+/** One SSH route. A transport never reconnects itself or silently changes hosts. */
 export default class SSHClient extends RemoteClient {
-  private sftp: any;
-  private hoppingClients: SSHClient[];
-  private _opendFdNum: number = 0;
-  private _queuedFdRequireCall: Array<(...args: any[]) => any> = [];
-  private _connected: boolean = false;
-  private _networkBinding?: { name: string; address: string };
+  private readonly closing = new AbortController();
+  private readonly transports: any[] = [];
+  private readonly channels = new Map<any, Service>();
+  private readonly pending = new Set<(error: Error) => void>();
+  private connected = false;
+  private onLost?: (reason: string) => void;
+  private networkBinding?: {name: string; address: string};
+  private sftp?: SftpSession;
+  private openingSftp?: Promise<any>;
+  private descriptorLimit?: boolean | number;
+  private channelTimeout = 15_000;
+  private heartbeat?: NodeJS.Timeout;
+  private lastTick = 0;
+  private lastUse = 0;
+  private reuseProbe?: Promise<void>;
+  private lastSessionClose = 0;
 
-  _initClient() {
-    return new Client();
+  _initClient() { return new Client(); }
+
+  _hasProvideAuth(option: ConnectOption) { return hasAuth(option); }
+
+  isClosed() {
+    if (this.connected && (Date.now() - this.lastTick > 60_000 || !this.routeAvailable())) {
+      this.shutdown('route changed');
+    }
+    return !this.connected || this.closing.signal.aborted;
   }
 
-  _hasProvideAuth(connectOption: ConnectOption) {
-    return (
-      // interactiveAuth : boolean
-      connectOption.interactiveAuth === true ||
-      // or interactiveAuth : array of phrases
-      (Array.isArray(connectOption.interactiveAuth) && !!connectOption.interactiveAuth.length) ||
-      // or key defined
-      ['password', 'agent', 'privateKeyPath'].some(
-        // tslint:disable-next-line triple-equals
-        key => connectOption[key] != undefined
-      )
-    );
+  private routeAvailable() {
+    const binding = this.networkBinding;
+    return !binding || hasInterfaceAddress(binding.name, binding.address);
   }
 
-  isClosed(): boolean {
-    return !this._connected || !!(this._networkBinding &&
-      !hasInterfaceAddress(this._networkBinding.name, this._networkBinding.address)) ||
-      !!this.hoppingClients?.some(client => client.isClosed());
+  onDisconnected(cb: (reason: string) => void) { this.onLost = cb; }
+
+  // The legacy file-service API requires SFTP. A manual SSH login does not.
+  connect(option: ConnectOption, config: Config) {
+    return this._doConnect(option, config);
   }
 
-  async _doConnect(
-    connectOption: ConnectOption,
-    config: Config
-  ): Promise<void> {
-    const { hop, ...option } = connectOption;
+  async _doConnect(option: ConnectOption, config: Config) {
+    try {
+      await this.connectTransport(option, config);
+      await this.ensureSftp();
+    } catch (error) {
+      this.end();
+      throw error;
+    }
+  }
 
-    let lastOption: ConnectOption = option;
-    let fs: FileSystem | RemoteFileSystem = localFs;
+  async connectTransport(option: ConnectOption, config: Config): Promise<void> {
+    if (this.closing.signal.aborted || this.transports.length) throw disconnected();
+    const {hop, ...base} = option;
+    const route = [base, ...(Array.isArray(hop) ? hop : hop && Object.keys(hop).length ? [hop] : [])];
+    for (const step of route) endpoint(step);
+    this.channelTimeout = option.connectTimeout ?? 15_000;
+    this.descriptorLimit = route[route.length - 1].limitOpenFilesOnRemote ?? option.limitOpenFilesOnRemote;
     let sock = option.sock;
-    if (
-      (Array.isArray(hop) && hop.length > 0) ||
-      (hop && Object.keys(hop).length > 0)
-    ) {
-      this.hoppingClients = [];
-      const connectOptions = Array.isArray(hop)
-        ? [option].concat(hop)
-        : [option, hop];
-      lastOption = connectOptions.pop()!;
-
-      for (let index = 0; index < connectOptions.length; index++) {
-        const curOpt = connectOptions[index];
-        if (curOpt.port === undefined) {
-          curOpt.port = 22;
+    let remaining = this.channelTimeout || Infinity;
+    try {
+      for (const [index, step] of route.entries()) {
+        if (index > 0) {
+          if (remaining <= 0) throw connectionTimeout();
+          const started = performance.now();
+          const via = this.transports[index - 1];
+          sock = await this.open('forwarding', cb => via.forwardOut(
+            '127.0.0.1', 0, step.host, step.port ?? 22, cb
+          ), Number.isFinite(remaining) ? remaining : 0);
+          remaining -= performance.now() - started;
         }
-        const preClient = this.hoppingClients[index - 1];
-        if (preClient) {
-          sock = await this._makeHopping(preClient, curOpt.host, curOpt.port);
-          fs = new SFTPFileSystem(upath, {
-            client: preClient,
-          });
+        if (sock !== undefined && !(sock instanceof Duplex)) {
+          throw new TypedFailure('configuration.invalid', 'Invalid SSH forwarding channel.');
         }
-
-        if (curOpt.privateKeyPath) {
-          curOpt.privateKey = await readConfiguredPrivateKey(
-            fs,
-            curOpt.privateKeyPath
-          );
-        }
-
-        const client = new SSHClient(curOpt);
-        this.hoppingClients.push(client);
-        await client.connect(
-          { ...curOpt, sock },
-          {
-            ...config,
-            requestSecret: request =>
-              config.requestSecret({ ...request, persist: false }),
-          }
-        );
+        const transport = index === route.length - 1 ? this._client : this._initClient();
+        this.transports.push(transport);
+        let ready = false;
+        const lost = (reason: string) => { if (ready) this.shutdown(reason); };
+        transport.once('ready', () => { ready = true; })
+          .on('error', () => lost('error'))
+          .once('end', () => lost('end'))
+          .once('close', () => lost('close'));
+        if (remaining <= 0) throw connectionTimeout();
+        const budget = Math.min(remaining, step.connectTimeout || Infinity);
+        const settings = {...step, sock, workspace: option.workspace, connectTimeout: Number.isFinite(budget) ? budget : 0};
+        remaining -= await this.interruptible(this._connectSSHClient(
+          transport, settings, config, route.length > 1 ? index : undefined
+        ));
+        if (this.closing.signal.aborted || !this.routeAvailable()) throw disconnected();
       }
-
-      const lastClient = this.hoppingClients[this.hoppingClients.length - 1];
-      sock = await this._makeHopping(
-        lastClient,
-        lastOption.host,
-        lastOption.port
-      );
-      fs = new SFTPFileSystem(upath, {
-        client: lastClient,
-      });
-    }
-
-    if (lastOption.privateKeyPath) {
-      lastOption.privateKey = await readConfiguredPrivateKey(
-        fs,
-        lastOption.privateKeyPath
-      );
-    }
-
-    await this._connectSSHClient(this._client, { ...lastOption, sock }, config);
-    this.sftp = await this._getSftp(this._client);
-    // ssh2 can emit a channel-level error while it rejects pending request
-    // callbacks during disconnect. Individual filesystem operations still
-    // receive their own errors; this listener prevents the channel event from
-    // becoming an uncaught EventEmitter error.
-    this.sftp.on('error', err => {
-      logger.debug(`SFTP channel error: ${err.message || err}`);
-    });
-
-    if (lastOption.limitOpenFilesOnRemote) {
-      if (typeof lastOption.limitOpenFilesOnRemote !== 'boolean') {
-        MAX_OPEN_FD_NUM = Math.max(127, lastOption.limitOpenFilesOnRemote);
-      }
-      this._limitSftpFileDescriptor();
+      this.connected = true;
+      this.lastTick = this.lastUse = Date.now();
+      this.heartbeat = setInterval(() => {
+        if (!this.isClosed()) this.lastTick = Date.now();
+      }, 10_000);
+      this.heartbeat.unref();
+    } catch (error) {
+      this.end();
+      throw error;
     }
   }
 
-  // connect1(readline): Promise<void> {
-  //   const {
-  //     interactiveAuth,
-  //     password,
-  //     privateKeyPath,
-  //     connectTimeout,
-  //     ...option // tslint:disable-line
-  //   } = this.getOption();
-  //   return new Promise<void>((resolve, reject) => {
-  //     const connectWithCredential = (passwd?, privateKey?) =>
-  //       this.client
-  //         .on('ready', () => {
-  //           this.client.sftp((err, sftp) => {
-  //             if (err) {
-  //               reject(err);
-  //             }
-
-  //             this.sftp = sftp;
-  //             resolve();
-  //           });
-  //         })
-  //         .on('error', err => {
-  //           reject(err);
-  //         })
-  //         .connect({
-  //           keepaliveInterval: 1000 * 30,
-  //           keepaliveCountMax: 2,
-  //           readyTimeout: interactiveAuth ? Math.max(60 * 1000, connectTimeout) : connectTimeout,
-  //           ...option,
-  //           privateKey,
-  //           password: passwd,
-  //           tryKeyboard: interactiveAuth,
-  //         });
-
-  //     if (interactiveAuth) {
-  //       this.client.on('keyboard-interactive', function redo(
-  //         name,
-  //         instructions,
-  //         instructionsLang,
-  //         prompts,
-  //         finish,
-  //         stackedAnswers
-  //       ) {
-  //         const answers = stackedAnswers || [];
-  //         if (answers.length < prompts.length) {
-  //           readline(prompts[answers.length].prompt).then(answer => {
-  //             answers.push(answer);
-  //             redo(name, instructions, instructionsLang, prompts, finish, answers);
-  //           });
-  //         } else {
-  //           finish(answers);
-  //         }
-  //       });
-  //     }
-
-  //     if (!privateKeyPath) {
-  //       connectWithCredential(password);
-  //       return;
-  //     }
-
-  //     fs.readFile(privateKeyPath, (err, data) => {
-  //       if (err) {
-  //         reject(err);
-  //         return;
-  //       }
-  //       connectWithCredential(password, data);
-  //     });
-  //   });
-  // }
-
-  private _limitSftpFileDescriptor() {
-    if (!this.sftp) {
-      return;
+  private async _connectSSHClient(client: any, option: ConnectOption, config: Config, index?: number) {
+    let localAddress: string | undefined;
+    if (option.networkInterface && !option.sock) {
+      localAddress = resolveNetworkInterface(option.networkInterface);
+      this.networkBinding = {name: option.networkInterface, address: localAddress};
     }
-
-    const sftp = this.sftp;
-    sftp._stream.open = this._hookCallForRequestFileDescriptor(
-      sftp._stream.open
-    );
-    sftp._stream.opendir = this._hookCallForRequestFileDescriptor(
-      sftp._stream.opendir
-    );
-    sftp._stream.close = this._hookCallForReleaseFileDescriptor(
-      sftp._stream.close
-    );
+    return authenticate(client, option, config, this.closing.signal, localAddress, index);
   }
 
-  // These two helpers transparently wrap ssh2's sftp stream methods, so they
-  // intentionally rely on `arguments` (to forward an arbitrary signature) and
-  // alias `this` to reach the SSHClient instance from inside the wrapper.
-  /* eslint-disable @typescript-eslint/no-this-alias, prefer-rest-params */
-  private _hookCallForReleaseFileDescriptor(fn) {
-    const self = this;
-    return function releaseFileDescriptor() {
-      const last = arguments.length - 1;
-      const args = Array.prototype.slice.call(arguments, 0, last);
-      const cb = arguments[last];
-      function wrapped() {
-        // 队列到下一周期执行, 确保 cb 先执行.
-        Promise.resolve().then(() => {
-          if (self._queuedFdRequireCall.length > 0) {
-            const queuedCall = self._queuedFdRequireCall.pop()!;
-            queuedCall();
-          }
-        });
-        self._opendFdNum -= 1;
-        cb.apply(this, arguments);
-      }
-      args.push(wrapped);
-      return fn.apply(this, args);
-    };
-  }
-
-  private _hookCallForRequestFileDescriptor(fn) {
-    const self = this;
-    return function requestFileDescriptor() {
-      const last = arguments.length - 1;
-      const args = Array.prototype.slice.call(arguments, 0, last);
-      const cb = arguments[last];
-      function wrapped() {
-        self._opendFdNum += 1;
-        cb.apply(this, arguments);
-      }
-      args.push(wrapped);
-
-      if (self._opendFdNum >= MAX_OPEN_FD_NUM) {
-        self._queuedFdRequireCall.push(() => {
-          fn.apply(this, args);
-        });
-        return;
-      }
-
-      return fn.apply(this, args);
-    };
-  }
-  /* eslint-enable @typescript-eslint/no-this-alias, prefer-rest-params */
-
-  private async _connectSSHClient(
-    client,
-    remoteOption: ConnectOption,
-    config: Config
-  ): Promise<any> {
-    const {
-      interactiveAuth,
-      connectTimeout,
-      networkInterface,
-      ...option // tslint:disable-line
-    } = remoteOption;
-
-    this._networkBinding = undefined;
-    // Forwarded SSH channels already travel through the first hop's socket.
-    // Resolve and bind only the local TCP connection, before authentication.
-    if (networkInterface && !option.sock) {
-      const address = resolveNetworkInterface(networkInterface);
-      this._networkBinding = { name: networkInterface, address };
-      logger.info(`SFTP via ${networkInterface} (${address})`);
-    }
-
-    // explict compare to true, cause we want to distinct between string and true
-    if (option.passphrase === true) {
-      option.passphrase = await config.requestSecret({
-        kind: 'passphrase',
-        prompt: `[${option.host}]: Enter your passphrase`,
-        persist: true,
-      });
-      if (option.passphrase === undefined) {
-        throw new CustomError(ErrorCode.CONNECT_CANCELLED, 'cancelled');
-      }
-    }
-
-    return new Promise<void>((resolve, reject) => {
-      if (interactiveAuth) {
-        // A password loaded from Secret Storage (or provided in the config)
-        // arrives in `option.password`. Use it to answer the first
-        // password-style (non-echo) keyboard-interactive prompt so users with
-        // keyboard-interactive auth aren't asked to re-enter it every session.
-        const storedPassword = option.password;
-        let storedPasswordUsed = false;
-        client.on('keyboard-interactive', function redo(
-          name,
-          instructions,
-          instructionsLang,
-          prompts,
-          finish,
-          stackedAnswers
-        ) {
-          const answers = stackedAnswers ||
-            // load predefined answeres if any (copy so we don't mutate config)
-            (Array.isArray(interactiveAuth) ? interactiveAuth.slice() : undefined) ||
-            [];
-          if (answers.length < prompts.length) {
-            const prompt = prompts[answers.length];
-
-            if (
-              storedPassword !== undefined &&
-              !storedPasswordUsed &&
-              prompt.echo === false
-            ) {
-              storedPasswordUsed = true;
-              answers.push(storedPassword);
-              redo(
-                name,
-                instructions,
-                instructionsLang,
-                prompts,
-                finish,
-                answers
-              );
-              return;
-            }
-
-            config
-              .requestSecret({
-                kind: 'interactive-answer',
-                prompt: `[${option.host}]: ${prompt.prompt}`,
-                persist: false,
-              })
-              .then(answer => {
-                if (answer === undefined) {
-                  return reject(
-                    new CustomError(ErrorCode.CONNECT_CANCELLED, 'cancelled')
-                  );
-                }
-
-                answers.push(answer);
-                redo(
-                  name,
-                  instructions,
-                  instructionsLang,
-                  prompts,
-                  finish,
-                  answers
-                );
-              });
-          } else {
-            finish(answers);
-          }
-        });
-      }
-
-      const hostVerifier = (key: Buffer, done: (result: boolean) => void) => {
-        const fp = crypto.createHash('sha256').update(key).digest('hex');
-        config.verifyHostKey(fp, option.host, option.port ?? 22)
-          .then(done)
-          .catch(err => {
-            reject(err);
-            done(false);
-          });
-      };
-
-      client
-        .on('ready', () => {
-          this._connected = true;
-          resolve();
-        })
-        .on('error', err => {
-          reject(new Error(`[${option.host}]: ${err.message}`));
-        })
-        .connect({
-          keepaliveInterval: this._resolveKeepalive(remoteOption.keepalive),
-          keepaliveCountMax: 3,
-          readyTimeout: interactiveAuth
-            ? Math.max(60 * 1000, connectTimeout || 0)
-            : connectTimeout,
-          ...option,
-          ...(this._networkBinding ? {
-            localAddress: this._networkBinding.address,
-            forceIPv4: true,
-            forceIPv6: false,
-          } : {}),
-          tryKeyboard: !!interactiveAuth,
-          hostVerifier,
-        });
+  private interruptible<T>(work: Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      this.pending.add(reject);
+      work.then(resolve, reject).finally(() => this.pending.delete(reject));
     });
   }
 
-  private _getSftp(client): Promise<any> {
-    return new Promise((resolve, reject) => {
-      client.sftp((err, sftp) => {
-        if (err) {
-          reject(err);
-        }
-
-        resolve(sftp);
-      });
-    });
+  private ensureLive(guard?: Guard) {
+    guard?.();
+    if (this.isClosed()) throw disconnected();
+    this.lastUse = Date.now();
   }
 
-  private _makeHopping(sshClient: SSHClient, dstHost, dstPort): Promise<any> {
-    logger.info(`hopping from ${sshClient._option.host} to ${dstHost}`);
-    return new Promise((resolve, reject) => {
-      // Create a connect form 127.0.0.1:port to dstHost:dstPort
-      sshClient._client.forwardOut(
-        '127.0.0.1',
-        sshClient._option.port,
-        dstHost,
-        dstPort,
-        (error, stream) => {
-          if (error) {
-            return reject(error);
-          }
-
-          resolve(stream);
-        }
-      );
-    });
-  }
-
-  end() {
-    this._connected = false;
-    this._client.end();
-
-    if (this.hoppingClients) {
-      // last connect first end
-      this.hoppingClients.reverse().forEach(client => client.end());
+  async ensureSftp(guard?: Guard): Promise<any> {
+    const idle = Date.now() - this.lastUse;
+    this.ensureLive(guard);
+    if (this.sftp && !this.sftp.isClosed) {
+      const channel = this.sftp;
+      if (idle >= 15_000 && !channel.inUse && !this.reuseProbe) {
+        this.reuseProbe = this.probe(channel.api).finally(() => { this.reuseProbe = undefined; });
+      }
+      if (this.reuseProbe) await this.reuseProbe;
+      this.ensureLive(guard);
+      if (channel.isClosed) throw disconnected();
+      return channel.api;
     }
-  }
-
-  onDisconnected(cb: (reason: string) => void) {
-    super.onDisconnected((reason: string) => {
-      this._connected = false;
-      cb(reason);
-    });
+    if (!this.openingSftp) {
+      this.openingSftp = this.session('SFTP', cb => this._client.sftp(cb), guard).then(raw => {
+        if (this.isClosed()) {
+          raw.end();
+          throw disconnected();
+        }
+        this.sftp = new SftpSession(raw, this.descriptorLimit, () => !this.isClosed());
+        return this.sftp.api;
+      }).finally(() => { this.openingSftp = undefined; });
+    }
+    const result = await this.openingSftp;
+    this.ensureLive(guard);
+    return result;
   }
 
   getFsClient() {
-    return this.sftp;
+    if (this.isClosed() || !this.sftp || this.sftp.isClosed) throw disconnected();
+    return this.sftp.api;
   }
 
-  private _resolveKeepalive(keepalive?: number): number {
-    const DEFAULT_KEEPALIVE_MS = 30 * 1000;
-    if (keepalive === 0) {
-      return 0;
+  get hasSftp() {
+    return !!this.sftp && !this.sftp.isClosed;
+  }
+
+  /** For the legacy filesystem cache. Never reconnect a closed transport here. */
+  async checkReuse(): Promise<void> {
+    await this.ensureSftp();
+  }
+
+  private async probe(api: any) {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await this.interruptible(new Promise<void>((resolve, reject) => {
+        timer = setTimeout(() => this.shutdown('probe timeout'), this.channelTimeout || 15_000);
+        api.realpath('.', (error: any) => {
+          // A protocol-level refusal is still proof the server answered.
+          if (error && typeof error.code !== 'number') reject(error);
+          else resolve();
+        });
+      }));
+    } finally { clearTimeout(timer); }
+  }
+
+  /** Explicit diagnostics may yield an unused channel without dropping SSH. */
+  releaseIdleSftp(): boolean {
+    const idle = this.sftp;
+    if (!idle || idle.isClosed || idle.inUse || this.openingSftp || this.reuseProbe) return false;
+    this.sftp = undefined;
+    this.lastSessionClose = Date.now();
+    idle.end();
+    return true;
+  }
+
+  exec(command: string, guard?: Guard): Promise<any> {
+    return this.session('command', cb => this._client.exec(command, cb), guard);
+  }
+
+  shell(cols: number, rows: number, guard?: Guard): Promise<any> {
+    return this.session('terminal', cb => this._client.shell(
+      {term:'xterm-256color', cols, rows}, cb
+    ), guard);
+  }
+
+  async forward(host: string, port: number, guard?: Guard): Promise<any> {
+    this.ensureLive(guard);
+    if (!host || /\p{Cc}/u.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new TypedFailure('configuration.invalid', 'Specify a valid SSH forwarding destination.');
     }
-    if (keepalive === undefined || keepalive === null) {
-      return DEFAULT_KEEPALIVE_MS;
+    return this.open('forwarding', cb => this._client.forwardOut('127.0.0.1', 0, host, port, cb));
+  }
+
+  private async session(type: Service, create: OpenChannel, guard?: Guard) {
+    this.ensureLive(guard);
+    try {
+      return await this.open(type, create);
+    } catch (error) {
+      // Only a refused CHANNEL_OPEN proves no program was sent. OpenSSH can
+      // need one scheduling turn to release the previous MaxSessions slot.
+      if (!(error as any).openRefused ||
+          !((type !== 'SFTP' && this.releaseIdleSftp()) || Date.now() - this.lastSessionClose < 100)) {
+        throw error;
+      }
+      await delay(30, undefined, {signal: this.closing.signal});
+      this.ensureLive(guard);
+      return this.open(type, create);
     }
-    return keepalive > 0 ? keepalive : DEFAULT_KEEPALIVE_MS;
+  }
+
+  private open(type: Service, create: OpenChannel, timeout = this.channelTimeout): Promise<any> {
+    return new Promise((resolve, reject) => {
+      if (this.closing.signal.aborted) return reject(disconnected());
+      let done = false;
+      let timer: NodeJS.Timeout | undefined;
+      const finish = (error?: Error, value?: any) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.pending.delete(finish);
+        if (error) reject(error);
+        else resolve(value);
+      };
+      this.pending.add(finish);
+      if (timeout > 0) timer = setTimeout(() => finish(Object.assign(
+        new Error('SSH channel did not respond. Verify the operation before retrying.'),
+        {code: 'ssh_timeout'}
+      )), timeout);
+      try {
+        create((error, channel) => {
+          if (error) {
+            const busy = [...new Set(this.channels.values())].filter(x => x !== 'forwarding');
+            const detail = busy.length ? ' Active channels: ' + busy.join(', ') + '.' : '';
+            return finish(Object.assign(new Error(
+              'Cannot open SSH ' + type + '. Check server permissions and MaxSessions.' +
+              detail + ' Close an unused channel and try again.'
+            ), {code:'ssh_channel_unavailable', openRefused: !!error.reason}));
+          }
+          channel.on('error', () => {});
+          if (done || this.closing.signal.aborted) {
+            if (type === 'SFTP') channel.end();
+            else closeChannel(channel);
+            return finish(disconnected());
+          }
+          this.channels.set(channel, type);
+          channel.once('close', () => {
+            this.channels.delete(channel);
+            if (type !== 'forwarding') this.lastSessionClose = Date.now();
+          });
+          finish(undefined, channel);
+        });
+      } catch {
+        finish(disconnected());
+      }
+    });
+  }
+
+  end() { this.shutdown('disposed'); }
+
+  private shutdown(reason: string) {
+    if (this.closing.signal.aborted) return;
+    this.connected = false;
+    this.closing.abort();
+    clearInterval(this.heartbeat);
+    for (const cancel of this.pending) cancel(disconnected());
+    this.pending.clear();
+    this.sftp?.dispose();
+    this.sftp = undefined;
+    for (const [channel, kind] of this.channels) {
+      try {
+        if (kind === 'SFTP') channel.end();
+        else closeChannel(channel);
+      } catch { /* The owning transport may already be gone. Close the rest. */ }
+    }
+    this.channels.clear();
+    for (const transport of this.transports.reverse()) {
+      try { transport.destroy?.(); } catch { /* Continue through the jump chain. */ }
+    }
+    this.transports.length = 0;
+    this._client = undefined;
+    this._option = {host:this._option.host, port:this._option.port, debug() {}};
+    if (reason !== 'disposed') this.onLost?.(reason);
+    this.onLost = undefined;
   }
 }

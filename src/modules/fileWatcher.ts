@@ -5,7 +5,8 @@ import debounce from 'lodash.debounce';
 import logger from '../logger';
 import { isValidFile, fileDepth } from '../helper';
 import { upload, removeRemote } from '../fileHandlers';
-import { WatcherService } from '../core';
+import type { WatcherService, FileService } from '../core';
+import { getFileService } from './serviceManager';
 import app from '../app';
 import StatusBarItem from '../ui/statusBarItem';
 import {
@@ -26,8 +27,21 @@ const watchers: {
 
 // Keyed by fsPath, not by Uri: every watcher event carries a fresh Uri object,
 // so a Set would compare by reference and queue the same file more than once.
-const uploadQueue = new Map<string, { uri: vscode.Uri; ignore?: (fsPath: string) => boolean }>();
-const deleteQueue = new Map<string, vscode.Uri>();
+interface QueuedFile {
+  uri: vscode.Uri;
+  ignore?: (fsPath: string) => boolean;
+  owner?: FileService;
+  generation?: number;
+}
+const uploadQueue = new Map<string, QueuedFile>();
+const deleteQueue = new Map<string, QueuedFile>();
+
+function current(file: QueuedFile): boolean {
+  const { owner, generation, uri } = file;
+  if (!owner) return true;
+  return !!owner.access && owner.access.generation === generation && owner.access.canAutomate() &&
+    getFileService(uri) === owner;
+}
 
 // less than 550 will not work
 const ACTION_INTEVAL = 550;
@@ -62,7 +76,9 @@ async function drainUploads() {
   );
   uploadQueue.clear();
 
-  for (const { uri, ignore } of files) {
+  for (const file of files) {
+    if (!current(file)) continue;
+    const { uri, ignore } = file;
     const fspath = uri.fsPath;
     try {
       if (!isWatched(fspath) || isWatcherSuppressed(fspath) || isConflictPathActive(fspath)) {
@@ -76,7 +92,7 @@ async function drainUploads() {
         const children = await fs.promises.readdir(fspath);
         if (children.length) {
           for (const name of children) {
-            uploadHandler(vscode.Uri.file(path.join(fspath, name)), ignore);
+            if (current(file)) uploadHandler(vscode.Uri.file(path.join(fspath, name)), ignore, file.owner);
           }
           continue;
         }
@@ -87,6 +103,7 @@ async function drainUploads() {
           !isWatched(fspath) || isWatcherSuppressed(fspath) || isConflictPathActive(fspath)) {
         continue;
       }
+      if (!current(file)) continue;
       logger.info(`[watcher/updated] ${fspath}`);
       // Transfers have their own scheduler. A conflict waiting for a user in
       // one project must not stop watcher dispatch in every other project.
@@ -114,16 +131,19 @@ function doDelete() {
 
 async function drainDeletes() {
   const files = Array.from(deleteQueue.values()).sort(
-    (a, b) => fileDepth(b.fsPath) - fileDepth(a.fsPath)
+    (a, b) => fileDepth(b.uri.fsPath) - fileDepth(a.uri.fsPath)
   );
   deleteQueue.clear();
-  for (const uri of files) {
+  for (const file of files) {
+    if (!current(file)) continue;
+    const { uri } = file;
     const fspath = uri.fsPath;
     try {
       if (await isDownloadWatcherSuppressed(fspath) ||
           !isWatched(fspath) || isWatcherSuppressed(fspath)) {
         continue;
       }
+      if (!current(file)) continue;
       logger.info(`[watcher/removed] ${fspath}`);
       void withActivityOrigin('watcher', () => removeRemote(uri)).catch(error => reportWatcherError(error, 'remove', fspath));
     } catch (error) {
@@ -132,10 +152,14 @@ async function drainDeletes() {
   }
 }
 
-const debouncedUpload = debounce(doUpload, ACTION_INTEVAL, { leading: true, trailing: true });
-const debouncedDelete = debounce(doDelete, ACTION_INTEVAL, { leading: true, trailing: true });
+// A single external write can yield a create followed by one or more changes.
+// Coalesce the burst before taking a snapshot, but do not starve a busy folder.
+const debouncedUpload = debounce(doUpload, ACTION_INTEVAL, { trailing: true, maxWait: 1500 });
+const debouncedDelete = debounce(doDelete, ACTION_INTEVAL, { trailing: true, maxWait: 1500 });
 
-function uploadHandler(uri: vscode.Uri, ignore?: (fsPath: string) => boolean) {
+function uploadHandler(uri: vscode.Uri, ignore?: (fsPath: string) => boolean, owner?: FileService) {
+  const file = { uri, ignore, owner, generation: owner?.access?.generation };
+  if (!current(file)) return;
   if (!isValidFile(uri)) {
     return;
   }
@@ -158,7 +182,7 @@ function uploadHandler(uri: vscode.Uri, ignore?: (fsPath: string) => boolean) {
     return;
   }
 
-  uploadQueue.set(localPathKey(uri.fsPath), { uri, ignore });
+  uploadQueue.set(localPathKey(uri.fsPath), file);
   debouncedUpload();
 }
 
@@ -173,7 +197,8 @@ function getWatcher(id) {
 function createWatcher(
   watcherBase: string,
   watcherConfig: { files: false | string; autoUpload: boolean; autoDelete: boolean },
-  ignore?: (fsPath: string) => boolean
+  ignore?: (fsPath: string) => boolean,
+  owner?: FileService
 ) {
   // Clear any old watcher. Drop it from the table too: switching to a profile
   // that disables watching returns early below, and a disposed watcher left
@@ -186,7 +211,7 @@ function createWatcher(
 
   const shouldAddListenser = watcherConfig.autoUpload || watcherConfig.autoDelete;
   // tslint:disable-next-line triple-equals
-  if (watcherConfig.files == false || !shouldAddListenser) {
+  if (!watcherConfig.files || !shouldAddListenser) {
     return;
   }
 
@@ -200,8 +225,8 @@ function createWatcher(
   addWatcher(watcherBase, watcher);
 
   if (watcherConfig.autoUpload) {
-    watcher.onDidCreate(uri => uploadHandler(uri, ignore));
-    watcher.onDidChange(uri => uploadHandler(uri, ignore));
+    watcher.onDidCreate(uri => uploadHandler(uri, ignore, owner));
+    watcher.onDidChange(uri => uploadHandler(uri, ignore, owner));
   }
 
   if (watcherConfig.autoDelete) {
@@ -225,7 +250,9 @@ function createWatcher(
         return;
       }
 
-      deleteQueue.set(localPathKey(uri.fsPath), uri);
+      const file = { uri, owner, generation: owner?.access?.generation };
+      if (!current(file)) return;
+      deleteQueue.set(localPathKey(uri.fsPath), file);
       debouncedDelete();
     });
   }

@@ -1,68 +1,104 @@
 import * as vscode from 'vscode';
-import * as path from 'path';
+import { posix } from 'path';
 import { COMMAND_REMOTE_BACKUPS_RESTORE } from '../constants';
-import { BackupVersion } from '../modules/remoteBackups';
+import { BackupVersion, backupContext, checkedBackupSource, remoteBackupsProvider, resolveBackup } from '../modules/remoteBackups';
 import { checkCommand } from './abstract/createCommand';
 import localFs from '../core/localFs';
-import { createBackup, BackupStorage } from '../core/backup';
-import * as fileOperations from '../core/fileBaseOperations';
-import { showInformationMessage } from '../host';
-import { reportError } from '../helper';
+import { hashStream, prepareBackup, snapshotBackup } from '../core/backup';
+import { FileType } from '../core/fs';
+import { changeRemote, inspectPath } from '../core/fs/guardedPath';
+import TransferTask, { TransferDirection } from '../core/transferTask';
+import { localPathKey } from '../helper/localPaths';
+import { getOpenTextDocuments, showInformationMessage } from '../host';
+import { reservePaths } from '../access/locks';
+import { isConflictPathActive } from '../fileHandlers/transfer/conflictBridge';
+import { recordRemoteBaseline } from '../fileHandlers/transfer/remoteBaseline';
+import logger from '../logger';
 
 export default checkCommand({
   id: COMMAND_REMOTE_BACKUPS_RESTORE,
 
   async handleCommand(item: BackupVersion) {
-    if (!item || !item.backupPath) {
-      return;
-    }
-
-    const confirm = await vscode.window.showWarningMessage(
-      `Restore backup from ${item.timestamp.toLocaleString()} to ${item.originalPath}?`,
-      { modal: true },
-      'Restore'
-    );
-    if (confirm !== 'Restore') {
-      return;
-    }
-
-    try {
-      const config = item.fileService.getConfig();
-      const remoteFs = await item.fileService.getRemoteFileSystem(config);
-      const backupLocation = config.backup?.location || 'remote';
-
-      // Backup the current live file before restoring, if backups are enabled.
-      if (config.backup && config.backup.enabled && config.backup.versions > 0) {
-        let storage: BackupStorage | undefined;
-        if (backupLocation === 'local') {
-          storage = {
-            fs: localFs,
-            root: path.join(item.fileService.baseDir, config.backup.folder),
-            pathResolver: path,
-          };
-        }
-        const backupResult = await createBackup(
-          item.originalPath,
-          remoteFs,
-          config.backup,
-          config.remotePath,
-          storage
-        );
-        if (backupResult.status === 'failed') {
-          throw new Error(
-            'The current remote file could not be backed up, so restore was not started.'
-          );
-        }
+    if (!item) return;
+    const { service, config, file, check } = resolveBackup(item);
+    const name = item.originalPath;
+    const guard = () => {
+      check();
+      if (isConflictPathActive(file) || getOpenTextDocuments().some(document =>
+        document.isDirty && localPathKey(document.uri.fsPath) === localPathKey(file))) {
+        throw new Error('Review the open changes before restoring a backup.');
       }
-
-      const backupFs = item.location === 'local' ? localFs : remoteFs;
-      await fileOperations.transferFile(item.backupPath, item.originalPath, backupFs, remoteFs);
-      showInformationMessage(`Restored backup to ${item.originalPath}`);
-    } catch (error) {
-      void reportError(error, {
-        operation: 'restore backup',
-        retrySafety: 'unsafe',
-      });
-    }
+    };
+    const restore = async () => {
+      guard();
+      const ctx = await backupContext(service, config, true);
+      const { remoteFs } = ctx;
+      const { sha256 } = await checkedBackupSource(ctx, item);
+      const targetHash = async () => {
+        guard();
+        const stat = await inspectPath(remoteFs, name, FileType.File, guard);
+        if (!stat) return;
+        if (item.deleted) throw new Error('A new file now occupies this name. It will not be overwritten.');
+        return hashStream(await remoteFs.get(name));
+      };
+      const before = await targetHash();
+      if (before === sha256) {
+        showInformationMessage('The server already contains these bytes.');
+        return;
+      }
+      const copyRequired = !!before && config.backup.enabled && config.backup.versions > 0;
+      const confirm = await vscode.window.showWarningMessage('Restore this backup?', {
+        modal: true, detail: [service.getConnectionLabel(), name, item.timestamp.toLocaleString(),
+          item.id ? 'Backup SHA-256 ' + sha256 : 'Legacy copy. Its original connection is unknown. Confirm the selected destination.',
+          before ? 'Replace SHA-256 ' + before : 'Create the missing file.',
+          before && (copyRequired ? 'Keep a verified copy of the current file first.' : 'No rollback copy will be created.'),
+        ].filter(Boolean).join('\n'),
+      }, 'Restore');
+      if (confirm !== 'Restore') return;
+      guard();
+      const release = reservePaths(config, [name]);
+      try {
+        const selected = await checkedBackupSource(ctx, item);
+        if (selected.sha256 !== sha256 || await targetHash() !== before) {
+          throw new Error('The backup or destination changed. Review both versions again.');
+        }
+        if (config.remoteMode) throw new Error('This connection requires the Remote save command.');
+        const snapshot = await snapshotBackup(selected.fs, item.backupPath, sha256, guard);
+        try {
+          const parent = posix.dirname(name);
+          if (!before && !await inspectPath(remoteFs, parent, FileType.Directory, guard)) {
+            await changeRemote(parent, guard, () => remoteFs.ensureDir(parent));
+          }
+          const rollback = copyRequired ? await prepareBackup(ctx, name, {
+            expectedSha256: before, restoreId: item.id || 'legacy',
+          }) : undefined;
+          if (copyRequired && !rollback) throw new Error('Cannot verify a rollback copy. Nothing was restored.');
+          try {
+            const task = new TransferTask(
+              { fsPath: snapshot.temp, fileSystem: localFs }, { fsPath: name, fileSystem: remoteFs },
+              { fileType: FileType.File, transferDirection: TransferDirection.LOCAL_TO_REMOTE, transferOption: {
+                serviceConfig: { ...config, assertCurrent: guard }, localBasePath: service.baseDir,
+                useTempFile: config.useTempFile, openSsh: config.openSsh, perserveTargetMode: true,
+                atime: 0, mtime: 0, expectedRemoteSha256: before, createOnly: !before,
+                restore: { localPath: file, backupId: rollback?.id, sha256 },
+              } }
+            );
+            await task.run();
+          } catch (error) {
+            await rollback?.finish(error.code === 'outcome_unknown' ? 'unknown' : 'unchanged')
+              .catch(() => logger.warn('Review the protected rollback copy.'));
+            throw error;
+          }
+          await rollback?.finish('confirmed').catch(() => logger.warn('Restore confirmed. Review the retained copies.'));
+          try {
+            const stat = await remoteFs.lstat(name);
+            await recordRemoteBaseline(config, name, { ...stat, sha256 });
+            remoteBackupsProvider.refresh();
+          } catch { logger.warn('Restore confirmed. Refresh the file and backup history.'); }
+          showInformationMessage('Restored and verified ' + name);
+        } finally { await snapshot.release().catch(() => logger.warn('Review the private temporary storage.')); }
+      } finally { release(); }
+    };
+    return service.access ? service.access.run(config, 'restore', name, restore) : restore();
   },
 });

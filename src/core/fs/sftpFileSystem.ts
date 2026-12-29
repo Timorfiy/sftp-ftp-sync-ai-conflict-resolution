@@ -1,4 +1,5 @@
 import { Readable, Writable } from 'stream';
+import { utils } from 'ssh2';
 import FileSystem, {
   FileEntry,
   FileType,
@@ -37,6 +38,9 @@ export default class SFTPFileSystem extends RemoteFileSystem {
     return {
       type: FileSystem.getFileTypecharacter(stat),
       mode: toSimpleFileMode(stat.mode), // tslint:disable-line:no-bitwise
+      uid: stat.uid,
+      gid: stat.gid,
+      specialMode: stat.mode & 0o7000,
       size: stat.size,
       mtime: this.toLocalTime(stat.mtime * 1000),
       atime: this.toLocalTime(stat.atime * 1000),
@@ -70,7 +74,7 @@ export default class SFTPFileSystem extends RemoteFileSystem {
 
   open(
     path: string,
-    flags: string,
+    flags: string | number,
     mode?: number
   ): Promise<SFTPFileDescriptor> {
     return new Promise((resolve, reject) => {
@@ -85,6 +89,53 @@ export default class SFTPFileSystem extends RemoteFileSystem {
         });
       });
     });
+  }
+
+  /** 'w' includes CREAT. An explicit replacement must never recreate a missing target. */
+  openExisting(path: string): Promise<SFTPFileDescriptor> {
+    const flags = utils.sftp.OPEN_MODE;
+    return this.open(path, flags.WRITE | flags.TRUNC);
+  }
+
+  supportsAtomicReplacement(): boolean | undefined {
+    // ssh2 exposes no public preflight for extended requests. Fail closed if
+    // the negotiated extension table is unavailable in a future version.
+    const extensions = this.sftp._extensions;
+    return extensions && extensions['posix-rename@openssh.com'] === '1';
+  }
+
+  async fileSystemId(path: string): Promise<number | bigint | undefined> {
+    if (this.sftp._extensions?.['statvfs@openssh.com'] !== '2') return undefined;
+    return new Promise((resolve, reject) => {
+      this.sftp.ext_openssh_statvfs(path, (error, info) => {
+        if (error) reject(error);
+        else resolve(info.f_sid);
+      });
+    });
+  }
+
+  async preserveAttributes(fd: SFTPFileDescriptor, expected: FileStats): Promise<void> {
+    if (expected.specialMode || expected.uid === undefined || expected.gid === undefined) {
+      throw new Error('The server cannot prove preservation of the original file attributes.');
+    }
+    // A filename fallback could target a replacement entry. Mandatory
+    // attributes must be checked on the actual staged descriptor.
+    const read = () => new Promise<FileStats>((resolve, reject) => {
+      this.sftp.fstat(fd.handle, (error, stat) => error ? reject(error) : resolve(this.toFileStat(stat)));
+    });
+    const actual = await read();
+    if (actual.uid !== expected.uid || actual.gid !== expected.gid) {
+      await new Promise<void>((resolve, reject) => {
+        this.sftp.fchown(fd.handle, expected.uid, expected.gid, error => error ? reject(error) : resolve());
+      });
+    }
+    await new Promise<void>((resolve, reject) => {
+      this.sftp.fchmod(fd.handle, expected.mode, error => error ? reject(error) : resolve());
+    });
+    const after = await read();
+    if (after.uid !== expected.uid || after.gid !== expected.gid || after.mode !== expected.mode) {
+      throw new Error('The server could not preserve the owner, group or mode. The original was not replaced.');
+    }
   }
 
   close(fd: SFTPFileDescriptor): Promise<void> {
@@ -263,14 +314,10 @@ export default class SFTPFileSystem extends RemoteFileSystem {
       const opt = { ...option, handle: fd.handle };
       delete opt.fd;
 
-      if (opt.mode) {
+      if (opt.mode !== undefined) {
         // mode will get ignored if handle passed in.
         // call chmod manunally.
-        try {
-          await this.fchmod(fd, opt.mode);
-        } catch {
-          // ignore error
-        }
+        await this.fchmod(fd, opt.mode);
       }
 
       return this._put(input, path, opt);
@@ -452,7 +499,9 @@ export default class SFTPFileSystem extends RemoteFileSystem {
       // Channel teardown may surface multiple write request failures. A
       // persistent listener prevents later errors from escaping after the
       // promise has already rejected.
-      writer.on('error', reject).once('finish', done).once('close', done);
+      writer.on('error', reject).once('finish', done).once('close', () => {
+        if (!settled) reject(new Error('SFTP write stream closed before completion.'));
+      });
 
       input.once('error', err => {
         reject(err);

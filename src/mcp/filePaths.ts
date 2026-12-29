@@ -8,6 +8,7 @@ import { isConflictStatePath } from '../fileHandlers/transfer/conflictStateIsola
 import { localPathContains, localPathKey } from '../helper/localPaths';
 import { requireSafeLocalPath } from '../helper/safeLocalPath';
 import { toRemotePath } from '../helper/paths';
+import { protectedPath } from '../access/guards';
 import type { FileJob, FileOutcome } from './uploadContract';
 
 const posix = path.posix;
@@ -45,7 +46,7 @@ function relativeFile(root: string, input: string): string {
 
 function resolveFile(root: string, relative: string): FileHandlerContext {
   const file = path.join(root, relative);
-  if (relative.split('/').some(part => protectedName.test(part)) || isConflictStatePath(file)) {
+  if (protectedPath(relative, true) || relative.split('/').some(part => protectedName.test(part)) || isConflictStatePath(file)) {
     throw new FileCheckError('Protected project, credential or extension path.');
   }
   const uri = vscode.Uri.file(file);
@@ -55,7 +56,7 @@ function resolveFile(root: string, relative: string): FileHandlerContext {
   }
   const ctx = handleCtxFromUri(uri);
   const { config, fileService, target } = ctx;
-  if (!['ftp', 'sftp'].includes(config.protocol) || localPathKey(fileService.workspace) !== localPathKey(root) ||
+  if (config.remoteMode || !['ftp', 'sftp'].includes(config.protocol) || localPathKey(fileService.workspace) !== localPathKey(root) ||
     !localPathContains(root, fileService.baseDir) || !localPathContains(fileService.baseDir, file) ||
     localPathKey(file) === localPathKey(fileService.baseDir)) {
     throw new FileCheckError('No matching FTP/SFTP project in this workspace.');
@@ -128,15 +129,18 @@ export async function checkLocal(plan: FilePlan) {
   const { ctx } = plan;
   for (const file of [ctx.target.localFsPath, plan.localTo]) {
     if (!file) continue;
+    ctx.config.assertCurrent?.(file);
     if (isConflictPathActive(file)) throw new FileCheckError('Resolve the active upload conflict first.', 'conflict');
     const active = resolveFile(ctx.fileService.workspace, path.relative(ctx.fileService.workspace, file).split(path.sep).join('/'));
     if (active.fileService !== ctx.fileService || active.profile !== ctx.profile ||
+      active.config.targetId !== ctx.config.targetId ||
       active.config.remotePath !== ctx.config.remotePath || active.connectionLabel !== ctx.connectionLabel ||
       active.config.host !== ctx.config.host || active.config.port !== ctx.config.port ||
       active.config.username !== ctx.config.username || active.config.protocol !== ctx.config.protocol) {
       throw new FileCheckError('The project or active profile changed while this operation was pending.');
     }
     await requireSafeLocalPath(ctx.fileService.workspace, file, { type: 'file', allowMissingLeaf: true });
+    ctx.config.assertCurrent?.(file);
   }
 }
 
@@ -150,6 +154,9 @@ async function entry(fs: FileSystem, name: string, casePeer?: string): Promise<F
       const alias = entries.find(e => fold(e.name) === fold(posix.basename(name)));
       if (alias && (!casePeer || alias.name !== posix.basename(casePeer))) {
         throw new FileCheckError('Another remote entry differs only by spelling or case.');
+      }
+      if (fs instanceof FTPFileSystem && !alias && !await fs.confirmsMissing(name)) {
+        throw new FileCheckError('FTP listing and SIZE disagree. Cannot safely determine file identity.');
       }
       return undefined;
     }
@@ -179,9 +186,6 @@ export async function inspectRemote(fs: FileSystem, root: string, name: string, 
     }
   }
   const stat = missing.length ? undefined : await entry(fs, name, casePeer);
-  if (!stat && !missing.length && !casePeer && fs instanceof FTPFileSystem && !await fs.confirmsMissing(name)) {
-    throw new FileCheckError('FTP listing and SIZE disagree. Cannot safely determine file identity.');
-  }
   if (stat && (stat.type !== FileType.File || stat.target)) {
     throw new FileCheckError('Only regular remote files are supported. Links and directories are blocked.');
   }

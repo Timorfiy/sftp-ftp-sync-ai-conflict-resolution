@@ -4,11 +4,13 @@
     "properties": {
       "name": {
         "type": "string",
-        "description": "Optional display name for this connection."
+        "minLength": 1,
+        "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+        "description": "Display name. Renaming a connection does not authorize another endpoint."
       },
       "context": {
         "type": "string",
-        "description": "Local path relative to the workspace root. Omission uses the workspace root."
+        "description": "Local base directory for this connection. The workspace root is used by default."
       },
       "watcher": {
         "type": "object",
@@ -22,30 +24,45 @@
         "properties": {
           "files": {
             "oneOf": [
-              { "type": "string" },
-              { "enum": [false, null] }
+              {
+                "type": "string"
+              },
+              {
+                "enum": [
+                  false,
+                  null
+                ]
+              }
             ],
             "description": "A glob string, false, or null. A glob is required for watcher automation."
           },
           "autoUpload": {
             "type": "boolean",
-            "default": false
+            "default": false,
+            "description": "Upload matching external file changes. Requires a glob. This can run separately from AI access."
           },
           "autoDelete": {
             "type": "boolean",
             "default": false,
-            "description": "Delete matching remote paths after local deletion. Destructive."
+            "description": "Delete the remote path after a matching local deletion. Requires a glob. Destructive."
           },
           "autoRename": {
             "type": "boolean",
             "default": false,
-            "description": "Use server-side rename for renames performed through the editor."
+            "description": "Handle renames made in the editor independently of watcher.files."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "defaultProfile": {
         "type": "string",
-        "description": "Profile selected at startup."
+        "minLength": 1,
+        "pattern": "^(?=.*\\S)[^\\x00-\\x1F\\x7F]+$",
+        "description": "Name of a profile of this connection, selected before a saved choice exists."
+      },
+      "$schema": {
+        "type": "string",
+        "description": "Optional schema association. It does not configure a connection."
       }
     }
   },
@@ -54,11 +71,14 @@
     "properties": {
       "remote": {
         "type": "string",
-        "description": "Name of a remotefs.remote editor setting used to fill omitted connection fields."
+        "minLength": 1,
+        "pattern": "^(?=.*\\S)[^\\x00-\\x1F\\x7F]+$",
+        "description": "Reference to a remotefs.remote editor setting. Fills omitted values before built-in defaults."
       },
       "uploadOnSave": {
         "type": "boolean",
-        "default": false
+        "default": false,
+        "description": "Upload a saved Local document. A Manual connection must already be open."
       },
       "conflictCheck": {
         "type": "boolean",
@@ -67,15 +87,20 @@
       },
       "useTempFile": {
         "type": "boolean",
-        "default": false
+        "default": false,
+        "description": "Request staged Local upload. Failure to replace the original stops the upload."
       },
       "openSsh": {
         "type": "boolean",
         "default": false,
-        "description": "Use OpenSSH atomic rename with useTempFile."
+        "description": "Use the OpenSSH atomic rename operation with SFTP and useTempFile."
       },
       "downloadOnOpen": {
-        "enum": [false, true, "confirm"],
+        "enum": [
+          false,
+          true,
+          "confirm"
+        ],
         "default": false
       },
       "concurrency": {
@@ -104,18 +129,22 @@
             "type": "boolean",
             "default": false
           }
-        }
+        },
+        "additionalProperties": false
       },
       "backup": {
         "type": "object",
-        "description": "Text/source backups. Overwrite backup failure is fail-open; explicit delete backup is fail-closed when enabled.",
+        "description": "Optional Local backup policy. A promised explicit deletion backup must succeed first.",
         "properties": {
           "enabled": {
             "type": "boolean",
             "default": false
           },
           "location": {
-            "enum": ["remote", "local"],
+            "enum": [
+              "remote",
+              "local"
+            ],
             "default": "remote"
           },
           "folder": {
@@ -139,7 +168,8 @@
           "folder": ".vscode/sftp-backup",
           "versions": 100,
           "onDelete": false
-        }
+        },
+        "additionalProperties": false
       },
       "ignore": {
         "type": "array",
@@ -150,7 +180,8 @@
         "description": "User ignore patterns. The generated safety list is explicit template data, not the omission default."
       },
       "ignoreFile": {
-        "type": "string"
+        "type": "string",
+        "description": "File with additional ignore rules. Relative paths start at the workspace folder."
       },
       "remoteExplorer": {
         "type": "object",
@@ -170,16 +201,23 @@
             "type": "boolean",
             "default": false
           }
+        },
+        "additionalProperties": false,
+        "default": {
+          "order": 0,
+          "enableDragAndDrop": false
         }
       },
       "remoteTimeOffsetInHours": {
         "type": "number",
-        "default": 0
+        "default": 0,
+        "description": "Server time minus local time, in hours."
       },
       "keepalive": {
         "type": "integer",
         "minimum": 0,
-        "description": "Milliseconds. SFTP omission uses 30000; FTP omission disables keepalive."
+        "maximum": 2147483647,
+        "description": "Milliseconds. Zero disables keepalive. SFTP defaults to 30000 and FTP defaults to off."
       },
       "limitOpenFilesOnRemote": {
         "oneOf": [
@@ -187,10 +225,11 @@
             "type": "boolean"
           },
           {
-            "type": "number"
+            "type": "integer",
+            "minimum": 0
           }
         ],
-        "description": "SFTP only. Omit/false to disable, true for 222, or a number clamped to at least 127."
+        "description": "SFTP handles. Omit or set false to disable, true for 222, or choose a number clamped to at least 127."
       },
       "filePerm": {
         "type": "number"
@@ -201,14 +240,34 @@
       "hooks": {
         "type": "object",
         "properties": {
-          "preUpload": { "type": "string" },
-          "postUpload": { "type": "string" },
-          "preDownload": { "type": "string" },
-          "postDownload": { "type": "string" },
-          "preSync": { "type": "string" },
-          "postSync": { "type": "string" }
+          "preUpload": {
+            "type": "string"
+          },
+          "postUpload": {
+            "type": "string"
+          },
+          "preDownload": {
+            "type": "string"
+          },
+          "postDownload": {
+            "type": "string"
+          },
+          "preSync": {
+            "type": "string"
+          },
+          "postSync": {
+            "type": "string"
+          }
         },
-        "description": "Shell commands run from the workspace. Review untrusted hooks before use."
+        "description": "Owner-approved commands run locally from the workspace. Changes require approval.",
+        "additionalProperties": false
+      },
+      "syncMode": {
+        "type": "string",
+        "description": "Legacy compatibility field. Use syncOption for transfer rules."
+      },
+      "ssh": {
+        "$ref": "#/$defs/ssh"
       }
     }
   },
@@ -217,7 +276,9 @@
     "properties": {
       "host": {
         "type": "string",
-        "minLength": 1
+        "minLength": 1,
+        "pattern": "^[^\\s\\x00-\\x1F\\x7F/\\\\]+$",
+        "description": "Server name, SSH alias or IP address. Do not include an embedded user or port."
       },
       "port": {
         "type": "integer",
@@ -225,25 +286,40 @@
         "maximum": 65535
       },
       "username": {
-        "type": "string"
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?=.*\\S)[^\\x00-\\x1F\\x7F]+$",
+        "description": "Login name on this server. Each hop authenticates independently."
       },
       "password": {
-        "type": ["string", "null"],
+        "type": [
+          "string",
+          "null"
+        ],
         "description": "Prefer null or omission so Secret Storage/prompting is used."
       },
       "remotePath": {
         "type": "string",
-        "default": "./"
+        "minLength": 1,
+        "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+        "default": "./",
+        "description": "File-service root. A shell directory may differ."
       },
       "connectTimeout": {
         "type": "integer",
         "minimum": 0,
-        "default": 10000
+        "maximum": 2147483647,
+        "default": 10000,
+        "description": "Local connection timeout in milliseconds. Zero disables the timer. OpenSSH ConnectTimeout uses seconds."
       },
       "networkInterface": {
-        "type": ["string", "null"],
+        "type": [
+          "string",
+          "null"
+        ],
         "minLength": 1,
-        "description": "Named IPv4 adapter for FTP or SFTP. Null or omission uses system routing. SFTP hopping binds the first local connection."
+        "description": "Named IPv4 adapter for FTP or SFTP. Null or omission uses system routing. SFTP hopping binds the first local connection.",
+        "pattern": "\\S"
       }
     }
   },
@@ -251,36 +327,67 @@
     "type": "object",
     "properties": {
       "agent": {
-        "type": ["string", "null"]
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+        "description": "SSH agent socket, pageant or $VARIABLE. Null disables inheritance."
       },
       "privateKeyPath": {
-        "type": ["string", "null"]
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+        "description": "Path to a local SSH private key. Null clears an inherited selection."
       },
       "passphrase": {
         "oneOf": [
-          { "type": "string" },
-          { "enum": [true] },
-          { "type": "null" }
+          {
+            "type": "string"
+          },
+          {
+            "enum": [
+              true
+            ]
+          },
+          {
+            "type": "null"
+          }
         ]
       },
       "interactiveAuth": {
         "oneOf": [
-          { "type": "boolean" },
+          {
+            "type": "boolean"
+          },
           {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           }
         ],
         "default": false
       },
       "algorithms": {
-        "type": "object"
+        "$ref": "#/$defs/algorithms"
       },
       "sshConfigPath": {
-        "type": "string"
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+        "description": "OpenSSH configuration path. Defaults to ~/.ssh/config."
       },
       "sshCustomParams": {
-        "type": "string"
+        "type": "string",
+        "description": "Legacy local shell parameters. Review and approve the exact command before running it."
+      },
+      "hop": {
+        "$ref": "#/$defs/chain"
       }
     }
   },
@@ -289,14 +396,70 @@
     "properties": {
       "secure": {
         "oneOf": [
-          { "type": "boolean" },
-          { "enum": ["control", "implicit"] }
+          {
+            "type": "boolean"
+          },
+          {
+            "enum": [
+              "control",
+              "implicit"
+            ]
+          }
         ],
         "default": false,
-        "description": "FTPS modes are experimental in version 0.1.0."
+        "description": "False uses plain FTP. True and control require explicit TLS on both channels. Implicit starts TLS at connection."
       },
       "secureOptions": {
-        "type": ["object", "null"]
+        "type": [
+          "object",
+          "null"
+        ],
+        "additionalProperties": false,
+        "description": "FTPS trust and TLS version options. Host and certificate verification cannot be disabled.",
+        "properties": {
+          "ca": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              }
+            ],
+            "description": "Trusted CA certificate or certificates in PEM format."
+          },
+          "rejectUnauthorized": {
+            "enum": [
+              true
+            ],
+            "default": true,
+            "description": "FTPS requires a valid certificate for the configured host."
+          },
+          "servername": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+            "description": "Must match host. DNS names are supplied automatically."
+          },
+          "minVersion": {
+            "enum": [
+              "TLSv1.2",
+              "TLSv1.3"
+            ]
+          },
+          "maxVersion": {
+            "enum": [
+              "TLSv1.2",
+              "TLSv1.3"
+            ]
+          }
+        }
       },
       "passive": {
         "type": "boolean",
@@ -305,12 +468,511 @@
       "ftpKeepAliveInterval": {
         "type": "integer",
         "minimum": 0,
-        "description": "FTP NOOP interval. Omission or zero disables it."
+        "maximum": 2147483647,
+        "default": 0,
+        "description": "Milliseconds between FTP NOOP commands. Overrides keepalive. Zero disables NOOP."
       },
       "ftpReconnectAttempts": {
         "type": "integer",
         "minimum": 0,
         "default": 0
+      }
+    }
+  },
+  "$defs": {
+    "algorithmList": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "append": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "prepend": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "remove": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "algorithms": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kex": {
+          "$ref": "#/$defs/algorithmList"
+        },
+        "serverHostKey": {
+          "$ref": "#/$defs/algorithmList"
+        },
+        "cipher": {
+          "$ref": "#/$defs/algorithmList"
+        },
+        "hmac": {
+          "$ref": "#/$defs/algorithmList"
+        },
+        "compress": {
+          "$ref": "#/$defs/algorithmList"
+        }
+      },
+      "description": "SSH transport algorithm preferences. Omit to use the SSH library defaults."
+    },
+    "hop": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1F\\x7F/\\\\]+$",
+          "description": "Server name, SSH alias or IP address. Do not include an embedded user or port."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Separate SSH defaults to port 22. A shared SFTP endpoint inherits its port."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?=.*\\S)[^\\x00-\\x1F\\x7F]+$",
+          "description": "Login name on this server. Each hop authenticates independently."
+        },
+        "privateKeyPath": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+          "description": "Path to a local SSH private key. Null clears an inherited selection."
+        },
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+          "description": "SSH agent socket, pageant or $VARIABLE. Null disables inheritance."
+        },
+        "interactiveAuth": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": false
+        },
+        "connectTimeout": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "Milliseconds. Inherit from the same SFTP endpoint or use 15000 for separate SSH. Zero disables the timer."
+        },
+        "keepalive": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "Milliseconds. Inherit from the same endpoint or use 30000 for separate SSH. Zero disables keepalive."
+        },
+        "passphrase": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "enum": [
+                true
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "password": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Prefer null or omission so Secret Storage/prompting is used."
+        },
+        "algorithms": {
+          "$ref": "#/$defs/algorithms"
+        },
+        "limitOpenFilesOnRemote": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer",
+              "minimum": 0
+            }
+          ],
+          "description": "SFTP handles. Omit or set false to disable, true for 222, or choose a number clamped to at least 127."
+        },
+        "networkInterface": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "description": "Named IPv4 adapter for FTP or SFTP. Null or omission uses system routing. SFTP hopping binds the first local connection.",
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "host",
+        "username"
+      ]
+    },
+    "chain": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/hop"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hop"
+          }
+        }
+      ],
+      "description": "One server or the ordered list after the first server. The last server is the destination. An empty array clears the chain."
+    },
+    "sshHop": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1F\\x7F/\\\\]+$",
+          "description": "Server name, SSH alias or IP address. Do not include an embedded user or port."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Separate SSH defaults to port 22. A shared SFTP endpoint inherits its port."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?=.*\\S)[^\\x00-\\x1F\\x7F]+$",
+          "description": "Login name on this server. Each hop authenticates independently."
+        },
+        "privateKeyPath": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+          "description": "Path to a local SSH private key. Null clears an inherited selection."
+        },
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+          "description": "SSH agent socket, pageant or $VARIABLE. Null disables inheritance."
+        },
+        "interactiveAuth": {
+          "type": "boolean",
+          "description": "Use keyboard-interactive prompts. Enter one-time codes in the editor."
+        },
+        "connectTimeout": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "Milliseconds. Inherit from the same SFTP endpoint or use 15000 for separate SSH. Zero disables the timer."
+        },
+        "keepalive": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "Milliseconds. Inherit from the same endpoint or use 30000 for separate SSH. Zero disables keepalive."
+        }
+      },
+      "required": [
+        "host",
+        "username"
+      ]
+    },
+    "sshChain": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/sshHop"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sshHop"
+          }
+        }
+      ],
+      "description": "One server or the ordered list after the first server. The last server is the destination. An empty array clears the chain."
+    },
+    "ssh": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1F\\x7F/\\\\]+$",
+          "description": "Server name, SSH alias or IP address. Do not include an embedded user or port."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Separate SSH defaults to port 22. A shared SFTP endpoint inherits its port."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?=.*\\S)[^\\x00-\\x1F\\x7F]+$",
+          "description": "Login name on this server. Each hop authenticates independently."
+        },
+        "privateKeyPath": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+          "description": "Path to a local SSH private key. Null clears an inherited selection."
+        },
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1F\\x7F]+$",
+          "description": "SSH agent socket, pageant or $VARIABLE. Null disables inheritance."
+        },
+        "interactiveAuth": {
+          "type": "boolean",
+          "description": "Use keyboard-interactive prompts. Enter one-time codes in the editor."
+        },
+        "connectTimeout": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "Milliseconds. Inherit from the same SFTP endpoint or use 15000 for separate SSH. Zero disables the timer."
+        },
+        "keepalive": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "Milliseconds. Inherit from the same endpoint or use 30000 for separate SSH. Zero disables keepalive."
+        },
+        "workingDirectory": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^/[^\\x00-\\x1F\\x7F]*$",
+          "description": "Absolute POSIX shell directory. Confirm its mapping before file diagnostics."
+        },
+        "networkInterface": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "description": "Named IPv4 adapter for FTP or SFTP. Null or omission uses system routing. SFTP hopping binds the first local connection.",
+          "pattern": "\\S"
+        },
+        "hop": {
+          "$ref": "#/$defs/sshChain"
+        }
+      },
+      "description": "Optional shell connection. A separate destination requires host and username. The same SFTP endpoint can override just workingDirectory."
+    }
+  },
+  "profile": {
+    "type": "object",
+    "propertyNames": {
+      "enum": [
+        "protocol",
+        "name",
+        "watcher",
+        "remote",
+        "uploadOnSave",
+        "conflictCheck",
+        "useTempFile",
+        "openSsh",
+        "downloadOnOpen",
+        "concurrency",
+        "syncOption",
+        "backup",
+        "ignore",
+        "ignoreFile",
+        "remoteExplorer",
+        "remoteTimeOffsetInHours",
+        "keepalive",
+        "limitOpenFilesOnRemote",
+        "filePerm",
+        "dirPerm",
+        "hooks",
+        "syncMode",
+        "ssh",
+        "host",
+        "port",
+        "username",
+        "password",
+        "remotePath",
+        "connectTimeout",
+        "networkInterface",
+        "agent",
+        "privateKeyPath",
+        "passphrase",
+        "interactiveAuth",
+        "algorithms",
+        "sshConfigPath",
+        "sshCustomParams",
+        "hop",
+        "secure",
+        "secureOptions",
+        "passive",
+        "ftpKeepAliveInterval",
+        "ftpReconnectAttempts"
+      ]
+    },
+    "allOf": [
+      {
+        "$ref": "#/rootOption"
+      },
+      {
+        "$ref": "#/option"
+      },
+      {
+        "$ref": "#/host"
+      },
+      {
+        "$ref": "#/sftp"
+      },
+      {
+        "$ref": "#/ftp"
+      }
+    ],
+    "properties": {
+      "protocol": {
+        "enum": [
+          "ftp",
+          "sftp"
+        ]
+      }
+    }
+  },
+  "connection": {
+    "type": "object",
+    "propertyNames": {
+      "enum": [
+        "protocol",
+        "name",
+        "context",
+        "watcher",
+        "defaultProfile",
+        "$schema",
+        "remote",
+        "uploadOnSave",
+        "conflictCheck",
+        "useTempFile",
+        "openSsh",
+        "downloadOnOpen",
+        "concurrency",
+        "syncOption",
+        "backup",
+        "ignore",
+        "ignoreFile",
+        "remoteExplorer",
+        "remoteTimeOffsetInHours",
+        "keepalive",
+        "limitOpenFilesOnRemote",
+        "filePerm",
+        "dirPerm",
+        "hooks",
+        "syncMode",
+        "ssh",
+        "host",
+        "port",
+        "username",
+        "password",
+        "remotePath",
+        "connectTimeout",
+        "networkInterface",
+        "agent",
+        "privateKeyPath",
+        "passphrase",
+        "interactiveAuth",
+        "algorithms",
+        "sshConfigPath",
+        "sshCustomParams",
+        "hop",
+        "secure",
+        "secureOptions",
+        "passive",
+        "ftpKeepAliveInterval",
+        "ftpReconnectAttempts",
+        "profiles"
+      ]
+    },
+    "properties": {
+      "profiles": {
+        "type": "object",
+        "propertyNames": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?=.*\\S)[^\\x00-\\x1F\\x7F]+$",
+          "not": {
+            "enum": [
+              "__proto__",
+              "constructor",
+              "prototype"
+            ]
+          }
+        },
+        "description": "Overrides for this connection. Ignore patterns append. SSH fields merge individually. Other nested objects replace.",
+        "additionalProperties": {
+          "$ref": "#/profile"
+        }
       }
     }
   }

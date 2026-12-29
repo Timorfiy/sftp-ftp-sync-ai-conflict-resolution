@@ -663,7 +663,8 @@ async function fileSession(protocol, options, run) {
   const sandbox = server.sandbox;
   const config = {
     ...serviceConfig(protocol === 'sftp' ? protocol : 'ftp', server.port),
-    connectTimeout: 2500, remotePath: '/site', secure, secureOptions: { rejectUnauthorized: false },
+    connectTimeout: 2500, remotePath: '/site', secure,
+    secureOptions: { ca: fs.readFileSync(require.resolve('../fixtures/ftp-test-cert.pem'), 'utf8') },
     ignore: ['ignored/**'], ...options,
   };
   const service = new FileService(root, root, config);

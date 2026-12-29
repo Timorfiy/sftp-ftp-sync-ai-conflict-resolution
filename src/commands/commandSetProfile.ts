@@ -1,57 +1,44 @@
 import * as vscode from 'vscode';
-import { COMMAND_SET_PROFILE } from '../constants';
-import { showInformationMessage } from '../host';
-import app from '../app';
-import logger from '../logger';
-import { getAllFileService } from '../modules/serviceManager';
-import { checkCommand } from './abstract/createCommand';
+import type { Project } from '../access/project';
+import { checkChoice, choose, Dismissed } from '../access/choices';
 
-export default checkCommand({
-  id: COMMAND_SET_PROFILE,
-
-  async handleCommand(definedProfile) {
-    const profiles = getAllFileService().reduce<
-      Array<vscode.QuickPickItem & { value: string | null }>
-    >(
-      (acc, service) => {
-        if (service.getAvailableProfiles().length <= 0) {
-          return acc;
-        }
-
-        service.getAvailableProfiles().forEach(profile => {
-          acc.push({
-            value: profile,
-            label: app.state.profile === profile ? `${profile} (active)` : profile,
-          });
-        });
-        return acc;
-      },
-      [
-        {
-          value: null,
-          label: 'UNSET',
-        },
-      ]
-    );
-
-    if (profiles.length <= 1) {
-      showInformationMessage('No Available Profile.');
-      return;
+/** A command argument may select a connection, but cannot approve a destination change. */
+export async function setProfile(project: Project, prepare?: () => Promise<void>) {
+  const profiles = project.service.getAvailableProfiles();
+  if (!profiles.length) {
+    void vscode.window.showInformationMessage(project.label + ' · No other profile is configured.');
+    return;
+  }
+  const check = checkChoice(project);
+  const picked = await vscode.window.showQuickPick([null, ...profiles].map(profile => {
+    const config = project.service.getConfig(profile);
+    return { profile, label: profile || 'Base connection', description: config.host + ':' + config.port + ' · ' + config.remotePath,
+      detail: profile === project.profile && !project.missingProfile ? 'Current profile' : undefined };
+  }), {title: project.label + ' · Set Profile', ignoreFocusOut: true});
+  if (!picked || (picked.profile === project.profile && !project.missingProfile)) return;
+  check();
+  project.setPaused(true);
+  try {
+    let finish = false;
+    if (project.busy || project.service.isTransferring()) {
+      const result = await choose(project.label + ' → ' + picked.label + ' · ' + picked.description, [
+        ['stay', 'Stay on Current Profile', 'Keep the current session'],
+        ['finish', 'Finish and Switch', 'Finish accepted work before closing terminals and tunnels'],
+        ['cancel', 'Cancel Remaining and Switch', 'Stop pending work and review any unconfirmed changes'],
+      ]);
+      if (result === 'stay') throw new Dismissed();
+      finish = result === 'finish';
     }
-
-    if (definedProfile !== undefined) {
-      const index = profiles.findIndex(a => a.value === definedProfile);
-      if (index !== -1) {
-        app.state.profile = definedProfile;
-      } else {
-        app.state.profile = null;
-        logger.warn(`try to set a unknown profile "${definedProfile}"`);
-      }
-      return;
-    }
-
-    const item = await vscode.window.showQuickPick(profiles, { placeHolder: 'select a profile' });
-    if (item === undefined) return;
-    app.state.profile = item.value;
-  },
-});
+    await prepare?.();
+    check();
+    const previous = project.label;
+    const run = () => project.switchProfile(picked.profile, finish);
+    const changed = finish ? await vscode.window.withProgress({
+      location: vscode.ProgressLocation.Notification, cancellable: true, title: previous + ' · Waiting for active tasks and decisions',
+    }, async (_, token) => {
+      const stop = token.onCancellationRequested(() => project.cancelSwitch());
+      try { return await run(); } finally { stop.dispose(); }
+    }) : await run();
+    if (changed) void vscode.window.showInformationMessage(previous + ' → ' + project.label + ' · Review completed and unfinished work in Activity.');
+  } finally { project.setPaused(false); }
+}

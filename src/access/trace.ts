@@ -1,0 +1,198 @@
+import { AsyncLocalStorage } from 'async_hooks';
+import { randomUUID } from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
+import { redactText } from '../security/redaction';
+import { codeError, readPrivate, SerialWrites, writePrivate } from './storage';
+
+export type Source = 'User' | 'AI' | 'Save' | 'Watcher' | 'Open' | 'System';
+type Step = 'not_sent' | 'sending' | 'confirmed' | 'refused' | 'unknown' | 'conflict';
+type Outcome = 'pending' | 'completed' | 'failed' | 'partial' | 'unknown' | 'cancelled' | 'conflict' | 'denied';
+
+interface Mutation {
+  path: string;
+  state: Step;
+  sha256?: string;
+  backupId?: string;
+}
+export interface TraceTarget {
+  connectionId: string;
+  targetId: string;
+  profile: string | null;
+  environment: string;
+}
+export interface Entry extends TraceTarget {
+  operationId: string;
+  requestId?: string;
+  source: Source;
+  action: string;
+  time: number;
+  ended?: number;
+  status: Outcome;
+  items: Mutation[];
+  reviewed?: boolean;
+  exitCode?: number;
+  affectedRows?: number;
+  warning?: string;
+}
+function needsReview(entry: Entry): boolean {
+  return !entry.reviewed && ['unknown', 'pending', 'conflict'].includes(entry.status);
+}
+function safePath(value: string) {
+  return redactText(value.replace(/[\p{Cc}]/gu, '')).slice(0, 4096);
+}
+const idPattern = /^[a-f\d-]{36}$/i;
+
+/** One replaceable record per operation. Disjoint transfers do not rewrite each other's history. */
+export class Journal {
+  private data = new Map<string, Entry>();
+  private writes = new SerialWrites();
+  private loaded?: Promise<void>;
+  private readonly directory: string;
+  constructor(root: string, readonly connectionId: string, private changed: () => void = () => undefined) {
+    if (!idPattern.test(connectionId)) throw codeError('state_invalid', 'Invalid private connection identity.');
+    this.directory = path.join(root, 'activity', connectionId);
+  }
+  private file(id: string) {
+    if (!idPattern.test(id)) throw codeError('state_invalid', 'Invalid operation identifier.');
+    return path.join(this.directory, id + '.record');
+  }
+  load(): Promise<void> {
+    if (!this.loaded) this.loaded = this.read();
+    return this.loaded;
+  }
+  private async read() {
+    let names: string[];
+    try { names = await fs.promises.readdir(this.directory); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    for (const name of names) {
+      if (!/^[\da-f-]{36}\.record$/i.test(name)) continue;
+      const id = name.slice(0, -7);
+      const entry = await readPrivate(this.file(id)) as Entry;
+      if (!entry || entry.connectionId !== this.connectionId || entry.operationId !== id ||
+        !Array.isArray(entry.items) || !Number.isFinite(entry.time)) {
+        throw codeError('state_invalid', 'Activity could not be verified. Inspect private storage before sending changes.');
+      }
+      if (entry.status === 'pending') {
+        for (const item of entry.items) if (item.state === 'sending') item.state = 'unknown';
+        const confirmed = entry.items.filter(item => item.state === 'confirmed').length;
+        entry.status = entry.items.some(item => item.state === 'unknown') ? 'unknown'
+          : entry.items.some(item => item.state === 'conflict') ? 'conflict'
+            : confirmed > 0 ? (confirmed === entry.items.length ? 'completed' : 'partial') : 'cancelled';
+        entry.ended = Date.now();
+        await writePrivate(this.file(id), entry);
+      }
+      this.data.set(id, entry);
+    }
+    await this.prune(100);
+  }
+  entries(): Entry[] {
+    return [...this.data.values()].sort((a, b) => b.time - a.time);
+  }
+  private async prune(keep: number) {
+    for (const entry of this.entries().filter(e => !needsReview(e)).slice(keep)) {
+      await fs.promises.unlink(this.file(entry.operationId)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      this.data.delete(entry.operationId);
+    }
+  }
+  async save(entry: Entry): Promise<void> {
+    await this.load();
+    return this.writes.run(async () => {
+      if (entry.connectionId !== this.connectionId) throw codeError('state_invalid', 'Wrong Activity destination.');
+      await writePrivate(this.file(entry.operationId), entry);
+      this.data.set(entry.operationId, entry);
+      if (entry.ended && this.data.size > 100) await this.prune(100);
+      this.changed();
+    });
+  }
+  async clearCompleted(): Promise<void> {
+    await this.load();
+    await this.writes.run(() => this.prune(0));
+    this.changed();
+  }
+  async review(id: string): Promise<void> {
+    const entry = this.data.get(id);
+    if (!entry || !entry.ended || entry.status === 'pending') return;
+    await this.save({ ...entry, reviewed: true });
+  }
+  flush() { return this.writes.flush(); }
+}
+
+export class Trace {
+  readonly entry: Entry;
+  private writes = new SerialWrites();
+  private started = false;
+  constructor(private journal: Journal, target: TraceTarget, source: Source, action: string,
+    readonly guard: () => void, ids: {operationId?: string; requestId?: string} = {}, paths: string[] = []) {
+    if (!/^[a-zA-Z0-9._ -]{1,80}$/.test(action) || (ids.requestId && !idPattern.test(ids.requestId))) {
+      throw codeError('invalid_request', 'An operation requires a safe action and request identifier.');
+    }
+    // Copy only non-sensitive target fields. Neither a transport nor a request is serializable here.
+    this.entry = {
+      connectionId: target.connectionId, targetId: target.targetId, profile: target.profile && safePath(target.profile),
+      environment: target.environment, operationId: ids.operationId || randomUUID(), requestId: ids.requestId,
+      time: Date.now(), action, source, status: 'pending', items: paths.map(file => ({ path: safePath(file), state: 'not_sent' })),
+    };
+  }
+  async start() {
+    this.guard();
+    await this.writes.run(async () => {
+      if (this.started) return;
+      await this.journal.save(this.entry);
+      this.started = true;
+    });
+    this.guard();
+  }
+  async mark(file: string, state: Step, sha256?: string, backupId?: string) {
+    if (state === 'sending') this.guard();
+    const name = safePath(file);
+    await this.writes.run(async () => {
+      const row = this.entry.items.find(item => item.path === name);
+      const item: Mutation = row || { path: name, state: 'not_sent' };
+      if (!row) this.entry.items.push(item);
+      item.state = state;
+      if (sha256 && /^[\da-f]{64}$/i.test(sha256)) item.sha256 = sha256;
+      if (backupId && idPattern.test(backupId)) item.backupId = backupId;
+      try {
+        await this.journal.save(this.entry);
+        this.started = true;
+      } catch (error) {
+        if (state === 'sending') {
+          item.state = 'not_sent';
+          throw codeError('state_unavailable', 'Cannot record this change safely. Check free space and storage permissions.');
+        }
+        // A confirmed effect must never be resubmitted because a local update failed.
+        this.entry.warning = 'activity_write_failed';
+      }
+    });
+    if (state === 'sending') this.guard();
+  }
+  async finish(outcome: Outcome) {
+    await this.writes.run(async () => {
+      if (!this.started || this.entry.ended) return;
+      const { items } = this.entry;
+      for (const item of items) if (item.state === 'sending') item.state = 'unknown';
+      this.entry.status = items.some(item => item.state === 'unknown') ? 'unknown'
+        : outcome === 'failed' && items.some(item => item.state === 'confirmed') ? 'partial' : outcome;
+      this.entry.ended = Date.now();
+      try { await this.journal.save(this.entry); }
+      catch { this.entry.warning = 'activity_write_failed'; }
+    });
+  }
+}
+const traces = new AsyncLocalStorage<Trace>();
+export const currentTrace = () => traces.getStore();
+export function withTrace<T>(trace: Trace, task: () => Promise<T>): Promise<T> {
+  return traces.run(trace, task);
+}
+export async function beforeChange(remotePath: string, sha256?: string, backupId?: string): Promise<void> {
+  await currentTrace()?.mark(remotePath, 'sending', sha256, backupId);
+}
+export async function changeConfirmed(remotePath: string, sha256?: string): Promise<void> {
+  await currentTrace()?.mark(remotePath, 'confirmed', sha256);
+}
+export async function changeRejected(remotePath: string): Promise<void> {
+  await currentTrace()?.mark(remotePath, 'refused');
+}

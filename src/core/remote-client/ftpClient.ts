@@ -1,7 +1,24 @@
 import { Client } from 'basic-ftp';
+import { checkFileDispatch } from '../fs/dispatch';
+import { activeScope } from '../../access/scope';
+import { ConnectionOptions, TLSSocket } from 'tls';
+import { ftpsOptions } from '../../access/transportOptions';
 import RemoteClient, { ConnectOption } from './remoteClient';
 import logger from '../../logger';
 import { bindFTPNetworkInterface, FTPNetworkBinding } from './ftpNetworkBinding';
+
+class ProtectedClient extends Client {
+  // basic-ftp intentionally accepts unsupported optional commands. Neither
+  // of these two is optional for an FTPS connection.
+  async sendIgnoringError(command: string) {
+    const response = await super.sendIgnoringError(command);
+    if ((command === 'PBSZ 0' || command === 'PROT P') && response.code !== 200) {
+      this.close();
+      throw new Error('FTPS data protection was refused. Enable private data transfers on the server.');
+    }
+    return response;
+  }
+}
 
 /**
  * basic-ftp does not support concurrent commands on a single control connection.
@@ -9,6 +26,23 @@ import { bindFTPNetworkInterface, FTPNetworkBinding } from './ftpNetworkBinding'
  */
 function createSerializedClient(client: Client, onUse: () => void): Client {
   let queue: Promise<unknown> = Promise.resolve();
+  let disposed = false;
+  const send = client.ftp.send;
+  client.ftp.send = command => {
+    if (/^(?:STOR|RNTO|DELE|RMD|MKD|SITE|MFMT) /i.test(command)) {
+      try { activeScope()?.check(); checkFileDispatch(); }
+      catch (error) {
+        client.ftp.closeWithError(error as Error);
+        return;
+      }
+    }
+    if (client.ftp.hasTLS && /^(?:STOR|RETR|LIST|MLSD)(?: |$)/i.test(command) &&
+      !(client.ftp.dataSocket instanceof TLSSocket)) {
+      client.ftp.closeWithError(new Error('FTPS did not establish a protected data socket.'));
+      return;
+    }
+    send.call(client.ftp, command);
+  };
 
   // A control reset before the 150 reply can strand the pending data
   // transfer. Settle that command and release the queue even in this window.
@@ -41,10 +75,18 @@ function createSerializedClient(client: Client, onUse: () => void): Client {
   return new Proxy(client, {
     get(target, prop) {
       const value = target[prop];
+      // Disposal is also the emergency stop. Never put it behind a stalled
+      // transfer, and let connected() reject the remaining queued commands.
+      if (prop === 'close') return () => {
+        disposed = true;
+        target.close();
+      };
       if (typeof value === 'function') {
         return function (...args: any[]) {
           const task = async () => {
             try {
+              if (disposed) throw new Error('FTP client is closed.');
+              activeScope()?.check();
               // basic-ftp changes CWD in ensureDir. Restore it within the same
               // serialized command so relative remotePath stays login-relative.
               if (prop === 'ensureDir') {
@@ -55,7 +97,7 @@ function createSerializedClient(client: Client, onUse: () => void): Client {
               return await value.apply(target, args);
             } finally { onUse(); }
           };
-          return enqueue(() => prop === 'access' || prop === 'close' ? task() : connected(task));
+          return enqueue(() => prop === 'access' ? task() : connected(task));
         };
       }
       return value;
@@ -72,7 +114,7 @@ export default class FTPClient extends RemoteClient {
   private _networkBinding?: FTPNetworkBinding;
 
   _initClient() {
-    const client = new Client(this._option.connectTimeout || 10000);
+    const client = new ProtectedClient(this._option.connectTimeout ?? 10000);
     return createSerializedClient(client, () => { this._lastUse = Date.now(); });
   }
 
@@ -130,6 +172,13 @@ export default class FTPClient extends RemoteClient {
       }
     };
 
+    // Neither the socket, destination, verification function nor a local
+    // network binding can be supplied through an arbitrary TLS options bag.
+    const secureOptions: ConnectionOptions & { host: string; family?: number } = {
+      ...ftpsOptions(connectOption.host, connectOption.secureOptions),
+      host: connectOption.host,
+      ...(this._networkBinding ? { localAddress: this._networkBinding.address, family: 4 } : {}),
+    };
     await client.access({
       host: connectOption.host,
       port: connectOption.port,
@@ -138,11 +187,7 @@ export default class FTPClient extends RemoteClient {
       secure,
       // Implicit TLS creates its own control socket instead of using _newSocket.
       // Explicit TLS upgrades an already bound socket; PASV/EPSV use the factory.
-      secureOptions: this._networkBinding ? {
-        ...connectOption.secureOptions,
-        localAddress: this._networkBinding.address,
-        family: 4,
-      } : connectOption.secureOptions as any,
+      secureOptions,
     });
 
     this._attachSocketListeners();

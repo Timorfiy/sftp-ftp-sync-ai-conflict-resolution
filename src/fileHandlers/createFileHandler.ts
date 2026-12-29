@@ -9,6 +9,9 @@ import { ActivityConnection, withActivityOperation, recordActivityAction } from 
 import { toRemotePath } from '../helper/paths';
 import { localPathKey } from '../helper/localPaths';
 import * as path from 'path';
+import { reservePaths } from '../access/locks';
+import { requireSafeLocalPath } from '../helper/safeLocalPath';
+import { localPathContains } from '../helper/localPaths';
 
 const REMOTE_TO_LOCAL_COMMAND_URI = `file:///\${command:${COMMAND_SYNC_REMOTE_TO_LOCAL}}`;
 
@@ -36,22 +39,8 @@ export function activityConnection(ctx: FileHandlerContext): ActivityConnection 
   };
 }
 
-// Keep ordinary scheduler concurrency. Only MCP mutations require exclusive
-// access, including against a user command, watcher or sync on an ancestor.
-const activePaths = new Set<{ endpoint: string; paths: string[]; exclusive: boolean }>();
-export function reserveRemotePaths(ctx: FileHandlerContext, paths: string[], exclusive: boolean): () => void {
-  const { config } = ctx;
-  const endpoint = JSON.stringify([config.protocol, config.host?.toLowerCase(), config.port]);
-  const keys = paths.map(p => path.posix.resolve('/', p).normalize('NFC').toLowerCase().replace(/\/?$/, '/'));
-  for (const active of activePaths) {
-    if (endpoint === active.endpoint && (exclusive || active.exclusive) &&
-      keys.some(key => active.paths.some(other => key.startsWith(other) || other.startsWith(key)))) {
-      throw new Error('Another transfer is using a requested remote path.');
-    }
-  }
-  const entry = { endpoint, paths: keys, exclusive };
-  activePaths.add(entry);
-  return () => { activePaths.delete(entry); };
+export function reserveRemotePaths(ctx: FileHandlerContext, paths: string[], _exclusive: boolean): () => void {
+  return reservePaths(ctx.config, paths);
 }
 
 type FileHandlerContextMethod<R = void> = (this: FileHandlerContext) => R;
@@ -91,7 +80,7 @@ export function handleCtxFromUri(uri: Uri): FileHandlerContext {
     config,
     target,
     connectionLabel: fileService.getConnectionLabel(),
-    profile: app.state.profile,
+    profile: fileService.profile,
   };
 }
 
@@ -132,7 +121,14 @@ export default function createFileHandler<T>(
 ): (ctx: FileHandlerContext | Uri, option?: Partial<T>) => Promise<void> {
   async function fileHandle(ctx: Uri | FileHandlerContext, option?: T) {
     const handleCtx = ctx instanceof Uri ? handleCtxFromUri(ctx) : ctx;
-    const { target } = handleCtx;
+    const { target, fileService, config } = handleCtx;
+    if (fileService?.access) {
+      if (fileService.access.isRemote) throw new Error('Use Remote file commands for this connection.');
+      config.assertCurrent?.(target.localFsPath);
+      if (!localPathContains(fileService.baseDir, target.localFsPath)) throw new Error('File is outside the selected service.');
+      await requireSafeLocalPath(fileService.baseDir, target.localFsPath, { allowMissingLeaf: true });
+      config.assertCurrent?.(target.localFsPath);
+    }
     if (isConflictStatePath(target.localFsPath)) {
       logger.warn(`Blocked transfer access to private conflict state: ${target.localFsPath}`);
       return;
@@ -177,6 +173,7 @@ export default function createFileHandler<T>(
     //   });
     //   throw error;
     };
+    const dispatch = async () => {
     if (tracked) {
       const paths = [target.remoteFsPath];
       if (handlerOption.name === 'rename') {
@@ -191,6 +188,11 @@ export default function createFileHandler<T>(
       app.sftpBarItem.startSpinner();
       try { await execute(); } finally { app.sftpBarItem.stopSpinner(); }
     }
+    };
+    if (fileService?.access) {
+      config.assertCurrent?.(target.localFsPath);
+      await fileService.access.run(config, handlerOption.name, target.remoteFsPath, dispatch);
+    } else await dispatch();
     if (handlerOption.afterHandle) {
       handlerOption.afterHandle.call(handleCtx);
     }

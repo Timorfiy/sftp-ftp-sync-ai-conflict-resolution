@@ -1,5 +1,5 @@
 import { exec } from 'child_process';
-import logger from '../logger';
+import { activeScope, localProgramSignature } from '../access/guards';
 import { showErrorMessage } from '../host';
 import { redactedErrorMessage } from '../security/redaction';
 import { captureActivityError } from './activity';
@@ -33,17 +33,12 @@ function runShellCommand(
       SFTP_PROTOCOL: sanitizeEnvValue(ctx.protocol),
     };
 
-    logger.info(`[hook] Running: ${command}`);
-    exec(command, { cwd: workspacePath, env, timeout: 30000 }, (error, stdout, stderr) => {
-      if (stdout) {
-        logger.info(`[hook] stdout: ${stdout.trim()}`);
-      }
-      if (stderr) {
-        logger.warn(`[hook] stderr: ${stderr.trim()}`);
-      }
+    const scope = activeScope();
+    scope?.check();
+    exec(command, { cwd: workspacePath, env, timeout: 30000, windowsHide: true,
+      ...(scope ? {signal: scope.signal} : {}) }, error => {
       if (error) {
-        logger.error(error, `[hook] Command failed: ${command}`);
-        reject(error);
+        reject(new Error('The local hook failed. Check the trusted command and its working directory.'));
         return;
       }
       resolve();
@@ -65,7 +60,21 @@ export async function runHook(
     return;
   }
   try {
+    const scope = activeScope();
+    if (scope) {
+      scope.check();
+      const cwd = workspacePath || scope.service.workspace;
+      const { signature, stable } = localProgramSignature(command, cwd);
+      if (!await scope.approveLocal(hookType, command, signature, stable)) {
+        throw new Error('The local hook was not approved.');
+      }
+      scope.check();
+      if (localProgramSignature(command, cwd).signature !== signature) {
+        throw new Error('The local hook changed during review. Inspect it again.');
+      }
+    }
     await runShellCommand(command, ctx, workspacePath);
+    scope?.check();
   } catch (error) {
     if (!captureActivityError(error, { operation: hookType })) showErrorMessage(
       `Hook "${hookType}" failed: ${redactedErrorMessage(error)}`

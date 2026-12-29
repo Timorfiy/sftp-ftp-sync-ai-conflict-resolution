@@ -10,7 +10,7 @@ export function createTransferRetryOptions(
   context: RetryContext,
   direction: TransferDirection
 ) {
-  const maxAttempts = direction === TransferDirection.REMOTE_TO_LOCAL
+  const maxAttempts = direction === TransferDirection.REMOTE_TO_LOCAL && !context.config.requireManualConnection
     ? getTransferRetryAttempts(
       context.config.protocol,
       context.config.ftpReconnectAttempts

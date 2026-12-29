@@ -106,7 +106,10 @@ export default class LocalFileSystem extends FileSystem {
     }
     return new Promise<void>((resolve, reject) => {
       const writer = fs.createWriteStream(path, option as any);
-      writer.once('error', reject).once('finish', resolve); // transffered
+      if (option?.onOpened) writer.once('open', option.onOpened);
+      writer.once('error', reject);
+      if (option?.autoClose === false) writer.once('finish', resolve);
+      else writer.once('close', resolve);
 
       input.once('error', err => {
         reject(err);

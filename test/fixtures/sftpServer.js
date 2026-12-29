@@ -256,8 +256,13 @@ module.exports = async function startSFTPServer({
               if (flags & OPEN_MODE.CREAT) {
                 await fs.promises.mkdir(path.dirname(localPath), { recursive: true });
               }
-              const flag = flagsToString(flags) || (flags & OPEN_MODE.WRITE ? 'w' : 'r');
+              // Node on Windows rejects O_TRUNC without O_CREAT. Model the
+              // protocol literally: truncate the *existing* descriptor only.
+              const writeExisting = flags === (OPEN_MODE.WRITE | OPEN_MODE.TRUNC);
+              const flag = writeExisting ? 'r+' : flagsToString(flags);
+              if (!flag) return sftp.status(reqid, STATUS_CODE.OP_UNSUPPORTED);
               const fd = await fs.promises.open(localPath, flag, openAttrs.mode);
+              if (writeExisting) await fd.truncate(0);
               openFiles.add(fd);
               sftp.handle(reqid, createHandle({ type: 'file', fd, localPath }));
             } catch (error) {

@@ -7,7 +7,7 @@ import { classifyError, ActionableError, ErrorContext } from '../errors/actionab
 import { redactText } from '../security/redaction';
 import type TransferTask from '../core/transferTask';
 
-export type ActivityOrigin = 'manual' | 'save' | 'watcher' | 'open';
+export type ActivityOrigin = 'manual' | 'save' | 'watcher' | 'open' | 'ai';
 export type ActivityKind = 'upload' | 'download' | 'delete' | 'rename' | 'mkdir' | 'other';
 export type ActivityStatus = 'pending' | 'running' | 'conflict' | 'completed' | 'failed' | 'cancelled' | 'not-started';
 export interface ActivityConnection {
@@ -272,7 +272,7 @@ export function withActivityOrigin<T>(origin: ActivityOrigin, fn: () => Promise<
   return scopeStorage.run({ origin }, fn);
 }
 export async function withActivityInvocation<T>(label: string, fn: () => Promise<T>): Promise<T> {
-  const scope: ActivityScope = { origin: 'manual', label, invocation: true };
+  const scope: ActivityScope = { origin: currentActivity()?.origin || 'manual', label, invocation: true };
   return scopeStorage.run(scope, async () => {
     try { return await fn(); }
     catch (error) { if (scope.group) activityStore.recordError(scope.group, error); throw error; }

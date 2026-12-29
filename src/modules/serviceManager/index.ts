@@ -5,7 +5,7 @@ import logger from '../../logger';
 import { UResource, FileService, TransferTask } from '../../core';
 import { validateConfig } from '../config';
 import watcherService from '../fileWatcher';
-import { redact } from '../../security/redaction';
+import { activeScope } from '../../access/guards';
 import {
   CredentialMigrationCandidate,
   credentialEndpointId,
@@ -17,7 +17,7 @@ import { localPathKey, registerLocalPathRoot } from '../../helper/localPaths';
 const WIN_DRIVE_REGEX = /^([a-zA-Z]):/;
 const isWindows = process.platform === 'win32';
 
-const serviceManager = new Trie<FileService>(
+const serviceManager = new Trie<Set<FileService>>(
   {},
   {
     delimiter: path.sep,
@@ -26,6 +26,15 @@ const serviceManager = new Trie<FileService>(
 
 function normalizePathForTrie(pathname) {
   return localPathKey(pathname);
+}
+
+const services = new Set<FileService>();
+const byRoot = new Map<string, Set<FileService>>();
+const invalid = new Map<string, Set<string>>();
+export function setInvalidContexts(workspace: string, contexts: string[]) {
+  const key = localPathKey(workspace);
+  if (!contexts.length) invalid.delete(key);
+  else invalid.set(key, new Set(contexts.map(context => localPathKey(getBasePath(context, workspace)))));
 }
 
 const servicePathPolicies = new WeakMap<FileService, () => void>();
@@ -62,23 +71,40 @@ export function getBasePath(context: string, workspace: string) {
   return isWindows ? normalized.replace(/^([A-Z]):/, (_match, drive) => `${drive.toLowerCase()}:`) : normalized;
 }
 
-export function createFileService(config: any, workspace: string) {
+export function createFileService(config: any, workspace: string, attach?: (service: FileService) => void) {
   const releasePathPolicy = registerLocalPathRoot(workspace);
-  if (config.defaultProfile) {
-    app.state.profile = config.defaultProfile;
-  }
 
   const normalizedBasePath = getBasePath(config.context, workspace);
   const releaseBasePathPolicy = registerLocalPathRoot(normalizedBasePath);
   const service = new FileService(normalizedBasePath, workspace, config);
   servicePathPolicies.set(service, () => { releaseBasePathPolicy(); releasePathPolicy(); });
 
-  logger.info(`config at ${normalizedBasePath}`, redact(config));
-
-  serviceManager.add(normalizePathForTrie(normalizedBasePath), service);
   service.name = config.name;
   service.setConfigValidator(validateConfig);
-  service.setWatcherService(watcherService);
+  try {
+    attach?.(service);
+    services.add(service);
+    if (!service.access?.isRemote) {
+      const key = normalizePathForTrie(normalizedBasePath);
+      const entries = byRoot.get(key) || new Set<FileService>();
+      entries.add(service);
+      byRoot.set(key, entries);
+      serviceManager.add(key, entries);
+      if (entries.size === 1) service.setWatcherService(watcherService);
+      else watcherService.dispose(normalizedBasePath);
+    }
+  } catch (error) {
+    services.delete(service);
+    const key = normalizePathForTrie(normalizedBasePath);
+    const entries = byRoot.get(key);
+    if (entries?.delete(service) && !entries.size) {
+      serviceManager.remove(key);
+      byRoot.delete(key);
+    }
+    servicePathPolicies.get(service)?.();
+    service.access?.dispose();
+    throw error;
+  }
   service.afterTransfer((error, task) => {
     if (error) logger.error(error, `when ${task.transferType} ${task.localFsPath}`);
     else logger.info(`${task.isCancelled() ? 'cancel transfer' : task.transferType} ${task.localFsPath}`);
@@ -95,15 +121,38 @@ export function getFileService(uri: Uri): FileService {
       fileService = remoteRoot.explorerContext.fileService;
     }
   } else {
-    fileService = serviceManager.findPrefix(normalizePathForTrie(uri.fsPath));
+    const key = normalizePathForTrie(uri.fsPath);
+    const entries = serviceManager.findPrefix(key);
+    if (entries?.size === 1) fileService = entries.values().next().value;
+    else if (entries?.size) {
+      const explicit = activeScope()?.service;
+      if (explicit && entries.has(explicit)) fileService = explicit;
+    }
+    const length = fileService ? localPathKey(fileService.baseDir).length : 0;
+    for (const roots of invalid.values()) {
+      for (const root of roots) {
+        if (root.length >= length && (key === root || key.startsWith(root + path.sep))) return undefined as any;
+      }
+    }
   }
 
   return fileService;
 }
 
 export function disposeFileService(fileService: FileService) {
-  serviceManager.remove(normalizePathForTrie(fileService.baseDir));
+  services.delete(fileService);
+  const key = normalizePathForTrie(fileService.baseDir);
+  const entries = byRoot.get(key);
+  const had = entries?.delete(fileService);
   fileService.dispose();
+  if (had && entries) {
+    if (!entries.size) {
+      serviceManager.remove(key);
+      byRoot.delete(key);
+    } else if (entries.size === 1) {
+      entries.values().next().value?.setWatcherService(watcherService);
+    }
+  }
   servicePathPolicies.get(fileService)?.();
   servicePathPolicies.delete(fileService);
 }
@@ -121,12 +170,13 @@ export function getAllFileService(): FileService[] {
     return [];
   }
 
-  return serviceManager.getAllValues();
+  return [...services];
 }
 
 export function getCredentialMigrationCandidates(): CredentialMigrationCandidate[] {
   const candidates = new Map<string, CredentialMigrationCandidate>();
   for (const service of getAllFileService()) {
+    if (service.access?.isRemote) continue;
     for (const candidate of service.getCredentialMigrationCandidates()) {
       candidates.set(
         `${credentialEndpointId(candidate.endpoint)}\u0000${candidate.legacyHost}`,

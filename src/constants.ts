@@ -93,3 +93,22 @@ export const COMMAND_REMOTE_BACKUPS_RESTORE = command('remoteBackups.restore');
 export const COMMAND_REMOTE_BACKUPS_DELETE = command('remoteBackups.delete');
 
 export const COMMAND_CLEAR_CONFLICT_STATE = command('clearConflictState');
+
+export const COMMAND_PROJECT_HELP = command('projectHelp');
+export const COMMAND_SET_UP_PROJECT_ACCESS = command('setUpProjectAccess');
+export const COMMAND_PROJECT_ACCESS = command('projectAccess');
+export const COMMAND_PROJECT_SETTINGS = command('projectSettings');
+export const COMMAND_CONNECT_PROJECT = command('connectProject');
+export const COMMAND_DISCONNECT_PROJECT = command('disconnectProject');
+export const COMMAND_TEST_SSH_CONNECTION = command('testSshConnection');
+export const COMMAND_RECONNECT_SSH_TERMINAL = command('reconnectSshTerminal');
+export const COMMAND_DISCONNECT_SSH_TERMINAL = command('disconnectSshTerminal');
+export const COMMAND_SYSTEM_SSH = command('systemSsh');
+export const COMMAND_GRANT_AI_ACCESS = command('grantAiAccess');
+export const COMMAND_REVOKE_AI_ACCESS = command('revokeAiAccess');
+export const COMMAND_MANAGE_AI_PERMISSIONS = command('manageAiPermissions');
+export const COMMAND_EMERGENCY_DISCONNECT = command('emergencyDisconnect');
+export const COMMAND_CLEAR_EMERGENCY_BLOCK = command('clearEmergencyBlock');
+export const COMMAND_ACTIVITY_HISTORY = command('activity.history');
+export const COMMAND_ACTIVITY_CLEAR_COMPLETED = command('activity.clearCompleted');
+export const COMMAND_REMOTE_BACKUPS_DELETED = command('remoteBackups.deleted');

@@ -14,6 +14,8 @@ import {
   COMMAND_REMOTEEXPLORER_VIEW_CONTENT,
   COMMAND_REMOTEEXPLORER_EDITINLOCAL,
 } from '../../constants';
+import { protectedPath } from '../../access/guards';
+import type { Project } from '../../access/project';
 import { getAllFileService } from '../serviceManager';
 import { getExtensionSetting } from '../ext';
 import { isRemotePathAtOrUnder } from '../../helper';
@@ -204,13 +206,22 @@ export default class RemoteTreeData
     const isRoot = (item as ExplorerRoot).explorerContext !== undefined;
     let customLabel;
     if (isRoot) {
-      customLabel = (item as ExplorerRoot).explorerContext.fileService.name;
+      const service = (item as ExplorerRoot).explorerContext.fileService;
+      customLabel = service.name;
+      if (service.access) customLabel = (service.access as Project).label;
     }
     if (!customLabel) {
       customLabel = upath.basename(item.resource.fsPath);
     }
+    const project = isRoot ? (item as ExplorerRoot).explorerContext.fileService.access as Project | undefined : undefined;
     return {
       label: customLabel,
+      ...(project ? {
+        description: (project.isRemote ? 'Remote' : 'Local') + ' · ' +
+          (project.blocked ? 'Blocked' : project.filesConnected ? 'Connected' : 'Offline') + ' · AI ' +
+          (project.state() === 'policyRequired' ? 'not set' : project.state()),
+        tooltip: project.label + ' · ' + project.config.host + ':' + project.config.port + ' · ' + project.config.remotePath,
+      } : {}),
       resourceUri: item.resource.uri,
       ...(failure ? {
         description: `Read failed: ${failure.title}`,
@@ -245,10 +256,14 @@ export default class RemoteTreeData
       // The metadata-change event below must not cause another implicit read.
       if (this._listingFailures.has(item.resource.uri.query)) return [];
       const config = root.explorerContext.config;
+      const access = root.explorerContext.fileService.access as Project | undefined;
+      if (access && (access.isRemote || access.blocked || access.missingProfile || !access.policy.targetConfirmed ||
+          (access.manual && !access.filesConnected))) return [];
       let fileEntries: FileEntry[];
       try {
         const remotefs = await root.explorerContext.fileService.getRemoteFileSystem(config);
         fileEntries = await remotefs.list(item.resource.fsPath);
+        config.assertCurrent?.();
       } catch (error) {
         if (this.findRoot(item.resource.uri) !== root) return [];
         const context: ErrorContext = {
@@ -287,7 +302,7 @@ export default class RemoteTreeData
       const ignore = new Ignore(filesExcludeList);
       function filterFile(file: FileEntry) {
         const relativePath = upath.relative(config.remotePath, file.fspath);
-        return !ignore.ignores(relativePath);
+        return !protectedPath(relativePath) && !ignore.ignores(relativePath);
       }
 
       items = fileEntries
@@ -355,7 +370,9 @@ export default class RemoteTreeData
     this._getRoots();
 
     const rootId = UResource.makeResource(uri).remoteId;
-    return this._rootsMap!.get(rootId);
+    const root = this._rootsMap!.get(rootId);
+    if (root && root.explorerContext.fileService.id !== rootId) return;
+    return root;
   }
 
   async provideTextDocumentContent(
@@ -369,7 +386,13 @@ export default class RemoteTreeData
 
     const config = root.explorerContext.config;
     const remotefs = await root.explorerContext.fileService.getRemoteFileSystem(config);
-    const buffer = await remotefs.readFile(UResource.makeResource(uri).fsPath);
+    const file = UResource.makeResource(uri).fsPath;
+    const relative = upath.relative(config.remotePath, file);
+    if (!isRemotePathAtOrUnder(config.remotePath, file) || protectedPath(relative) || config.ignore?.(file)) {
+      throw new Error('This file cannot be previewed.');
+    }
+    const buffer = await remotefs.readFile(file);
+    config.assertCurrent?.();
     return buffer.toString();
   }
 

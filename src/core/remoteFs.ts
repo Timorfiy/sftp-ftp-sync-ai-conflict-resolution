@@ -7,7 +7,7 @@ import { ConnectOption, Config as RemoteClientConfig } from './remote-client/rem
 import {
   createCredentialEndpoint,
 } from '../modules/secrets';
-import { checkHostKey } from './remote-client/hostKeyStore';
+import { checkHostKey, displayFingerprint } from './remote-client/hostKeyStore';
 import { setConnectionState, removeConnection } from '../modules/connectionHealth';
 import { RedactionScope } from '../security/redaction';
 import { createCredentialPrompt } from '../security/credentialPrompt';
@@ -70,7 +70,7 @@ export function remoteCacheIdentity(option: Record<string, unknown>): string {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-function createConnection(
+export function createConnection(
   option: ConnectOption & {
     protocol: string;
     remoteTimeOffsetInHours: number;
@@ -121,7 +121,7 @@ function createConnection(
     checkHostKey(host, port, fp, async (fingerprint, h) => {
       if (unattended) return 'reject';
       const accepted = await showConfirmMessage(
-        `The SSH host key for ${h} is not recognized.\n\nFingerprint (SHA-256):\n${fingerprint}\n\nAccept and connect?`,
+        `The SSH host key for ${h} is not recognized.\n\nFingerprint (SHA-256):\n${displayFingerprint(fingerprint)}\n\nAccept and connect?`,
         'Accept',
         'Reject'
       );

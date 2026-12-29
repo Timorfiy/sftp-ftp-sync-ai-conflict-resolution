@@ -1,8 +1,8 @@
 {
   "name": "sftp-sync-ai",
-  "displayName": "SFTP/FTP Sync + AI Conflict Resolution",
-  "description": "SFTP/FTP synchronization, MCP file management and AI-assisted conflict resolution for VS Code and Cursor",
-  "version": "0.10.0",
+  "displayName": "SFTP Sync AI",
+  "description": "Manage Local and Remote files, SSH terminals, tunnels and MySQL with project-scoped AI access in VS Code and Cursor.",
+  "version": "1.0.0",
   "publisher": "Timorfiy",
   "author": "Timorfiy",
   "engines": {
@@ -21,10 +21,11 @@
     "Other"
   ],
   "keywords": [
-    "ftp",
     "sftp",
-    "sync",
-    "remote"
+    "ftp",
+    "ssh",
+    "mysql",
+    "mcp"
   ],
   "activationEvents": [
     "onStartupFinished"
@@ -35,7 +36,7 @@
     "mcpServerDefinitionProviders": [
       {
         "id": "sftpSyncAI.conflicts",
-        "label": "SFTP/FTP Remote Files and Conflict Resolution"
+        "label": "SFTP Sync AI · Files, SSH and MySQL"
       }
     ],
     "viewsContainers": {
@@ -66,7 +67,7 @@
     "viewsWelcome": [
       {
         "view": "remoteExplorer",
-        "contents": "No SFTP/FTP configuration found in this workspace.\n[Create Config](command:sftpSyncAI.config)\n[Test Connection](command:sftpSyncAI.testConnection)",
+        "contents": "Connect a project to work with local or remote files.\n[Set Up Project Access](command:sftpSyncAI.setUpProjectAccess)\n[Open Configuration](command:sftpSyncAI.config)",
         "when": "!sftpSyncAI.hasConfig"
       },
       {
@@ -93,7 +94,7 @@
           "type": "boolean",
           "default": false,
           "scope": "window",
-          "description": "Allow local external MCP clients to upload, delete, rename and move remote files and resolve upload conflicts. Reload the editor window after changing this setting."
+          "description": "Allow external MCP clients on this computer to discover projects when enabled in User settings. Project access and service permissions are separate. Turning this off stops external access immediately."
         },
         "sftp.printDebugLog": {
           "type": "boolean",
@@ -441,6 +442,108 @@
         "title": "Cancel Operation",
         "category": "SFTP",
         "icon": "$(close)"
+      },
+      {
+        "command": "sftpSyncAI.projectHelp",
+        "title": "Project Access Help",
+        "category": "SFTP",
+        "icon": "$(book)"
+      },
+      {
+        "command": "sftpSyncAI.setUpProjectAccess",
+        "title": "Set Up Project Access",
+        "category": "SFTP",
+        "icon": "$(add)"
+      },
+      {
+        "command": "sftpSyncAI.projectAccess",
+        "title": "Project Access",
+        "category": "SFTP",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "sftpSyncAI.projectSettings",
+        "title": "Project Settings",
+        "category": "SFTP"
+      },
+      {
+        "command": "sftpSyncAI.connectProject",
+        "title": "Connect Project",
+        "category": "SFTP",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "sftpSyncAI.disconnectProject",
+        "title": "Disconnect Project",
+        "category": "SFTP",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "sftpSyncAI.testSshConnection",
+        "title": "Test SSH Connection",
+        "category": "SFTP"
+      },
+      {
+        "command": "sftpSyncAI.reconnectSshTerminal",
+        "title": "Reconnect SSH Terminal",
+        "category": "SFTP"
+      },
+      {
+        "command": "sftpSyncAI.disconnectSshTerminal",
+        "title": "Disconnect SSH Terminal",
+        "category": "SFTP"
+      },
+      {
+        "command": "sftpSyncAI.systemSsh",
+        "title": "Open System SSH",
+        "category": "SFTP"
+      },
+      {
+        "command": "sftpSyncAI.grantAiAccess",
+        "title": "Grant AI Access",
+        "category": "SFTP",
+        "icon": "$(unlock)"
+      },
+      {
+        "command": "sftpSyncAI.revokeAiAccess",
+        "title": "Revoke AI Access",
+        "category": "SFTP",
+        "icon": "$(lock)"
+      },
+      {
+        "command": "sftpSyncAI.manageAiPermissions",
+        "title": "Manage AI Permissions",
+        "category": "SFTP",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "sftpSyncAI.emergencyDisconnect",
+        "title": "Emergency Disconnect",
+        "category": "SFTP",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "sftpSyncAI.clearEmergencyBlock",
+        "title": "Clear Emergency Block",
+        "category": "SFTP"
+      },
+      {
+        "command": "sftpSyncAI.activity.history",
+        "title": "Activity History",
+        "category": "SFTP",
+        "icon": "$(history)"
+      },
+      {
+        "command": "sftpSyncAI.activity.clearCompleted",
+        "title": "Clear Completed Activity",
+        "category": "SFTP",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "sftpSyncAI.remoteBackups.deleted",
+        "title": "Find Deleted Files in Backups",
+        "category": "SFTP",
+        "icon": "$(search)"
       }
     ],
     "menus": {
@@ -712,6 +815,11 @@
           "command": "sftpSyncAI.delete.remote",
           "group": "sftp.trans@3",
           "when": "sftpSyncAI.enabled && !explorerResourceIsRoot"
+        },
+        {
+          "command": "sftpSyncAI.openConnectInTerminal",
+          "when": "explorerResourceIsFolder && sftpSyncAI.hasConfig",
+          "group": "sftp@8"
         }
       ],
       "editor/context": [
@@ -788,6 +896,36 @@
           "command": "sftpSyncAI.activity.filter",
           "when": "view == transferQueue",
           "group": "navigation"
+        },
+        {
+          "command": "sftpSyncAI.setUpProjectAccess",
+          "when": "view == remoteExplorer",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sftpSyncAI.projectAccess",
+          "when": "view == remoteExplorer",
+          "group": "navigation@2"
+        },
+        {
+          "command": "sftpSyncAI.emergencyDisconnect",
+          "when": "view == remoteExplorer",
+          "group": "navigation@3"
+        },
+        {
+          "command": "sftpSyncAI.remoteBackups.deleted",
+          "when": "view == remoteBackups",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sftpSyncAI.activity.history",
+          "when": "view == transferQueue",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sftpSyncAI.activity.clearCompleted",
+          "when": "view == transferQueue",
+          "group": "2_history"
         }
       ],
       "view/item/context": [
@@ -898,6 +1036,46 @@
           "command": "sftpSyncAI.activity.details",
           "when": "view == transferQueue && viewItem == activityConflict",
           "group": "inline"
+        },
+        {
+          "command": "sftpSyncAI.projectAccess",
+          "when": "view == remoteExplorer && viewItem == root",
+          "group": "inline@0"
+        },
+        {
+          "command": "sftpSyncAI.connectProject",
+          "when": "view == remoteExplorer && viewItem == root",
+          "group": "inline@1"
+        },
+        {
+          "command": "sftpSyncAI.grantAiAccess",
+          "when": "view == remoteExplorer && viewItem == root",
+          "group": "1_access@2"
+        },
+        {
+          "command": "sftpSyncAI.revokeAiAccess",
+          "when": "view == remoteExplorer && viewItem == root",
+          "group": "1_access@3"
+        },
+        {
+          "command": "sftpSyncAI.manageAiPermissions",
+          "when": "view == remoteExplorer && viewItem == root",
+          "group": "1_access@4"
+        },
+        {
+          "command": "sftpSyncAI.setProfile",
+          "when": "view == remoteExplorer && viewItem == root",
+          "group": "1_access@5"
+        },
+        {
+          "command": "sftpSyncAI.disconnectProject",
+          "when": "view == remoteExplorer && viewItem == root",
+          "group": "1_access@6"
+        },
+        {
+          "command": "sftpSyncAI.openConnectInTerminal",
+          "when": "view == remoteExplorer && viewItem == folder",
+          "group": "1_access@1"
         }
       ],
       "scm/title": [
@@ -974,6 +1152,7 @@
     "@types/node": "^20.12.0",
     "@types/vscode": "1.104.0",
     "@vscode/vsce": "4.0.0",
+    "ajv": "8.20.0",
     "braces": ">=2.3.1",
     "eslint": "^10.4.1",
     "glob-parent": ">=5.1.2",
@@ -1018,6 +1197,17 @@
     "testMatch": [
       "**/test/**/*.spec.js",
       "**/__tests__/*.ts"
+    ],
+    "modulePathIgnorePatterns": [
+      "<rootDir>/_debug/",
+      "<rootDir>/release-bundle/",
+      "<rootDir>/.codegraph/"
     ]
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Project connections, transfers, remote access and local hooks require a trusted workspace."
+    }
   }
 }

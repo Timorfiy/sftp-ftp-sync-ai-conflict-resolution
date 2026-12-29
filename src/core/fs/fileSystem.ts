@@ -22,11 +22,15 @@ export interface FileOption {
   mode?: number;
   autoClose?: boolean;
   fd?: FileHandle;
+  onOpened?: () => void;
 }
 
 export interface FileStats {
   type: FileType;
   mode: number;
+  uid?: number;
+  gid?: number;
+  specialMode?: number;
   size: number;
   mtime: number;
   atime: number;

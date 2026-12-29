@@ -1,19 +1,27 @@
 import { Readable } from 'stream';
+import { fstat, ReadStream } from 'fs';
+import { promisify } from 'util';
 import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
-import { FileSystem, FileType } from './fs';
+import { FileSystem, FileType, FTPFileSystem, SFTPFileSystem } from './fs';
+import { assertChild, inspectPath, serverRefused, statOrMissing, unknownTransfer } from './fs/guardedPath';
+import { withFileDispatch } from './fs/dispatch';
+import { codeError } from '../access/storage';
+import { beforeChange, changeConfirmed, changeRejected, currentTrace } from '../access/trace';
+import { requireSafeLocalPath } from '../helper/safeLocalPath';
 import { ERROR_MSG_STREAM_INTERRUPT } from './fs/fileSystem';
 import { Task } from './scheduler';
 import logger from '../logger';
-import { BackupConfig } from './fileService';
+import type { BackupConfig, ServiceConfig } from './fileService';
 import localFs from './localFs';
-import { createBackup, BackupPriority, BackupStorage } from './backup';
+import { createBackup, BackupPriority, BackupStorage, hashStream, prepareBackup, PreparedBackup, recordBackupCreation } from './backup';
 import { isConflictStatePath } from '../fileHandlers/transfer/conflictStateIsolation';
 import { BackupResult } from './backup';
 import { withPathFailure } from '../errors/actionable';
 import { commitDownload, createDownloadSymlink } from '../modules/watcherSuppression';
 
 let hasWarnedModifedTimePermission = false;
+const descriptorStat = promisify(fstat);
 
 const REMOTE_DOWNLOAD_RETRY_LIMIT = 1;
 const TRANSIENT_TRANSFER_ERROR_CODES = new Set([
@@ -53,6 +61,12 @@ interface FileHandle {
 }
 
 export interface TransferOption {
+  serviceConfig?: ServiceConfig;
+  agentUpload?: boolean;
+  expectedRemoteSha256?: string;
+  expectedLocalSha256?: string;
+  createOnly?: boolean;
+  restore?: { localPath: string; backupId?: string; sha256: string };
   atime: number;
   mtime: number;
   mode?: number;
@@ -71,7 +85,7 @@ export interface TransferOption {
 }
 
 export interface TransferWarning {
-  failureId: 'backup.overwrite-failed';
+  failureId: 'backup.overwrite-failed' | 'transfer.follow-up';
   message: string;
 }
 
@@ -87,7 +101,6 @@ export default class TransferTask implements Task {
   private _sha256?: string;
   private _cancelled: boolean;
   private readonly _warnings: TransferWarning[] = [];
-  // private _fileStatus: FileStatus;
 
   constructor(
     src: FileHandle,
@@ -167,11 +180,13 @@ export default class TransferTask implements Task {
       }
 
       if (this._TransferOption.onTransferSuccess) {
-        await this._TransferOption.onTransferSuccess(this._sha256);
+        try { await this._TransferOption.onTransferSuccess(this._sha256); }
+        catch { this._warn('The transfer completed. Refresh Activity and verify its recorded state.'); }
       }
     } catch (error) {
       if (this._TransferOption.onTransferError) {
-        await this._TransferOption.onTransferError(error);
+        try { await this._TransferOption.onTransferError(error); }
+        catch { logger.warn('The failure could not be recorded in conflict history.'); }
       }
       throw error;
     }
@@ -181,7 +196,7 @@ export default class TransferTask implements Task {
     if (!this._cancelled) {
       this._cancelled = true;
     }
-    if (this._handle) {
+    if (this._handle && !this._handle.destroyed && !this._handle.readableEnded) {
       FileSystem.abortReadableStream(this._handle);
     }
   }
@@ -192,6 +207,13 @@ export default class TransferTask implements Task {
 
   getWarnings(): readonly TransferWarning[] {
     return [...this._warnings];
+  }
+
+  private _warn(message: string) {
+    const trace = currentTrace();
+    if (trace) trace.entry.warning = 'follow_up_failed';
+    this._warnings.push({ failureId: 'transfer.follow-up', message });
+    logger.warn(message);
   }
 
   private _sourcePathKind(): 'local' | 'remote' {
@@ -218,6 +240,8 @@ export default class TransferTask implements Task {
     if (result.status !== 'failed') {
       return;
     }
+    const trace = currentTrace();
+    if (trace) trace.entry.warning = 'backup_unavailable';
     this._warnings.push({
       failureId: 'backup.overwrite-failed',
       message:
@@ -237,6 +261,7 @@ export default class TransferTask implements Task {
         const canRetry =
           this._transferDirection === TransferDirection.REMOTE_TO_LOCAL &&
           !this._cancelled &&
+          !this._TransferOption.serviceConfig?.requireManualConnection &&
           retryCount < REMOTE_DOWNLOAD_RETRY_LIMIT &&
           isTransientTransferError(error) &&
           // Real remote filesystems need the handler-level retry to clear the
@@ -256,183 +281,212 @@ export default class TransferTask implements Task {
     }
   }
 
-  private async _transferFile() {
-    const src = this._srcFsPath;
-    const target = this._targetFsPath;
-    const srcFs = this._srcFs;
-    const targetFs = this._targetFs;
-    const {
-      perserveTargetMode,
-      useTempFile,
-      openSsh,
-      fallbackMode,
-      atime,
-      mtime,
-      filePerm
-    } = this._TransferOption;
-    // Create a backup of the existing remote file before overwriting it.
-    if (
-      this._transferDirection === TransferDirection.LOCAL_TO_REMOTE &&
-      this.fileType === FileType.File &&
-      this._TransferOption.backup &&
-      this._TransferOption.backup.enabled &&
-      this._TransferOption.backup.versions > 0 &&
-      this._TransferOption.remotePath
-    ) {
-      let storage: BackupStorage | undefined;
-      if (
-        this._TransferOption.backup.location === 'local' &&
-        this._TransferOption.localBasePath
-      ) {
-        storage = {
-          fs: localFs,
-          root: path.join(this._TransferOption.localBasePath, this._TransferOption.backup.folder),
-          pathResolver: path,
-        };
+  private async _backup(): Promise<PreparedBackup | undefined> {
+    const { backup, localBasePath, remotePath, serviceConfig, backupPriority, restore } = this._TransferOption;
+    if (restore || !backup?.enabled || backup.versions <= 0 || !remotePath) return;
+    if (serviceConfig?.targetId && localBasePath) {
+      try {
+        return await prepareBackup({ config: serviceConfig, remoteFs: this._targetFs, localBasePath },
+          this._targetFsPath, { priority: backupPriority, expectedSha256: this._TransferOption.expectedRemoteSha256 });
+      } catch {
+        this._recordBackupResult({ status: 'failed', reason: 'Backup unavailable.' });
+        return;
       }
-      const backupResult = await createBackup(
-        target,
-        targetFs,
-        this._TransferOption.backup,
-        this._TransferOption.remotePath,
-        storage,
-        { priority: this._TransferOption.backupPriority }
-      );
-      this._recordBackupResult(backupResult);
     }
+    const storage: BackupStorage | undefined = backup.location === 'local' && localBasePath
+      ? { fs: localFs, root: path.join(localBasePath, backup.folder), pathResolver: path } : undefined;
+    this._recordBackupResult(await createBackup(this._targetFsPath, this._targetFs,
+      backup, remotePath, storage, { priority: backupPriority }));
+  }
 
-    // Set the mode if it's specified in the config, otherwise get mode from server.
-    let mode = filePerm ? parseInt(String(filePerm), 8) : this._TransferOption.mode;
-    let targetFd; // Existing destination handle used only to preserve mode.
-    let uploadFd; // Staging file or destination file when no staging is used.
-    let uploadFdClosed = false;
-    let committed = false;
-    const stageDownload =
-      this._transferDirection === TransferDirection.REMOTE_TO_LOCAL;
-    const useStagingFile = !!useTempFile || stageDownload;
-    const uploadTarget = stageDownload
-      ? `${target}.sftp-sync-${randomUUID()}.tmp`
-      : target + (useTempFile ? '.new' : '');
-
-    const closeUploadFd = async () => {
-      if (uploadFd !== undefined && !uploadFdClosed) {
-        uploadFdClosed = true;
-        const remoteClient = (targetFs as FileSystem & {
-          getClient?: () => { isClosed?: () => boolean };
-        }).getClient?.();
-        if (remoteClient?.isClosed?.()) {
-          return;
-        }
-        await this._target(() => targetFs.close(uploadFd));
-      }
+  private async _transferFile() {
+    const source = this._srcFsPath;
+    const target = this._targetFsPath;
+    const fs = this._targetFs;
+    const option = this._TransferOption;
+    const config = option.serviceConfig;
+    const download = this._transferDirection === TransferDirection.REMOTE_TO_LOCAL;
+    const staged = download || !!option.useTempFile;
+    const localPath = option.restore?.localPath || this.localFsPath;
+    const check = () => {
+      if (this._cancelled) throw codeError(ERROR_MSG_STREAM_INTERRUPT, 'Transfer cancelled.');
+      config?.assertCurrent?.(localPath);
     };
+    check();
+    if (config?.assertCurrent && option.localBasePath) {
+      await requireSafeLocalPath(option.localBasePath, localPath, { type: 'file', allowMissingLeaf: download || !!option.restore });
+      assertChild(config.remotePath, download ? source : target);
+    }
+    if (download && config?.assertCurrent) await inspectPath(this._srcFs, source, FileType.File, check);
 
-    try {
-      // Use mode first. Then check perserveTargetMode and fall back to
-      // fallbackMode if the existing target mode cannot be read.
-      if (mode === undefined && perserveTargetMode) {
-        if (useStagingFile) {
-          [targetFd, uploadFd] = await Promise.all([
-            this._target(() => targetFs.open(target, 'r')).catch(() => undefined),
-            this._target(() => targetFs.open(uploadTarget, 'w')),
-          ]);
-        } else {
-          targetFd = uploadFd = await this._target(() =>
-            targetFs.open(uploadTarget, 'w')
-          );
+    // LocalFileSystem.get resolves only after the open event. Never race it
+    // against SFTP OPEN/TRUNC, including when preserving the destination mode.
+    this._handle = await this._source(() => this._srcFs.get(source));
+    const input = this._handle;
+    let sourceError: Error | undefined;
+    const onSourceError = (reason: Error) => { sourceError = reason; };
+    input.on?.('error', onSourceError);
+    let fd: any;
+    let copy: PreparedBackup | undefined;
+    let committed = false;
+    let dispatched = false;
+    let writing = false;
+    let prepared = false;
+    let existing = false;
+    let refused: unknown;
+    const checkWire = () => {
+      try { check(); }
+      catch (error) { refused = error; throw error; }
+    };
+    let output = target;
+    let mode = option.filePerm !== undefined ? parseInt(String(option.filePerm), 8) : option.mode;
+    const close = async () => {
+      if (fd === undefined) return;
+      const opened = fd;
+      fd = undefined;
+      const connection = (fs as any).getClient?.();
+      if (connection?.isClosed?.()) throw unknownTransfer();
+      await this._target(() => fs.close(opened));
+    };
+    const prepareDispatch = async () => {
+      check();
+      if (sourceError || input.errored) throw sourceError || input.errored;
+      if (config?.assertCurrent) {
+        const previous = await inspectPath(fs, target, FileType.File, check);
+        existing = !!previous;
+        if (existing && !staged && option.filePerm === undefined) mode = undefined;
+        if (option.createOnly && previous) throw codeError('target_exists', 'The destination appeared before publication.');
+        const expected = option.expectedRemoteSha256 || copy?.sha256;
+        if (expected && (!previous || await hashStream(await fs.get(target)) !== expected)) {
+          throw codeError('conflict', 'The remote version changed. Compare both versions and try again.');
         }
-
-        if (targetFd !== undefined) {
-          [this._handle, mode] = await Promise.all([
-            this._source(() => srcFs.get(src)),
-            this._target(() => targetFs.fstat(targetFd))
-              .then(stat => stat.mode)
-              .catch(() => fallbackMode),
-          ]);
-        } else {
-          this._handle = await this._source(() => srcFs.get(src));
-          mode = fallbackMode;
-        }
-      } else {
-        [this._handle, uploadFd] = await Promise.all([
-          this._source(() => srcFs.get(src)),
-          this._target(() => targetFs.open(uploadTarget, 'w')),
+      }
+      if (option.expectedLocalSha256 && !option.restore &&
+          await hashStream(await this._srcFs.get(source)) !== option.expectedLocalSha256) {
+        throw codeError('conflict', 'The approved local file changed. Review it before publishing.');
+      }
+      if (config?.assertCurrent && option.localBasePath && !option.restore && !staged && input instanceof ReadStream) {
+        const [opened, live] = await Promise.all([
+          descriptorStat((input as ReadStream & { fd: number }).fd),
+          requireSafeLocalPath(option.localBasePath, localPath, { type: 'file' }),
         ]);
+        if (!live || opened.dev !== live.dev || opened.ino !== live.ino) {
+          throw codeError('conflict', 'The saved source was replaced. Review it before publishing.');
+        }
       }
-
-      if (targetFd !== undefined && targetFd !== uploadFd) {
-        await this._target(() => targetFs.close(targetFd));
-        targetFd = undefined;
+      await beforeChange(target, this._sha256, copy?.id || option.restore?.backupId);
+      try { check(); }
+      catch (error) { await changeRejected(target); throw error; }
+      dispatched = true;
+    };
+    try {
+      check();
+      const previous = staged && (option.perserveTargetMode || !download)
+        ? await statOrMissing(fs, target) : undefined;
+      if (mode === undefined && option.perserveTargetMode) mode = previous?.mode ?? option.fallbackMode;
+      if (staged) {
+        let directory = download ? path.dirname(target) : path.posix.dirname(target);
+        if (!download && config?.targetId) {
+          const privatePath = config.privateStageDirectory;
+          if (!privatePath || !path.posix.isAbsolute(privatePath) ||
+              !path.posix.relative(config.remotePath, privatePath).startsWith('../')) {
+            throw codeError('safe_commit_unsupported', 'Choose a private staging directory or explicitly disable useTempFile for this Local connection.');
+          }
+          const privacy = await inspectPath(fs, privatePath, FileType.Directory, check);
+          if (!privacy || (privacy.mode & 0o077)) throw codeError('private_stage_required', 'Choose a private staging directory with restricted permissions.');
+          directory = privatePath;
+          if (fs instanceof SFTPFileSystem && previous && !fs.supportsAtomicReplacement()) {
+            throw codeError('safe_commit_unsupported', 'This server cannot replace the original atomically. Review useTempFile in Local settings.');
+          }
+        }
+        output = download ? target + '.sftp-sync-' + randomUUID() + '.tmp'
+          : path.posix.join(directory, '.sftp-sync-' + randomUUID() + '.tmp');
       }
-
-      if (useTempFile) {
-        logger.info("uploading temp file: " + uploadTarget);
-      }
-      // Observe bytes on the original stream. Leave it paused until put()
-      // attaches the writer, including when opening a descriptor is async.
-      const digest = this._TransferOption.onTransferSuccess ? createHash('sha256') : undefined;
-      if (digest) this._handle.pause().on('data', chunk => digest.update(chunk));
-      await this._target(() =>
-        targetFs.put(this._handle, uploadTarget, {
-          mode,
-          fd: uploadFd,
-          autoClose: false,
-        })
-      );
+      if (!download) copy = await this._backup();
+      if (!staged) await prepareDispatch();
+      check();
+      fd = await withFileDispatch(checkWire, () => this._target(() => existing && !staged && fs instanceof SFTPFileSystem
+        ? fs.openExisting(output) : fs.open(output, staged || option.createOnly || (config?.assertCurrent && !existing) ? 'wx' : 'w',
+          staged && !download ? 0o600 : mode)));
+      prepared = true;
+      const digest = option.onTransferSuccess || config?.targetId ? createHash('sha256') : undefined;
+      if (digest) input.pause().on('data', chunk => digest.update(chunk));
+      if (sourceError || input.errored) throw sourceError || input.errored;
+      check();
+      writing = true;
+      await withFileDispatch(checkWire, () => this._target(() => fs.put(input, output, {
+        mode: !download && staged && fs instanceof SFTPFileSystem ? undefined : mode, fd, autoClose: false,
+      })));
       this._sha256 = digest?.digest('hex');
-      if (atime && mtime) {
+      if (!download && staged && fs instanceof SFTPFileSystem) {
+        if (previous) await fs.preserveAttributes(fd, { ...previous, mode: mode ?? previous.mode });
+        else if (mode !== undefined) await fs.fchmod(fd, mode);
+      }
+      if (option.atime && option.mtime) {
         try {
-          await this._target(() =>
-            targetFs.futimes(
-              uploadFd,
-              Math.floor(atime / 1000),
-              Math.floor(mtime / 1000)
-            )
-          );
-        } catch (error) {
+          check();
+          await withFileDispatch(check, () => this._target(() => fs.futimes(fd,
+            Math.floor(option.atime / 1000), Math.floor(option.mtime / 1000))));
+        } catch {
           if (!hasWarnedModifedTimePermission) {
             hasWarnedModifedTimePermission = true;
-            logger.warn(
-              `Can't set modified time to the file because ${error.message}`
-            );
+            logger.warn('The server could not preserve the modification time.');
           }
         }
       }
-
-      if (useStagingFile) {
-        await closeUploadFd();
-      }
-
-      if (stageDownload) {
-        await this._target(() => commitDownload(target, uploadTarget, async () => {
-          if (this._cancelled) {
-            throw Object.assign(new Error('Transfer Aborted'), { code: ERROR_MSG_STREAM_INTERRUPT });
-          }
-          await targetFs.renameAtomic(uploadTarget, target);
+      await close();
+      if (download) {
+        await this._target(() => commitDownload(target, output, async () => {
+          check();
+          await fs.renameAtomic(output, target);
         }));
-        committed = true;
-      } else if (useTempFile) {
-        logger.info("moving from: " + target + ".new" + " to: " + target);
-        if(openSsh) {
-          await this._target(() => targetFs.renameAtomic(uploadTarget, target));
-        } else {
-          try {
-            await this._target(() => targetFs.unlink(target));
-          } catch(error) {
-            // Just ignore
-          }
-          await this._target(() => targetFs.rename(uploadTarget, target));
+      } else if (staged) {
+        if (this._sha256 && await hashStream(await fs.get(output)) !== this._sha256) {
+          throw new Error('The staged file could not be verified. The original was not replaced.');
         }
-        committed = true;
+        await prepareDispatch();
+        writing = false;
+        await withFileDispatch(checkWire, () => this._target(() => previous
+          ? fs.renameAtomic(output, target) : fs.rename(output, target)));
       }
-
+      if (option.restore) {
+        check();
+        if (!await inspectPath(fs, target, FileType.File, check) ||
+            await hashStream(await fs.get(target)) !== option.restore.sha256) throw unknownTransfer();
+      }
+      committed = true;
+      if (!download) {
+        await changeConfirmed(target, this._sha256);
+        if (config && (option.createOnly || (option.backup?.enabled && !existing))) {
+          await recordBackupCreation(config, target).catch(() => this._warn('The file was created. Review its backup history.'));
+        }
+      }
+    } catch (error) {
+      if (dispatched && !committed) {
+        const rejectedStor = fs instanceof FTPFileSystem && Number(error.code) === 550 &&
+          input instanceof ReadStream && input.bytesRead === 0;
+        if (refused || (serverRefused(error) && (!writing || rejectedStor))) {
+          dispatched = false;
+          await changeRejected(target);
+          if (refused) throw refused;
+        } else if (config?.targetId) {
+          throw unknownTransfer();
+        }
+      }
+      throw error;
     } finally {
-      if (targetFd !== undefined && targetFd !== uploadFd) {
-        await targetFs.close(targetFd).catch(() => {});
+      input.removeListener?.('error', onSourceError);
+      if (!input.destroyed) input.destroy?.();
+      await close().catch(() => undefined);
+      if (staged && prepared && !committed && (download || !dispatched)) {
+        try {
+          if (!download) check();
+          await fs.unlink(output);
+        } catch { /* A closed session is never reopened to remove a staging object. */ }
       }
-      await closeUploadFd().catch(() => {});
-      if (stageDownload && !committed) {
-        await targetFs.unlink(uploadTarget).catch(() => {});
+      if (copy) {
+        await copy.finish(committed ? 'confirmed' : dispatched ? 'unknown' : 'unchanged')
+          .catch(() => this._warn('The backup was created. Review retained versions before cleaning up.'));
       }
     }
   }

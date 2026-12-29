@@ -1,149 +1,17 @@
 import * as vscode from 'vscode';
 import * as fse from 'fs-extra';
 import * as path from 'path';
-import { z } from 'zod';
+import { findNodeAtLocation, parseTree, type Node, type ParseError } from 'jsonc-parser';
 import { CONFIG_PATH } from '../constants';
 import { reportError } from '../helper';
 import { showTextDocument } from '../host';
-import { BASE_IGNORE_PATTERNS, IGNORE_PRESETS } from './ignorePresets';
+import { IGNORE_PRESETS } from './ignorePresets';
+import {
+  createNewConfigTemplate, documentSettings, getCompleteConfig, mergeProfile, validateConfiguration,
+  type ConfigurationIssue,
+} from '../access/configuration';
 
-const nullableString = z.string().optional().nullable();
-
-const configScheme = z.object({
-  name: z.string().optional(),
-  context: z.string().optional(),
-  protocol: z.enum(['sftp', 'ftp', 'local']).optional(),
-
-  host: z.string(),
-  port: z.number().int().optional(),
-  connectTimeout: z.number().int().optional(),
-  username: z.string(),
-  password: nullableString,
-
-  agent: nullableString,
-  privateKeyPath: nullableString,
-  passphrase: z.union([z.string(), z.literal(true)]).optional().nullable(),
-  interactiveAuth: z.union([z.boolean(), z.array(z.string())]).optional(),
-  algorithms: z.any().optional(),
-  sshConfigPath: z.string().optional(),
-  sshCustomParams: z.string().optional(),
-
-  secure: z.union([z.boolean(), z.literal('control'), z.literal('implicit')]).optional(),
-  secureOptions: z.record(z.string(), z.any()).optional().nullable(),
-  passive: z.boolean().optional(),
-  networkInterface: z.string().trim().min(1).optional().nullable(),
-  ftpKeepAliveInterval: z.number().int().min(0).optional(),
-  ftpReconnectAttempts: z.number().int().min(0).optional(),
-
-  remotePath: z.string(),
-  uploadOnSave: z.boolean().optional(),
-  conflictCheck: z.boolean().optional(),
-  useTempFile: z.boolean().optional(),
-  openSsh: z.boolean().optional(),
-  downloadOnOpen: z.union([z.boolean(), z.literal('confirm')]).optional(),
-
-  ignore: z.array(z.string()).optional(),
-  ignoreFile: z.string().optional(),
-  watcher: z.object({
-    files: z.union([z.string(), z.literal(false), z.null()]).optional(),
-    autoUpload: z.boolean().optional(),
-    autoDelete: z.boolean().optional(),
-    autoRename: z.boolean().optional(),
-  }).optional(),
-  concurrency: z.number().int().optional(),
-
-  syncOption: z.object({
-    delete: z.boolean().optional(),
-    skipCreate: z.boolean().optional(),
-    ignoreExisting: z.boolean().optional(),
-    update: z.boolean().optional(),
-  }).optional(),
-  backup: z.object({
-    enabled: z.boolean().optional(),
-    location: z.enum(['local', 'remote']).optional(),
-    folder: z.string().optional(),
-    versions: z.number().int().min(0).optional(),
-    onDelete: z.boolean().optional(),
-  }).optional(),
-  remoteTimeOffsetInHours: z.number().optional(),
-
-  remoteExplorer: z.object({
-    filesExclude: z.array(z.string()).optional(),
-    order: z.number().optional(),
-    enableDragAndDrop: z.boolean().optional(),
-  }).optional(),
-
-  hooks: z.object({
-    preUpload: z.string().optional(),
-    postUpload: z.string().optional(),
-    preDownload: z.string().optional(),
-    postDownload: z.string().optional(),
-    preSync: z.string().optional(),
-    postSync: z.string().optional(),
-  }).optional(),
-
-  // Additional fields used in the codebase
-  profiles: z.record(z.string(), z.any()).optional(),
-  remote: z.string().optional(),
-  limitOpenFilesOnRemote: z.union([z.boolean(), z.number()]).optional(),
-  filePerm: z.number().optional(),
-  dirPerm: z.number().optional(),
-}).passthrough();
-
-const defaultConfig = {
-  // common
-  // name: undefined,
-  remotePath: './',
-  uploadOnSave: false,
-  conflictCheck: false,
-  useTempFile: false,
-  openSsh: false,
-  downloadOnOpen: false,
-  ignore: [],
-  // ignoreFile: undefined,
-  // watcher: {
-  //   files: false,
-  //   autoUpload: false,
-  //   autoDelete: false,
-  // },
-  concurrency: 4,
-  // limitOpenFilesOnRemote: false
-
-  protocol: 'sftp',
-
-  // server common
-  // host,
-  // port,
-  // username,
-  // password,
-  connectTimeout: 10 * 1000,
-
-  // sftp
-  // agent,
-  // privateKeyPath,
-  // passphrase,
-  interactiveAuth: false,
-  // algorithms,
-
-  // ftp
-  secure: false,
-  // secureOptions,
-  // passive: false,
-  remoteTimeOffsetInHours: 0,
-
-  remoteExplorer: {
-    order: 0,
-    enableDragAndDrop: false,
-  },
-
-  backup: {
-    enabled: false,
-    location: 'remote',
-    folder: '.vscode/sftp-backup',
-    versions: 100,
-    onDelete: false,
-  },
-};
+export { createNewConfigTemplate, validateConfiguration };
 
 export interface ConfigDocument {
   path: string;
@@ -151,150 +19,169 @@ export interface ConfigDocument {
 }
 
 export class ConfigDocumentError extends Error {
-  readonly configPath: string;
-  readonly field?: string;
-
-  constructor(configPath: string, message: string, field?: string) {
+  constructor(readonly configPath: string, message: string, readonly field?: string) {
     super(message);
     this.name = 'ConfigDocumentError';
-    this.configPath = configPath;
-    this.field = field;
   }
-}
-
-function mergedDefault(config) {
-  return {
-    ...defaultConfig,
-    ...config,
-    backup: {
-      ...defaultConfig.backup,
-      ...config.backup,
-    },
-  };
 }
 
 export function getConfigPath(basePath: string) {
   return path.join(basePath, CONFIG_PATH);
 }
 
-export function validateConfig(config) {
-  const result = configScheme.safeParse(config);
-  if (!result.success) {
-    const messages = result.error.issues.map(
-      issue => `${issue.path.join('.')}: ${issue.message}`
-    );
-    return new Error(messages.join(', '));
-  }
-  if (config.networkInterface && config.protocol === 'local') {
-    return new Error('networkInterface is supported only for FTP and SFTP connections.');
-  }
-  return null;
+function messageOf(issue: ConfigurationIssue) {
+  return issue.path + ': ' + issue.message + ' ' + issue.fix;
 }
 
-function configError(configPath: string, index: number, error: Error): ConfigDocumentError {
-  const firstMessage = error.message.split(', ')[0];
-  const separator = firstMessage.indexOf(':');
-  const field = separator > 0 ? firstMessage.slice(0, separator) : undefined;
-  const prefix = index > 0 ? `Connection ${index + 1}: ` : '';
-  return new ConfigDocumentError(configPath, `${prefix}${error.message}`, field);
+export function validateConfig(config: unknown) {
+  const { errors } = validateConfiguration(config);
+  return errors.length ? new Error(errors.map(messageOf).join(' ')) : null;
+}
+
+type EntryIssue = {
+  index: number; message: string; context?: string; field?: string;
+  line?: number; column?: number; endColumn?: number;
+};
+interface ConfigEntries {
+  configs: any[];
+  errors: EntryIssue[];
+  warnings: EntryIssue[];
+  dependencies: string[];
+}
+
+// Detect ambiguous keys before JSON.parse's last-key-wins behavior can hide a
+// changed host or override. Reject only the offending entry of a valid array.
+function repeatedKey(node: Node | undefined): boolean {
+  if (!node?.children) return false;
+  const seen = new Set<string>();
+  for (const child of node.children) {
+    if (child.type === 'property') {
+      const key = child.children![0].value;
+      if (seen.has(key)) return true;
+      seen.add(key);
+    }
+    if (repeatedKey(child)) return true;
+  }
+  return false;
+}
+
+function position(text: string, offset: number, length = 1) {
+  const before = text.slice(0, offset);
+  const column = offset - before.lastIndexOf('\n') - 1;
+  return { line: before.split('\n').length - 1, column, endColumn: column + length };
+}
+
+function locate(text: string, entry: Node | undefined, field?: string) {
+  const parts: (string | number)[] = (field || '').split('.');
+  let node: Node | undefined;
+  while (entry && parts.length && !(node = findNodeAtLocation(entry, parts))) parts.pop();
+  // Highlight the field name rather than a potentially private value.
+  const key = node?.parent?.type === 'property' ? node.parent.children?.[0] : undefined;
+  return position(text, key?.offset ?? entry?.offset ?? 0, key?.length);
+}
+
+function readEntries(text: string, workspace?: string): ConfigEntries {
+  const result: ConfigEntries = { configs: [], errors: [], warnings: [], dependencies: [] };
+  const dependencies = new Set<string>();
+  let parsed: any;
+  let tree: Node | undefined;
+  const errors: ParseError[] = [];
+  try {
+    tree = parseTree(text, errors, { disallowComments: true });
+    parsed = JSON.parse(text);
+  } catch {
+    // SyntaxError messages can contain a literal excerpt of a credential.
+    result.errors.push({ index: -1, ...position(text, errors[0]?.offset ?? 0),
+      message: 'Invalid JSON. Check the syntax in sftp.json and save the file again.' });
+    return result;
+  }
+  const array = Array.isArray(parsed);
+  const items = array ? parsed : [parsed];
+  if (!items.length) result.errors.push({ index: -1, message: 'The configuration must contain at least one connection.' });
+  items.forEach((value, index) => {
+    const context = typeof value?.context === 'string' ? value.context : undefined;
+    const issue = (item: ConfigurationIssue) => ({ index, context, message: messageOf(item), field: item.path });
+    if (repeatedKey(array ? tree?.children?.[index] : tree)) {
+      result.errors.push({ index, context, message: 'Duplicate JSON property. Keep one unambiguous definition of each field.' });
+      return;
+    }
+    const checked = validateConfiguration(value);
+    result.warnings.push(...checked.warnings.map(issue));
+    if (Array.isArray(value) || !checked.valid) {
+      if (Array.isArray(value)) result.errors.push({ index, message: 'Each connection must be an object.' });
+      else result.errors.push(...checked.errors.map(issue));
+      return;
+    }
+    if (workspace !== undefined) {
+      // Check real references independently. A failing service still owns its
+      // context, so the caller can block fallback to a broader service.
+      let failed = false;
+      for (const profile of [null, ...Object.keys(value.profiles ?? {})]) {
+        try {
+          const raw = profile === null ? value : mergeProfile(value, value.profiles[profile]);
+          const config = getCompleteConfig(raw, workspace, dependencies);
+          if (config.ignoreFile && !fse.statSync(config.ignoreFile, { throwIfNoEntry: false })?.isFile()) {
+            throw new ConfigDocumentError(getConfigPath(workspace), 'ignoreFile: Choose a readable file with ignore rules.', 'ignoreFile');
+          }
+        } catch (error) {
+          failed = true;
+          const safe = error?.failureId === 'configuration.invalid' || error instanceof ConfigDocumentError;
+          const prefix = profile === null ? '' : 'profiles.' + profile + '.';
+          const message = safe ? error.message : 'Check local settings, permissions and referenced files.';
+          result.errors.push({ index, context, message: prefix + message, field: prefix + (safe ? message.split(':')[0] : '') });
+        }
+      }
+      if (failed) return;
+    }
+    result.configs.push(documentSettings(value));
+  });
+  for (const diagnostic of [...result.errors, ...result.warnings]) {
+    const node = array ? tree?.children?.[diagnostic.index] : tree;
+    Object.assign(diagnostic, locate(text, node, diagnostic.field));
+  }
+  result.dependencies = [...dependencies];
+  return result;
 }
 
 export function parseConfigDocument(configPath: string, text: string): ConfigDocument {
-  let parsed: any;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new ConfigDocumentError(configPath, `Invalid JSON: ${detail}`);
+  const { configs, errors } = readEntries(text);
+  if (errors.length) {
+    const first = errors[0];
+    const prefix = first.index > 0 ? 'Connection ' + (first.index + 1) + ': ' : '';
+    throw new ConfigDocumentError(configPath, prefix + first.message, first.field);
   }
-
-  const rawConfigs = Array.isArray(parsed) ? parsed : [parsed];
-  if (rawConfigs.length === 0) {
-    throw new ConfigDocumentError(configPath, 'The configuration must contain at least one connection.');
-  }
-
-  const configs = rawConfigs.map((rawConfig, index) => {
-    const config = mergedDefault(rawConfig);
-    const validationError = validateConfig(config);
-    if (validationError) {
-      throw configError(configPath, index, validationError);
-    }
-    return config;
-  });
   return { path: configPath, configs };
 }
 
+async function readText(configPath: string) {
+  return new TextDecoder('utf-8', { fatal: true }).decode(await fse.readFile(configPath));
+}
+
+const readError = 'Unable to read configuration. Check the file permissions and UTF-8 encoding.';
+
 export async function loadConfigDocument(configPath: string): Promise<ConfigDocument> {
   let text: string;
-  try {
-    text = await fse.readFile(configPath, 'utf8');
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new ConfigDocumentError(configPath, `Unable to read configuration: ${detail}`);
-  }
+  try { text = await readText(configPath); }
+  catch { throw new ConfigDocumentError(configPath, readError); }
   return parseConfigDocument(configPath, text);
 }
 
-export async function readConfigsFromFile(configPath): Promise<any[]> {
+export async function loadConfigEntries(workspace: string): Promise<ConfigEntries> {
+  let text: string;
+  try { text = await readText(getConfigPath(workspace)); }
+  catch (error) {
+    return { configs: [], warnings: [], dependencies: [],
+      errors: error.code === 'ENOENT' ? [] : [{ index: -1, message: readError }] };
+  }
+  return readEntries(text, workspace);
+}
+
+export async function readConfigsFromFile(configPath: string): Promise<any[]> {
   return (await loadConfigDocument(configPath)).configs;
 }
 
-export function tryLoadConfigs(workspace): Promise<any[]> {
-  const configPath = getConfigPath(workspace);
-  return fse.pathExists(configPath).then(
-    exist => {
-      if (exist) {
-        return readConfigsFromFile(configPath);
-      }
-      return [];
-    },
-    _ => []
-  );
-}
-
-// export function getConfig(activityPath: string) {
-//   const config = configTrie.findPrefix(normalizePath(activityPath));
-//   if (!config) {
-//     throw new Error(`(${activityPath}) config file not found`);
-//   }
-
-//   return normalizeConfig(config);
-// }
-
-export function createNewConfigTemplate(ignore: string[] = BASE_IGNORE_PATTERNS) {
-  return {
-    name: 'My Server',
-    host: 'localhost',
-    protocol: 'sftp',
-    port: 22,
-    username: 'username',
-    remotePath: '/',
-    uploadOnSave: false,
-    conflictCheck: true,
-    useTempFile: false,
-    openSsh: false,
-    concurrency: 4,
-    watcher: {
-      files: false,
-      autoUpload: false,
-      autoDelete: false,
-      autoRename: false,
-    },
-    syncOption: {
-      delete: false,
-      skipCreate: false,
-      ignoreExisting: false,
-      update: false,
-    },
-    ignore: [...ignore],
-    backup: {
-      enabled: true,
-      location: 'local',
-      folder: '.vscode/sftp-backup',
-      versions: 100,
-      onDelete: false,
-    },
-  };
+export async function tryLoadConfigs(workspace: string): Promise<any[]> {
+  return (await loadConfigEntries(workspace)).configs;
 }
 
 export function newConfig(basePath) {

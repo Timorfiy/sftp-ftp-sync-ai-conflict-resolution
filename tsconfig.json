@@ -15,6 +15,9 @@
         "resolveJsonModule": true
     },
     "exclude": [
+        "_debug",
+        ".codegraph",
+        "release-bundle",
         "node_modules",
         ".vscode-test",
         "test"

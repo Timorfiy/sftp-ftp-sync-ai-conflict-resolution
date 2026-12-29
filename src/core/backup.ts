@@ -2,8 +2,20 @@ import upath from './upath';
 import * as path from 'path';
 import { PassThrough, Readable } from 'stream';
 import { createHash, randomUUID } from 'crypto';
-import { FileSystem, FileType, FileEntry } from './fs';
-import { BackupConfig } from './fileService';
+import { FileSystem, FileType, FileEntry, FTPFileSystem, SFTPFileSystem } from './fs';
+import type { BackupConfig, ServiceConfig } from './fileService';
+import localFs from './localFs';
+import { assertChild, inspectPath, missingFile } from './fs/guardedPath';
+import { withFileDispatch } from './fs/dispatch';
+import { codeError, privateDirectory } from '../access/storage';
+import { reservePaths } from '../access/locks';
+import { requireSafeLocalPath } from '../helper/safeLocalPath';
+import { localPathContains } from '../helper/localPaths';
+import {
+  activeHistory, backupEntries, backupHistories, backupPrivateRoot, BackupEntry, BackupHistory,
+  privateSpool, setBackupEntries,
+} from './backupCatalog';
+export { initBackupCatalog, backupHistories, recordBackupChange, recordBackupCreation } from './backupCatalog';
 import * as fileOperations from './fileBaseOperations';
 import logger from '../logger';
 import { redactedErrorMessage } from '../security/redaction';
@@ -21,6 +33,9 @@ export interface CreateBackupOptions {
   priority?: BackupPriority;
   /** Mandatory single-file delete backup. Preserve binary data and verify the saved bytes. */
   expectedSha256?: string;
+  destination?: string;
+  check?: () => void;
+  binary?: boolean;
 }
 
 export async function hashStream(input: Readable): Promise<string> {
@@ -42,7 +57,7 @@ export type BackupSkipReason =
   | 'binary-or-unsupported';
 
 export type BackupResult =
-  | { status: 'created'; path: string; warnings: readonly string[] }
+  | { status: 'created'; path: string; warnings: readonly string[]; sha256: string; size: number }
   | { status: 'skipped'; reason: BackupSkipReason }
   | { status: 'failed'; reason: string };
 
@@ -155,7 +170,7 @@ export function parseBackupPath(
 
   const normalizedBackupPath = pathResolver.normalize(backupPath);
   const normalizedBackupRoot = pathResolver.normalize(backupRoot);
-  if (!normalizedBackupPath.startsWith(normalizedBackupRoot)) {
+  if (!normalizedBackupPath.startsWith(normalizedBackupRoot + pathResolver.sep)) {
     return null;
   }
 
@@ -330,6 +345,71 @@ async function getBackupInput(targetPath: string, targetFs: FileSystem): Promise
   return replaySampledStream(sampled);
 }
 
+/** The source and independently re-read copy must agree, including binary bytes. */
+async function copyVerified(
+  input: Readable, fs: FileSystem, destination: string, expected?: string, check: () => void = () => {}
+) {
+  const digest = createHash('sha256');
+  let size = 0;
+  let owned = false;
+  let fd: unknown;
+  const close = async () => {
+    if (fd === undefined) return;
+    const opened = fd;
+    fd = undefined;
+    if (fs instanceof SFTPFileSystem && fs.getClient().isClosed()) return;
+    await fs.close(opened);
+  };
+  try {
+    check();
+    if (fs instanceof SFTPFileSystem) {
+      fd = await fs.open(destination, 'wx', 0o600);
+      owned = true;
+    }
+    input.pause().on('data', chunk => {
+      digest.update(chunk);
+      size += Buffer.byteLength(chunk);
+    });
+    check();
+    await withFileDispatch(check, () => fs.put(input, destination, fd !== undefined
+      ? { fd, autoClose: false }
+      : { flags: 'wx', mode: 0o600, onOpened: () => { owned = true; } }));
+    await close();
+    const sha256 = digest.digest('hex');
+    check();
+    const stat = await fs.lstat(destination);
+    if ((expected && expected !== sha256) || stat.type !== FileType.File || stat.size !== size ||
+        await hashStream(await fs.get(destination)) !== sha256) {
+      throw codeError('backup_verification_failed', 'The backup did not match the previous bytes.');
+    }
+    return { sha256, size };
+  } catch (error) {
+    input.destroy();
+    await close().catch(() => undefined);
+    // FTP has no exclusive open. A failed transfer does not prove ownership.
+    if (owned && !(fs instanceof FTPFileSystem)) {
+      try { check(); await fs.unlink(destination); } catch { /* leave uncertain data untouched */ }
+    }
+    throw error;
+  }
+}
+
+/** A single FTP control socket cannot RETR and STOR simultaneously. A limited
+ * SFTP session can likewise have only one free descriptor. Spool privately,
+ * in streams, instead of acquiring another connection or buffering the file. */
+async function saveCopy(
+  input: Readable, source: FileSystem, fs: FileSystem, destination: string, options: CreateBackupOptions
+) {
+  if (source !== fs || !(fs instanceof FTPFileSystem || fs instanceof SFTPFileSystem)) {
+    return copyVerified(input, fs, destination, options.expectedSha256, options.check);
+  }
+  const temp = await privateSpool();
+  const copy = await copyVerified(input, localFs, temp, options.expectedSha256, options.check);
+  try {
+    return await copyVerified(await localFs.get(temp), fs, destination, copy.sha256, options.check);
+  } finally { await localFs.unlink(temp); }
+}
+
 export async function createBackup(
   targetPath: string,
   targetFs: FileSystem,
@@ -338,102 +418,257 @@ export async function createBackup(
   storage?: BackupStorage,
   options: CreateBackupOptions = {}
 ): Promise<BackupResult> {
-  if (!backupConfig.enabled || backupConfig.versions <= 0) {
-    return { status: 'skipped', reason: 'disabled' };
-  }
-
-  const backupLocation = storage ? 'local' : 'remote';
-  logger.info(`creating backup for ${targetPath} on ${backupLocation}`);
-
+  if (!backupConfig.enabled || backupConfig.versions <= 0) return { status: 'skipped', reason: 'disabled' };
   try {
     const stat = await targetFs.lstat(targetPath);
-    if (stat.type !== FileType.File) {
-      logger.info(`skipping backup for ${targetPath}: not a file`);
-      return { status: 'skipped', reason: 'not-a-file' };
-    }
+    if (stat.type !== FileType.File) return { status: 'skipped', reason: 'not-a-file' };
   } catch (error) {
-    logger.info(`skipping backup for ${targetPath}: ${error.message}`);
-    const code =
-      error && typeof error === 'object' && 'code' in error
-        ? String((error as { code?: unknown }).code || '')
-        : '';
-    if (code.toUpperCase() === 'ENOENT' || /not found|no such file/i.test(String(error))) {
-      return { status: 'skipped', reason: 'target-missing' };
-    }
+    if (missingFile(error)) return { status: 'skipped', reason: 'target-missing' };
     return { status: 'failed', reason: redactedErrorMessage(error) };
   }
 
-  const pathResolver = storage?.pathResolver ?? upath;
+  const resolver = storage?.pathResolver ?? upath;
   const backupFs = storage?.fs ?? targetFs;
-  const backupRoot = storage?.root ?? getBackupFolder(remotePath, backupConfig.folder, pathResolver);
+  const root = storage?.root ?? getBackupFolder(remotePath, backupConfig.folder, resolver);
   const priority = options.priority ?? 'normal';
-
   let timestamp = new Date();
-  let backupPath = getBackupPath(
-    targetPath,
-    backupConfig.folder,
-    remotePath,
-    timestamp,
-    backupRoot,
-    pathResolver,
-    priority
-  );
-  const backupDir = pathResolver.dirname(backupPath);
-
-  while (await fileExists(backupFs, backupPath)) {
-    timestamp = new Date(timestamp.getTime() + 1);
-    backupPath = getBackupPath(
-      targetPath,
-      backupConfig.folder,
-      remotePath,
-      timestamp,
-      backupRoot,
-      pathResolver,
-      priority
-    );
-  }
-
-  logger.info(`backup target path: ${backupPath}`);
-
+  const name = () => getBackupPath(targetPath, backupConfig.folder, remotePath, timestamp, root, resolver, priority);
+  let backupPath = options.destination ?? name();
+  const warnings: string[] = [];
+  let input: Readable | null | undefined;
   try {
-    const inputStream = options.expectedSha256 ? await targetFs.get(targetPath) : await getBackupInput(targetPath, targetFs);
-    if (!inputStream) {
-      return { status: 'skipped', reason: 'binary-or-unsupported' };
-    }
-    await backupFs.ensureDir(backupDir);
-    if (options.expectedSha256) {
-      if (!storage) throw new Error('Verified delete backups require private local storage.');
-      const staging = path.join(backupDir, `.sftp-sync-${randomUUID()}.tmp`);
-      try {
-        await backupFs.put(inputStream, staging, { flags: 'wx', mode: 0o600 });
-        if (await hashStream(await backupFs.get(staging)) !== options.expectedSha256) {
-          throw new Error('Delete backup did not match the checked remote file.');
-        }
-        if (await fileExists(backupFs, backupPath)) throw new Error('Delete backup path already exists.');
-        await backupFs.rename(staging, backupPath);
-      } catch (error) {
-        inputStream.destroy();
-        await backupFs.unlink(staging).catch(() => undefined);
-        throw error;
+    if (!options.destination) {
+      while (await fileExists(backupFs, backupPath)) {
+        timestamp = new Date(timestamp.getTime() + 1);
+        backupPath = name();
       }
-    } else {
-      await backupFs.put(inputStream, backupPath);
     }
-    logger.info(`backup created: ${targetPath} -> ${backupPath}`);
+    options.check?.();
+    input = options.expectedSha256 || options.binary
+      ? await targetFs.get(targetPath) : await getBackupInput(targetPath, targetFs);
+    if (!input) return { status: 'skipped', reason: 'binary-or-unsupported' };
+    if (!options.destination) await backupFs.ensureDir(resolver.dirname(backupPath));
+    const saved = await saveCopy(input, targetFs, backupFs, backupPath, options);
+    if (!options.destination) {
+      try {
+        await pruneBackups(targetPath, targetFs, backupConfig, remotePath, storage,
+          options.expectedSha256 || options.binary || backupConfig.versions === 1 ? backupPath : undefined);
+      } catch {
+        warnings.push('The backup was created but older copies could not be cleaned up.');
+      }
+    }
+    return { status: 'created', path: backupPath, warnings, ...saved };
   } catch (error) {
-    logger.warn(options.expectedSha256 ? 'Required delete backup failed.' : `failed to create backup for ${targetPath}: ${error.message}`);
+    input?.destroy();
     return { status: 'failed', reason: redactedErrorMessage(error) };
   }
+}
 
-  const warnings: string[] = [];
-  try {
-    await pruneBackups(targetPath, targetFs, backupConfig, remotePath, storage, options.expectedSha256 ? backupPath : undefined);
-  } catch (error) {
-    logger.warn(`failed to prune backups for ${targetPath}: ${error.message}`);
-    warnings.push(redactedErrorMessage(error));
+export interface BackupContext {
+  config: ServiceConfig;
+  remoteFs: FileSystem;
+  localBasePath: string;
+  remoteMode?: boolean;
+}
+
+export type CopyOutcome = 'confirmed' | 'unchanged' | 'unknown';
+export interface PreparedBackup {
+  id: string;
+  sha256: string;
+  finish(outcome: CopyOutcome): Promise<void>;
+}
+export type ManagedVersion = BackupEntry & { history: BackupHistory; backupPath: string };
+
+function backupUnavailable() {
+  return codeError('backup_unavailable', 'Check the backup location, privacy confirmation, permissions and free space.');
+}
+
+function backupRoot(ctx: BackupContext): BackupStorage {
+  const { config, remoteFs, localBasePath } = ctx;
+  const { folder, location } = config.backup;
+  if (!config.targetId || !/^[a-f\d]{64}$/i.test(config.targetId) || !folder || /[\p{Cc}]/u.test(folder)) throw backupUnavailable();
+  if (location === 'local') {
+    const remote = ctx.remoteMode || config.remoteMode;
+    const base = remote ? path.join(backupPrivateRoot(), 'copies') : localBasePath;
+    const dir = remote ? base : path.resolve(base, folder);
+    if (!remote && (path.isAbsolute(folder) || folder.split(/[\\/]/).includes('..') ||
+      dir === base || !localPathContains(base, dir))) throw backupUnavailable();
+    return { fs: localFs, root: path.join(dir, config.targetId), pathResolver: path };
   }
+  if (!config.privateBackupConfirmed || folder.includes('\\')) throw backupUnavailable();
+  const dir = path.posix.isAbsolute(folder) ? path.posix.normalize(folder) : path.posix.join(config.remotePath, folder);
+  if (dir === '/' || dir === '.' || dir === config.remotePath || dir.split('/').includes('..')) throw backupUnavailable();
+  if ((ctx.remoteMode || config.remoteMode) &&
+    (!path.posix.isAbsolute(dir) || path.posix.relative(config.remotePath, dir).split('/')[0] !== '..')) {
+    throw backupUnavailable();
+  }
+  return { fs: remoteFs, root: path.posix.join(dir, config.targetId), pathResolver: upath };
+}
 
-  return { status: 'created', path: backupPath, warnings };
+export async function checkBackupLocation(ctx: BackupContext, create = false): Promise<BackupStorage> {
+  const storage = backupRoot(ctx);
+  const { config } = ctx;
+  const check = () => config.assertCurrent?.();
+  check();
+  if (storage.fs === localFs) {
+    const remote = ctx.remoteMode || config.remoteMode;
+    const base = remote ? backupPrivateRoot() : ctx.localBasePath;
+    if (remote && create) await privateDirectory(base);
+    const validate = () => requireSafeLocalPath(base, storage.root, { type: 'directory', allowMissingLeaf: true });
+    await validate();
+    if (create) {
+      await privateDirectory(storage.root);
+      await validate();
+    }
+  } else {
+    const parent = path.posix.dirname(storage.root);
+    const parentStat = await inspectPath(storage.fs, parent, FileType.Directory, check);
+    if (!parentStat || (config.remoteMode && (parentStat.mode & 0o077))) throw backupUnavailable();
+    let stat = await inspectPath(storage.fs, storage.root, FileType.Directory, check);
+    if (!stat && create) {
+      check();
+      const fs = storage.fs;
+      await withFileDispatch(check, () => fs instanceof FTPFileSystem ? fs.mkdirSingle(storage.root) : fs.mkdir(storage.root));
+      check();
+      await storage.fs.chmod(storage.root, 0o700);
+      stat = await inspectPath(storage.fs, storage.root, FileType.Directory, check);
+    }
+    if ((create && !stat) || (stat && (stat.mode & 0o077))) throw backupUnavailable();
+  }
+  return storage;
+}
+
+function copyPath(storage: BackupStorage, entry: BackupEntry): string {
+  return storage.pathResolver.join(storage.root, entry.id + '.bak');
+}
+
+export async function listManagedBackups(ctx: BackupContext, file?: string): Promise<ManagedVersion[]> {
+  const histories = await backupHistories(ctx.config, file);
+  if (!histories.length) return [];
+  const storage = backupRoot(ctx);
+  const entries: ManagedVersion[] = [];
+  for (const history of histories) {
+    for (const entry of await backupEntries(ctx.config, history)) {
+      entries.push({ ...entry, history, backupPath: copyPath(storage, entry) });
+    }
+  }
+  return entries.sort((a, b) => b.time - a.time);
+}
+
+export async function requireManagedBackup(ctx: BackupContext, file: string, id: string) {
+  const storage = await checkBackupLocation(ctx);
+  const copy = (await listManagedBackups(ctx, file)).find(entry => entry.id === id);
+  if (!copy) throw backupUnavailable();
+  const stat = await storage.fs.lstat(copy.backupPath);
+  if (stat.type !== FileType.File || stat.size !== copy.size || stat.target) throw backupUnavailable();
+  ctx.config.assertCurrent?.();
+  if (await hashStream(await storage.fs.get(copy.backupPath)) !== copy.sha256) throw backupUnavailable();
+  return { storage, copy };
+}
+
+export async function deleteManagedBackup(ctx: BackupContext, file: string, id: string): Promise<void> {
+  const { storage, copy } = await requireManagedBackup(ctx, file, id);
+  const entries = await backupEntries(ctx.config, copy.history);
+  if (entries.some(item => item.protected)) throw codeError('backup_protected', 'Review the unfinished operation before removing its backups.');
+  ctx.config.assertCurrent?.();
+  await withFileDispatch(() => ctx.config.assertCurrent?.(), () => storage.fs.unlink(copy.backupPath));
+  await setBackupEntries(ctx.config, copy.history, entries.filter(row => row.id !== id));
+}
+
+async function finishCopy(ctx: BackupContext, history: BackupHistory, id: string, restoreId: string | undefined, outcome: CopyOutcome) {
+  if (outcome === 'unknown') return;
+  const entries = await backupEntries(ctx.config, history);
+  const latest = entries.find(entry => entry.id === id);
+  if (!latest) throw backupUnavailable();
+  latest.protected = false;
+  await setBackupEntries(ctx.config, history, entries);
+  // One pending operation protects both its source and rollback, including
+  // after restart. Never prune by scanning arbitrary files in a shared folder.
+  const limit = ctx.config.backup.versions;
+  if (entries.some(entry => entry.protected) || entries.length <= limit || limit <= 0) return;
+  const keep = new Set([id]);
+  if (restoreId && limit > 1) keep.add(restoreId);
+  const candidates = entries.map(entry => ({
+    entry: { fspath: entry.id }, timestamp: new Date(entry.time), priority: entry.priority,
+  }));
+  for (const retained of selectBackupsToKeep(candidates, limit)) {
+    if (keep.size < limit) keep.add(retained);
+  }
+  const storage = await checkBackupLocation(ctx);
+  const remaining = [...entries];
+  for (const entry of entries) {
+    if (keep.has(entry.id)) continue;
+    const name = copyPath(storage, entry);
+    const stat = await storage.fs.lstat(name);
+    if (stat.type !== FileType.File || stat.size !== entry.size ||
+        await hashStream(await storage.fs.get(name)) !== entry.sha256) throw backupUnavailable();
+    ctx.config.assertCurrent?.();
+    await withFileDispatch(() => ctx.config.assertCurrent?.(), () => storage.fs.unlink(name));
+    remaining.splice(remaining.indexOf(entry), 1);
+    await setBackupEntries(ctx.config, history, remaining);
+  }
+}
+
+/** Called under the same per-path reservation as the eventual mutation. */
+export async function prepareBackup(
+  ctx: BackupContext, file: string,
+  options: { expectedSha256?: string; deleting?: boolean; restoreId?: string; priority?: BackupPriority } = {}
+): Promise<PreparedBackup | undefined> {
+  const { config, remoteFs } = ctx;
+  const settings = config.backup;
+  if (!settings?.enabled || settings.versions <= 0 || (options.deleting && !settings.onDelete)) return;
+  assertChild(config.remotePath, file);
+  const check = () => config.assertCurrent?.();
+  const stat = await inspectPath(remoteFs, file, FileType.File, check);
+  if (!stat) {
+    if (options.deleting || options.expectedSha256) throw backupUnavailable();
+    return;
+  }
+  const storage = await checkBackupLocation(ctx, true);
+  const history = await activeHistory(config, file);
+  const entries = await backupEntries(config, history);
+  const id = randomUUID();
+  const destination = storage.pathResolver.join(storage.root, id + '.bak');
+  const required = !!(options.deleting || options.restoreId || ctx.remoteMode || config.remoteMode);
+  const result = await createBackup(file, remoteFs, settings, config.remotePath, storage, {
+    destination, check, expectedSha256: options.expectedSha256, binary: required,
+  });
+  if (result.status !== 'created') {
+    if (!required && result.status === 'skipped' && result.reason === 'binary-or-unsupported') return;
+    throw backupUnavailable();
+  }
+  const entry: BackupEntry = {
+    id, time: Date.now(), size: result.size, sha256: result.sha256,
+    priority: options.priority || 'normal', protected: true,
+  };
+  await setBackupEntries(config, history, [...entries, entry]);
+  return {
+    id, sha256: entry.sha256,
+    finish: outcome => finishCopy(ctx, history, id, options.restoreId, outcome),
+  };
+}
+
+/** Return a private streamable source. No FTP RETR/STOR interleaving and no
+ * second read of an untrusted source after the user approves the revision. */
+export async function snapshotBackup(fs: FileSystem, name: string, sha256: string, check: () => void) {
+  check();
+  const temp = await privateSpool();
+  await copyVerified(await fs.get(name), localFs, temp, sha256, check);
+  return { temp, release: () => localFs.unlink(temp) };
+}
+
+export async function releaseReviewedBackup(config: ServiceConfig, remotePath: string, backupId: string): Promise<void> {
+  const release = reservePaths(config, [remotePath]);
+  try {
+    for (const history of await backupHistories(config, remotePath)) {
+      const entries = await backupEntries(config, history);
+      const reviewed = entries.find(entry => entry.id === backupId);
+      if (!reviewed) continue;
+      reviewed.protected = false;
+      await setBackupEntries(config, history, entries);
+      return;
+    }
+  } finally { release(); }
 }
 
 /**
@@ -487,7 +722,7 @@ export async function backupBeforeDelete(
 
   let backedUp = 0;
   for (const file of files) {
-    const result = await createBackup(file, targetFs, backupConfig, remotePath, storage, { expectedSha256 });
+    const result = await createBackup(file, targetFs, backupConfig, remotePath, storage, { expectedSha256, binary: true });
     if (result.status !== 'created') {
       throw new DeleteBackupPreflightError(backedUp, files.length, result);
     }
@@ -605,7 +840,7 @@ export async function pruneBackups(
 }
 
 interface BackupCandidate {
-  entry: FileEntry;
+  entry: Pick<FileEntry, 'fspath'>;
   timestamp: Date;
   priority: BackupPriority;
 }
@@ -676,8 +911,9 @@ async function fileExists(fs: FileSystem, path: string): Promise<boolean> {
   try {
     await fs.lstat(path);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (missingFile(error)) return false;
+    throw error;
   }
 }
 

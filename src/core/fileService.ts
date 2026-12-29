@@ -1,18 +1,18 @@
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
-import * as sshConfig from 'ssh-config';
+import { getCompleteConfig, getHostInfo, mergeProfile } from '../access/configuration';
 import app from '../app';
 import logger from '../logger';
 import { getUserSetting, showWarningMessage } from '../host';
 import { registerActivityCancellation, currentActivity } from '../modules/activity';
-import { replaceHomePath, resolvePath } from '../helper';
+import { resolvePath } from '../helper';
 import {
   createCredentialEndpoint,
   CredentialMigrationCandidate,
   getCredential,
 } from '../modules/secrets';
-import { SETTING_KEY_REMOTE, EXTENSION_NAME } from '../constants';
+import { EXTENSION_NAME } from '../constants';
 import upath from './upath';
 import Ignore from './ignore';
 import { FileSystem } from './fs';
@@ -129,6 +129,13 @@ export interface ServiceConfig
     SftpOption,
     FtpOption {
   ignore?: ((fsPath: string) => boolean) | null;
+  /** Issued after resolution, never inherited from project JSON. */
+  assertCurrent?: (localPath?: string) => void;
+  targetId?: string;
+  privateBackupConfirmed?: boolean;
+  requireManualConnection?: boolean;
+  remoteMode?: boolean;
+  privateStageDirectory?: string;
   hooks?: {
     preUpload?: string;
     postUpload?: string;
@@ -143,7 +150,8 @@ export interface WatcherService {
   create(
     watcherBase: string,
     watcherConfig: WatcherConfig,
-    ignore?: (fsPath: string) => boolean
+    ignore?: (fsPath: string) => boolean,
+    owner?: FileService
   ): any;
   dispose(watcherBase: string): void;
 }
@@ -167,12 +175,12 @@ function hasBlockingTransferOutcome(result: TransferOperationResult): boolean {
 
 type ConfigValidator = (x: any) => { message: string } | null | undefined;
 
-const DEFAULT_SSHCONFIG_FILE = '~/.ssh/config';
+
 
 function filesIgnoredFromConfig(config: FileServiceConfig): string[] {
   const cache = app.fsCache;
   const ignore: string[] =
-    config.ignore && config.ignore.length ? config.ignore : [];
+    config.ignore && config.ignore.length ? [...config.ignore] : [];
 
   // Auto-exclude system files that FTP servers often reject (e.g. cPanel quota file).
   const systemFiles = ['**/.ftpquota'];
@@ -222,31 +230,6 @@ function filesIgnoredFromConfig(config: FileServiceConfig): string[] {
   }
 
   return ignore.concat(ignoreFromFile.split(/\r?\n/g));
-}
-
-function getHostInfo(config) {
-  const ignoreOptions = [
-    'name',
-    'remotePath',
-    'uploadOnSave',
-    'conflictCheck',
-    'useTempFile',
-    'openSsh',
-    'downloadOnOpen',
-    'ignore',
-    'ignoreFile',
-    'watcher',
-    'concurrency',
-    'syncOption',
-    'sshConfigPath',
-  ];
-
-  return Object.keys(config).reduce((obj, key) => {
-    if (ignoreOptions.indexOf(key) === -1) {
-      obj[key] = config[key];
-    }
-    return obj;
-  }, {});
 }
 
 export async function prepareRemoteConnectionOption(
@@ -301,224 +284,6 @@ function chooseDefaultPort(protocol) {
   return protocol === 'ftp' ? 21 : 22;
 }
 
-function setConfigValue(config, key, value) {
-  if (config[key] === undefined) {
-    if (key === 'port') {
-      config[key] = parseInt(value, 10);
-    } else {
-      config[key] = value;
-    }
-  }
-}
-
-function getDirectiveValue(line: any): string | undefined {
-  const value = line.value;
-  if (value === undefined || value === null) {
-    return undefined;
-  }
-  if (typeof value === 'string') {
-    return value;
-  }
-  if (Array.isArray(value) && value.length > 0) {
-    return value[0].val;
-  }
-  return undefined;
-}
-
-function mergeConfigWithExternalRefer(
-  config: FileServiceConfig
-): FileServiceConfig {
-  const copyed = Object.assign({}, config);
-
-  if (config.remote) {
-    const remoteMap = getUserSetting(SETTING_KEY_REMOTE);
-    const remote = remoteMap.get<Record<string, any>>(config.remote);
-    if (!remote) {
-      throw new TypedFailure(
-        'configuration.invalid',
-        `Cannot find the configured remote reference "${config.remote}".`,
-        { openConfig: true }
-      );
-    }
-    const remoteKeyMapping = new Map([['scheme', 'protocol']]);
-
-    const remoteKeyIgnored = new Map([['rootPath', 1]]);
-
-    Object.keys(remote).forEach(key => {
-      if (remoteKeyIgnored.has(key)) {
-        return;
-      }
-
-      const targetKey = remoteKeyMapping.has(key)
-        ? remoteKeyMapping.get(key)
-        : key;
-      setConfigValue(copyed, targetKey, remote[key]);
-    });
-  }
-
-  if (config.protocol !== 'sftp') {
-    return copyed;
-  }
-
-  const sshConfigPath = replaceHomePath(
-    config.sshConfigPath || DEFAULT_SSHCONFIG_FILE
-  );
-
-  const cache = app.fsCache;
-  let sshConfigContent;
-  if (cache.has(sshConfigPath)) {
-    sshConfigContent = cache.get(sshConfigPath);
-  } else {
-    try {
-      sshConfigContent = fs.readFileSync(sshConfigPath, 'utf8');
-    } catch (error) {
-      logger.warn(error.message, `load ${sshConfigPath} failed`);
-      sshConfigContent = '';
-    }
-    cache.set(sshConfigPath, sshConfigContent);
-  }
-
-  if (!sshConfigContent) {
-    return copyed;
-  }
-
-  const parsedSSHConfig = sshConfig.parse(sshConfigContent);
-  const section = parsedSSHConfig.find({
-    Host: copyed.host,
-  });
-
-  if (!section) {
-    return copyed;
-  }
-
-  const mapping = new Map([
-    ['hostname', 'host'],
-    ['port', 'port'],
-    ['user', 'username'],
-    ['identityfile', 'privateKeyPath'],
-    ['serveraliveinterval', 'keepalive'],
-    ['connecttimeout', 'connTimeout'],
-  ]);
-
-  (section as any).config.forEach(line => {
-    const param = (line as any).param;
-    if (!param) {
-      return;
-    }
-
-    const key = mapping.get(param.toLowerCase());
-
-    if (key !== undefined) {
-      const value = getDirectiveValue(line as any);
-      if (value !== undefined) {
-        if (key === 'host') {
-          copyed[key] = value;
-        } else if (key === 'keepalive') {
-          // ServerAliveInterval in ssh_config is seconds; convert to milliseconds.
-          const ms = parseInt(value, 10) * 1000;
-          setConfigValue(copyed, key, ms);
-        } else {
-          setConfigValue(copyed, key, value);
-        }
-      }
-    }
-  });
-
-  // Bug introduced in pull request #69 : Fix ssh config resolution
-  /* const parsedSSHConfig = sshConfig.parse(sshConfigContent);
-  const computed = parsedSSHConfig.compute(copyed.host);
-
-  const mapping = new Map([
-    ['hostname', 'host'],
-    ['port', 'port'],
-    ['user', 'username'],
-    ['serveraliveinterval', 'keepalive'],
-    ['connecttimeout', 'connTimeout'],
-  ]);
-
-  Object.entries<any>(computed).forEach(([param, value]) => {
-    if (param.toLowerCase() === 'identityfile') {
-      setConfigValue(copyed, 'privateKeyPath', value[0]);
-      return;
-    }
-
-    const key = mapping.get(param.toLowerCase());
-
-    if (key !== undefined) {
-      // don't need consider config priority, always set to the resolve host.
-      if (key === 'host') {
-        copyed[key] = value;
-      } else {
-        setConfigValue(copyed, key, value);
-      }
-    }
-  }); */
-
-  return copyed;
-}
-
-function getCompleteConfig(
-  config: FileServiceConfig,
-  workspace: string
-): FileServiceConfig {
-  const mergedConfig = mergeConfigWithExternalRefer(config);
-
-  if (mergedConfig.agent && mergedConfig.privateKeyPath) {
-    logger.warn(
-      'Config Option Conflicted. You are specifing "agent" and "privateKey" at the same time, ' +
-        'the later will be ignored.'
-    );
-  }
-
-  // remove the './' part from a relative path
-  mergedConfig.remotePath = upath.normalize(mergedConfig.remotePath);
-  if (mergedConfig.privateKeyPath) {
-    mergedConfig.privateKeyPath = resolvePath(
-      workspace,
-      mergedConfig.privateKeyPath
-    );
-  }
-
-  if (mergedConfig.ignoreFile) {
-    mergedConfig.ignoreFile = resolvePath(workspace, mergedConfig.ignoreFile);
-  }
-
-  // convert ingore config to ignore function
-  if (mergedConfig.agent && mergedConfig.agent.startsWith('$')) {
-    const evnVarName = mergedConfig.agent.slice(1);
-    const val = process.env[evnVarName];
-    if (!val) {
-      throw new TypedFailure(
-        'configuration.invalid',
-        `Environment variable "${evnVarName}" configured for agent was not found.`,
-        { openConfig: true }
-      );
-    }
-    mergedConfig.agent = val;
-  }
-
-  return mergedConfig;
-}
-
-function mergeProfile(
-  target: FileServiceConfig,
-  source: FileServiceConfig
-): FileServiceConfig {
-  const res = Object.assign({}, target);
-  delete res.profiles;
-
-  const keys = Object.keys(source);
-  for (const key of keys) {
-    if (key === 'ignore') {
-      res.ignore = res.ignore.concat(source.ignore);
-    } else {
-      res[key] = source[key];
-    }
-  }
-
-  return res;
-}
-
 enum Event {
   QUEUED_TRANSFER = 'QUEUED_TRANSFER',
   BEFORE_TRANSFER = 'BEFORE_TRANSFER',
@@ -527,7 +292,23 @@ enum Event {
 
 let id = 0;
 
+export interface ServiceAccess {
+  readonly profile: string | null;
+  readonly isRemote: boolean;
+  readonly generation: number;
+  bind(config: ServiceConfig, profile: string | null): void;
+  openFiles(config: ServiceConfig, unattended: boolean): Promise<FileSystem>;
+  canAutomate(): boolean;
+  closeFiles(): void;
+  run<T>(config: ServiceConfig, action: string, file: string, fn: () => Promise<T>): Promise<T>;
+  dispose(): void;
+}
+
 export default class FileService {
+  access?: ServiceAccess;
+  get profile(): string | null {
+    return this.access ? this.access.profile : this._config.defaultProfile || app.state.profile || null;
+  }
   private _eventEmitter: EventEmitter = new EventEmitter();
   private _name: string;
   private _profiles: string[];
@@ -556,6 +337,8 @@ export default class FileService {
       this._profiles = Object.keys(config.profiles);
     }
   }
+
+  renewTreeIdentity() { this.id = ++id; }
 
   get name(): string {
     return this._name ? this._name : '';
@@ -597,7 +380,7 @@ export default class FileService {
     return this._profiles || [];
   }
 
-  getConnectionLabel(profile: string | null = app.state.profile): string {
+  getConnectionLabel(profile: string | null = this.profile): string {
     if (profile) {
       return `Profile "${profile}"`;
     }
@@ -747,17 +530,19 @@ export default class FileService {
   }
 
   async getRemoteFileSystem(config: ServiceConfig, unattended = false): Promise<FileSystem> {
+    if (this.access) return this.access.openFiles(config, unattended);
     const hostInfo = await prepareRemoteConnectionOption(config, this.workspace, unattended);
     return unattended ? createRemoteIfNoneExist(hostInfo, true) : createRemoteIfNoneExist(hostInfo);
   }
 
   clearRemoteFileSystem(config: ServiceConfig): void {
+    if (this.access) return this.access.closeFiles();
     const hostInfo = getHostInfo(config) as any;
     hostInfo.workspace = this.workspace;
     removeRemoteFs(hostInfo);
   }
 
-  getConfig(useProfile = app.state.profile): ServiceConfig {
+  getConfig(useProfile = this.profile): ServiceConfig {
     let config = this._config;
     const hasProfile =
       config.profiles && Object.keys(config.profiles).length > 0;
@@ -782,7 +567,7 @@ export default class FileService {
     if (error) {
       let errorMsg = `Config validation fail: ${error.message}.`;
       // tslint:disable-next-line triple-equals
-      if (hasProfile && app.state.profile == null) {
+      if (hasProfile && useProfile == null) {
         errorMsg += ' You might want to set a profile first.';
       }
       throw new TypedFailure(
@@ -792,7 +577,9 @@ export default class FileService {
       );
     }
 
-    return this._resolveServiceConfig(completeConfig);
+    const resolved = this._resolveServiceConfig(completeConfig);
+    if (this.access) this.access.bind(resolved, useProfile);
+    return resolved;
   }
 
   getAllConfig(): Array<ServiceConfig> {
@@ -802,11 +589,12 @@ export default class FileService {
 
   isConnectionFile(file: string, active: ServiceConfig): boolean {
     const profiles = [active, this._config, ...Object.values(this._config.profiles || {})];
-    return profiles.some(profile => {
-      const hops = Array.isArray(profile.hop) ? profile.hop : [profile.hop];
-      return [profile, ...hops].some(c => [c?.privateKeyPath, c?.sshConfigPath].some(key =>
-        key && path.relative(resolvePath(this.workspace, key), file) === ''));
-    });
+    if (path.relative(resolvePath(this.workspace, '~/.ssh/config'), file) === '') return true;
+    return profiles.some(profile => [profile, (profile as any).ssh].filter(Boolean).some(value => {
+      const hops = Array.isArray(value.hop) ? value.hop : [value.hop];
+      return [value, ...hops].some(c => [c?.privateKeyPath, c?.sshConfigPath, c?.agent].some(key =>
+        typeof key === 'string' && key && path.relative(resolvePath(this.workspace, key), file) === ''));
+    }));
   }
 
   getCredentialMigrationCandidates(): CredentialMigrationCandidate[] {
@@ -825,13 +613,19 @@ export default class FileService {
 
   dispose() {
     this._disposeWatcher();
-    this._disposeFileSystem();
+    if (this.access) {
+      this.cancelTransferTasks();
+      this.access.dispose();
+    } else this._disposeFileSystem();
   }
 
   private _resolveServiceConfig(
     fileServiceConfig: FileServiceConfig
   ): ServiceConfig {
-    const serviceConfig: ServiceConfig = fileServiceConfig as any;
+    const serviceConfig: ServiceConfig = { ...fileServiceConfig } as any;
+    for (const field of ['assertCurrent', 'privateBackupConfirmed', 'targetId', 'requireManualConnection', 'remoteMode', 'privateStageDirectory']) {
+      delete serviceConfig[field];
+    }
 
     if (serviceConfig.port === undefined) {
       serviceConfig.port = chooseDefaultPort(serviceConfig.protocol);
@@ -896,14 +690,15 @@ export default class FileService {
   }
 
   private _createWatcher() {
+    if (this.access?.isRemote) return;
     // Read from the profile-merged config, so a profile can override the
     // watcher the same way it overrides everything else.
     const config = this.getConfig();
-    this._watcherService.create(this.baseDir, config.watcher, config.ignore || undefined);
+    this._watcherService.create(this.baseDir, config.watcher, config.ignore || undefined, ...(this.access ? [this] : []));
   }
 
   private _disposeWatcher() {
-    this._watcherService.dispose(this.baseDir);
+    if (!this.access?.isRemote) this._watcherService.dispose(this.baseDir);
   }
 
   // fixme: remote all profiles

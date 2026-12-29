@@ -24,6 +24,11 @@ module.exports = async function startFTPServer({
   secure = false,
   pasvOnly = false,
   mdtm = true,
+  denyProtP = false,
+  ambiguousMissing = false,
+  hideDotFiles = false,
+  wrongIdentity = false,
+  stallCommand,
   port: requestedPort = 0,
   sandbox: providedSandbox,
 } = {}) {
@@ -44,20 +49,21 @@ module.exports = async function startFTPServer({
     sockets.add(socket);
     socket.on('error', () => {});
     socket.once('close', () => sockets.delete(socket));
-    peers.push({ kind, address: socket.remoteAddress });
+    peers.push({ kind, address: socket.remoteAddress, tls: socket.encrypted === true });
   }
 
   async function listen(server, port = 0) {
     servers.add(server);
     await new Promise((resolve, reject) => {
       server.once('error', reject);
-      server.listen(port, '127.0.0.1', resolve);
+      server.listen(port, wrongIdentity ? '127.0.0.2' : '127.0.0.1', resolve);
     });
     return server.address().port;
   }
 
   function statusFor(error) {
     if (error && error.code === 'EACCES') return '550 Permission denied';
+    if (!ambiguousMissing && error?.code === 'ENOENT') return '550 No such file or directory';
     return '550 Path unavailable';
   }
 
@@ -140,6 +146,7 @@ module.exports = async function startFTPServer({
             : [{ name: path.basename(localPath) }];
           const lines = [];
           for (const entry of entries) {
+            if (hideDotFiles && entry.name.startsWith('.')) continue;
             const entryPath = stat.isDirectory() ? path.join(localPath, entry.name) : localPath;
             lines.push(listLine(entry.name, await fs.promises.lstat(entryPath), mdtm));
           }
@@ -160,6 +167,7 @@ module.exports = async function startFTPServer({
       const verb = (space < 0 ? line : line.slice(0, space)).toUpperCase();
       const argument = space < 0 ? '' : line.slice(space + 1);
       sandbox.noteOperation(verb, verb === 'PASS' ? '[redacted]' : argument);
+      if (verb === stallCommand) return;
       if (sandbox.consumeDisconnect('before-' + verb)) {
         if (typeof control.resetAndDestroy === 'function' && !encrypted) control.resetAndDestroy();
         else control.destroy();
@@ -176,6 +184,10 @@ module.exports = async function startFTPServer({
           control.on('error', () => {});
           encrypted = true;
           control.on('data', onData);
+        } else if (verb === 'PBSZ') {
+          reply('200 PBSZ accepted');
+        } else if (verb === 'PROT') {
+          reply(denyProtP ? '534 Private transfers refused' : '200 Protection set');
         } else if (verb === 'USER') {
           reply(argument === sandbox.credentials.username ? '331 Password required' : '530 Authentication failed');
         } else if (verb === 'PASS') {

@@ -83,6 +83,9 @@ export function createConflictLifecycle(
   const batchId = randomUUID();
 
   return {
+    serviceConfig: handlerContext.config,
+    localBasePath: handlerContext.fileService?.baseDir,
+    agentUpload: !!handlerContext.onUploadConflict,
     skipUpload: automatic ? remote => wasRemoteRemoved(handlerContext.config, remote) : undefined,
     async beforeFileTransfer(context) {
       if (
@@ -126,6 +129,8 @@ export function createConflictLifecycle(
           overwriteAll = false;
         } else {
           context.conflictOverwrite = reason === 'remote-changed';
+          context.expectedRemoteSha256 = session.record.remote?.sha256 || undefined;
+          context.expectedLocalSha256 = session.record.local?.sha256 || undefined;
           context.conflictReport = await markConflictUploading(session);
           return;
         }
@@ -141,6 +146,8 @@ export function createConflictLifecycle(
       }
 
       context.conflictOverwrite = reason === 'remote-changed';
+      context.expectedRemoteSha256 = session.record.remote?.sha256 || undefined;
+      context.expectedLocalSha256 = session.record.local?.sha256 || undefined;
       context.conflictReport = await markConflictUploading(session);
     },
 

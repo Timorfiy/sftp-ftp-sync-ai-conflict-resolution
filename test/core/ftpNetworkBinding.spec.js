@@ -5,6 +5,7 @@ jest.mock('../../src/logger', () => ({ __esModule: true, default: { info: jest.f
 const FTPClient = require('../../src/core/remote-client/ftpClient').default;
 const { bindFTPNetworkInterface } = require('../../src/core/remote-client/ftpNetworkBinding');
 const startFTPServer = require('../fixtures/ftpServer');
+const ca = require('fs').readFileSync(require.resolve('../fixtures/ftp-test-cert.pem'));
 
 const adapter = address => ({ Ethernet: [{ address, family: 'IPv4', internal: false }] });
 const authorization = { requestSecret: jest.fn(), verifyHostKey: jest.fn() };
@@ -20,7 +21,7 @@ test.each([
   const server = await startFTPServer({ secure, pasvOnly });
   const option = {
     host: '127.0.0.1', port: server.port, username: 'test', password: 'test',
-    secure, secureOptions: { rejectUnauthorized: false },
+    secure, secureOptions: { ca },
     networkInterface: 'Ethernet', debug: jest.fn(), connectTimeout: 2500,
   };
   const client = new FTPClient(option);

@@ -156,7 +156,8 @@ describe('backup lifecycle', () => {
       versions: 5,
     }, '/var/www');
 
-    expect(backupResult.status).toBe('created');
+    expect(backupResult.reason).toBeUndefined();
+    expect(backupResult).toMatchObject({ status: 'created', size: 16, sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
     const backupPath = backupResult.path;
     expect(backupPath.startsWith('/var/www/.vscode/sftp-backup/index.php.')).toBe(true);
     expect(backupPath.endsWith('.bak')).toBe(true);

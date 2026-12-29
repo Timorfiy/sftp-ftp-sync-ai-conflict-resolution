@@ -1,4 +1,9 @@
-import { fileOperations, upath } from '../core';
+import { backup, FileType, fileOperations, upath } from '../core';
+import { assertChild, changeRemote, inspectPath } from '../core/fs/guardedPath';
+import { codeError } from '../access/storage';
+import { toLocalPath } from '../helper/paths';
+import { recordRemoteChange } from './transfer/remoteBaseline';
+import logger from '../logger';
 import { toRemotePath } from '../helper';
 import createFileHandler, { FileHandlerContext } from './createFileHandler';
 import { refreshRemoteParent, purgeRemoteExplorerCache } from './shared';
@@ -39,34 +44,56 @@ export const renameRemote = createFileHandler<RenameOption>({
       return;
     }
 
-    const remoteFs = await this.fileService.getRemoteFileSystem(this.config);
+    const config = this.config;
+    assertChild(config.remotePath, src);
+    assertChild(config.remotePath, dest);
+    if (dest.startsWith(src + '/')) throw new Error('A folder cannot be moved into itself.');
+    const localDest = toLocalPath(dest, config.remotePath, this.fileService.baseDir);
+    const check = () => {
+      config.assertCurrent?.(this.target.localFsPath);
+      config.assertCurrent?.(localDest);
+      if (config.ignore?.(localDest)) throw new Error('The destination is excluded from transfers.');
+    };
+    check();
+    const remoteFs = await this.fileService.getRemoteFileSystem(config);
 
     const srcParent = upath.dirname(src);
     const destParent = upath.dirname(dest);
 
-    // Moving into a folder that was never uploaded would otherwise fail with a
-    // bare "no such file".
-    if (destParent !== srcParent) {
-      await remoteFs.ensureDir(destParent);
+    const caseOnly = srcParent === destParent && src.toLowerCase() === dest.toLowerCase();
+    const inspect = async (name: string) => {
+      if (caseOnly) {
+        await inspectPath(remoteFs, srcParent, FileType.Directory, check);
+        const entries = await remoteFs.list(srcParent);
+        if (!entries.some(entry => entry.name === upath.basename(name))) return;
+      }
+      return inspectPath(remoteFs, name, undefined, check);
+    };
+    const source = await inspect(src);
+    if (await inspect(dest)) throw codeError('target_exists', 'The destination already exists.');
+    if (!source) {
+      throw codeError('SOURCE_NOT_FOUND_TARGET_FREE', 'The source is absent and the destination is free.');
     }
-
-    // SFTP's RENAME fails when the destination exists, and the resulting error
-    // is opaque. Check first so we can say what actually went wrong.
-    let destExists = true;
+    if (destParent !== srcParent && !await inspectPath(remoteFs, destParent, FileType.Directory, check)) {
+      await changeRemote(destParent, check, () => remoteFs.ensureDir(destParent));
+    }
+    const hash = source.type === FileType.File ? await backup.hashStream(await remoteFs.get(src)) : undefined;
+    const finalSource = await inspect(src);
+    if (!finalSource || finalSource.type !== source.type || await inspect(dest)) {
+      throw new Error('The source or destination changed. Refresh Remote Explorer.');
+    }
+    await changeRemote(src, check, () => fileOperations.rename(src, dest, remoteFs), {
+      sha256: hash,
+      verify: async () => {
+        const stat = await inspect(dest);
+        if (!stat || stat.type !== source.type || await inspect(src) ||
+            (hash && await backup.hashStream(await remoteFs.get(dest)) !== hash)) throw new Error('Cannot verify the move.');
+      },
+    });
     try {
-      await remoteFs.lstat(dest);
-    } catch (error) {
-      // lstat throws when the path doesn't exist, which is the expected case here.
-      destExists = false;
-    }
-    if (destExists) {
-      throw new Error(`Can't rename to '${dest}' because it already exists.`);
-    }
-
-    await fileOperations.rename(src, dest, remoteFs);
-
-    // The tree caches items by remote path, so every node at or below the old
-    // path is now stale.
-    refreshAfterRename(this, dest);
+      await backup.recordBackupChange(config, src, dest);
+      if (hash) await recordRemoteChange(config, src, { path: dest, metadata: { ...source, sha256: hash } });
+      refreshAfterRename(this, dest);
+    } catch { logger.warn('The move completed. Refresh Remote Explorer and review backup history.'); }
   },
 });
