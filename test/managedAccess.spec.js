@@ -227,3 +227,25 @@ test('T56 T59 restart preserves uncertain request linkage and last 100 groups ac
   await again.clearCompleted();
   expect(again.entries()).toHaveLength(1);
 },30000);
+
+test('T12 a targeted permission change leaves unrelated work and personal resources live',async()=>{
+  const project=local();
+  await project.changePolicy({...project.policy,aiAccess:'onConnect',sshCommands:'fullAccess'});
+  const session=project.sessionId;
+  const ssh=project.serviceSignal('ssh');
+  const files=project.serviceSignal('files');
+  const terminal=jest.fn();
+  project.register('ssh',false,terminal);
+  await project.changePolicy({...project.policy,sshCommands:'disabled'});
+  expect(ssh.aborted).toBe(true);
+  expect(files.aborted).toBe(false);
+  expect(project.sessionId).toBe(session);
+  expect(terminal).not.toHaveBeenCalled();
+  await project.revoke();
+  expect(files.aborted).toBe(true);
+  expect(terminal).not.toHaveBeenCalled();
+  expect(project.sessionId).not.toBe(session);
+  expect(project.state()).toBe('revoked');
+  await project.disconnect();
+  expect(terminal).toHaveBeenCalledTimes(1);
+});

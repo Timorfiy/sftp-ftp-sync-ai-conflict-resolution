@@ -33,6 +33,7 @@ export class Project implements ServiceAccess {
   private transports = new Map<string, Transport>();
   private lifetime = new AbortController();
   private agents = new AbortController();
+  private compatibility = new AbortController();
   private services = new Map<string,AbortController>();
   private accessId: string = randomUUID();
   private granted = false;
@@ -95,6 +96,7 @@ export class Project implements ServiceAccess {
   }
   get signal() { return this.lifetime.signal; }
   get aiSignal() { return this.agents.signal; }
+  get compatibilitySignal() { return this.compatibility.signal; }
   serviceSignal(service: string): AbortSignal {
     let active = this.services.get(service);
     if (!active) {
@@ -138,7 +140,11 @@ export class Project implements ServiceAccess {
     return route(ssh) === route(config);
   }
   private changed(event: ProjectChange = 'state') { this.host.changed(this, event); }
-  private newAccess() {
+  private newAccess(reconnectingLegacyFiles = false) {
+    if (!reconnectingLegacyFiles) {
+      this.compatibility.abort();
+      this.compatibility = new AbortController();
+    }
     const previous = this.agents;
     this.agents = new AbortController();
     this.accessId = randomUUID();
@@ -178,7 +184,7 @@ export class Project implements ServiceAccess {
     if (key === this.targetId && this.legacyFiles && !this.switching && !this.blocked) {
       ++this.generation;
       this.service.renewTreeIdentity();
-      this.newAccess();
+      this.newAccess(true);
       if (this.sharedSsh) {
         for (const terminal of this.terminals.keys()) terminal.dispose();
         this.terminals.clear();

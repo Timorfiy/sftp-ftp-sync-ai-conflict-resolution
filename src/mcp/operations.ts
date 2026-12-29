@@ -93,8 +93,8 @@ export class Job implements OperationContext {
     this.group = groupFor(tool);
     this.implicitLocal = project.legacyFiles && !input.sessionId &&
       ['upload_files','delete_files','rename_files','move_files'].includes(tool);
-    const grant = this.implicitLocal ? project.signal : project.aiSignal;
-    const service = project.serviceSignal?.(this.group === 'db' ? 'db:' + input.databaseId : this.group);
+    const grant = this.implicitLocal ? project.compatibilitySignal : project.aiSignal;
+    const service = this.implicitLocal ? undefined : project.serviceSignal?.(this.group === 'db' ? 'db:' + input.databaseId : this.group);
     this.ownerSignal = AbortSignal.any(service ? [grant,exchange.signal,service] : [grant,exchange.signal]);
     const guard = project.guard(project.generation,true,this.session,this.implicitLocal);
     this.checkAccess = () => {
