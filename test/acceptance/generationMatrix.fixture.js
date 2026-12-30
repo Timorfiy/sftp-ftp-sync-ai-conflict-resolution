@@ -147,11 +147,11 @@ async function setup() {
   let ipc;
   const root=fx.publicDir;
   const dir=kind=>root+'/'+kind;
-  const add=async(label,kind='DEV',{remote=false,conflict=false,ask=false,backups=false,save=false}={})=>{
+  const add=async(label,kind='DEV',{remote=false,conflict=false,ask=false,backups=false,save=false,endpoint='full'}={})=>{
     const folder=path.join(fx.source,label);
     await fs.mkdir(folder);
     const store=new FolderStore(fx.storage,folder,memento);
-    const settings={...lab.ssh(),protocol:'sftp',name:label,remotePath:dir(kind),
+    const settings={...lab.ssh(endpoint),protocol:'sftp',name:label,remotePath:dir(kind),
       profiles:{DEV:{remotePath:dir(kind)},PROD:{remotePath:dir('PROD')}},defaultProfile:'DEV',
       conflictCheck:conflict,uploadOnSave:save,useTempFile:false,openSsh:true,concurrency:1,
       backup:{enabled:backups,versions:2,location:'local',folder:'copies',onDelete:true},
@@ -195,7 +195,10 @@ async function setup() {
         await _flushWatcherQueues();
       },
     };
-    target.initial=await connect();
+    if(endpoint==='noSftp'){
+      await p.explicit('ssh');
+      target.initial=target.access();
+    }else target.initial=await connect();
     targets.push(target);
     return target;
   };

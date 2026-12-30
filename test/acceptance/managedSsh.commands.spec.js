@@ -184,19 +184,21 @@ suite('Command policy on real OpenSSH',()=>{
     await expect(executeSsh(p,input,context())).rejects.toMatchObject({code:'read_required'});
   });
 
-  test('T27 command output is filtered before pages and bounded across stdout and stderr', async()=>{
+  test.each(['stdout','stderr'])('T27 long %s is filtered before pages and bounded with the other stream', async stream=>{
     const p=project(ssh),ctx=context();
     const value=randomBytes(16).toString('hex'),scope=new RedactionScope();
     scope.register(value);
     try {
-      const command="printf '"+value.slice(0,12)+"'; sleep 0.05; printf '"+value.slice(12)+
+      const body="printf '"+value.slice(0,12)+"'; sleep 0.05; printf '"+value.slice(12)+
         "\\033]52;c;forbidden\\007ok'; printf err >&2; head -c 310000 /dev/zero | tr '\\000' 'x'";
+      const command=stream==='stdout'?body:'{ '+body+'; } 3>&1 1>&2 2>&3';
       const result=await executeSsh(p,{command},ctx);
       expect(result.truncated).toBe(true);
       const [stdout,stderr]=ctx.output.mock.calls[0];
-      expect(stdout.startsWith('[REDACTED]ok')).toBe(true);
-      expect(stdout.includes(value)||stdout.includes('forbidden')).toBe(false);
-      expect(stderr).toBe('err');
+      const [large,small]=stream==='stdout'?[stdout,stderr]:[stderr,stdout];
+      expect(large.startsWith('[REDACTED]ok')).toBe(true);
+      expect(large.includes(value)||large.includes('forbidden')).toBe(false);
+      expect(small).toBe('err');
       expect(Buffer.byteLength(stdout)+Buffer.byteLength(stderr)).toBeLessThanOrEqual(OUTPUT_LIMIT);
     } finally {scope.dispose();}
   });

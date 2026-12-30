@@ -35,6 +35,22 @@ async function query(conn) {
 }
 
 suite('T47 shared file access and independent personal resources',()=>{
+  test('T06 an unavailable SFTP channel never switches the file service to FTP',()=>run(async f=>{
+    const ftp=jest.spyOn(require('../../src/core/remote-client/ftpClient').default.prototype,'_doConnect');
+    try{
+      const {p,service}=await f.add('Shell','DEV',{endpoint:'noSftp'});
+      const established=p.sshClient;
+      await expect(p.run(p.config,'list','.',()=>service.getRemoteFileSystem(p.config))).rejects.toMatchObject({
+        code:'ssh_channel_unavailable'
+      });
+      expect(ftp).not.toHaveBeenCalled();
+      expect(p.sshClient).toBe(established);
+      const term=await terminal(p);
+      await alive(term);
+      expect(ftp).not.toHaveBeenCalled();
+    }finally{ftp.mockRestore();}
+  }));
+
   test.each(['revoke first','close first'])('G1 %s with two clients, two shells, one tunnel and a live neighbour',sequence=>run(async f=>{
     const project=await f.add('Primary'),neighbour=await f.add('Neighbour','SECOND');
     const p=project.p,ssh=p.sshClient;
