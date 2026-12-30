@@ -149,7 +149,7 @@ filename. It accepts any branch/tag running that workflow; the workflow itself
 allows automatic publishing only on version-tag pushes after all channel
 validators pass. A separate existing-release dispatch requires explicit selection.
 
-The pinned `ovsx 1.2.0` CLI requires `--trusted-publishing`; do not add `--pat`,
+The release job calls the pinned `ovsx 1.5.0` CLI with `--trusted-publishing`. Do not add `--pat`,
 `OVSX_PAT`, or an access-token secret. GitHub's OIDC ID token is exchanged for a
 short-lived token scoped to this extension. Neither token is printed or stored.
 The publisher uploads the inspected bundle's VSIX and compares the public Open

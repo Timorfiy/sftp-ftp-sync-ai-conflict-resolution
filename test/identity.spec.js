@@ -59,8 +59,8 @@ describe('standalone extension identity', () => {
       publisher: 'Timorfiy',
       author: 'Timorfiy',
     });
-    expect(manifest.devDependencies['@vscode/vsce']).toBe('4.0.0');
-    expect(manifest.devDependencies.ovsx).toBe('1.2.0');
+    expect(manifest.devDependencies['@vscode/vsce']).toBe('4.1.1');
+    expect(manifest.devDependencies.ovsx).toBe('1.5.0');
     expect(manifest.scripts.package).toBe('node scripts/release.js package');
     expect(manifest.scripts['package:list']).toBe('vsce ls --tree');
     expect(manifest.scripts['package:inspect']).toBe('node scripts/release.js inspect');
@@ -139,7 +139,7 @@ describe('standalone extension identity', () => {
   test('pins the supported MCP editor surface and bundled server provider', () => {
     expect(manifest.engines.vscode).toBe('^1.104.0');
     expect(manifest.devDependencies['@types/vscode']).toBe('1.104.0');
-    expect(manifest.dependencies['@modelcontextprotocol/sdk']).toBe('1.30.1');
+    expect(manifest.dependencies['@modelcontextprotocol/sdk']).toBe('1.32.3');
     expect(manifest.contributes.mcpServerDefinitionProviders).toEqual([
       {
         id: 'sftpSyncAI.conflicts',

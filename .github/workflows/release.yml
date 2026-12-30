@@ -105,7 +105,7 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           node scripts/release.js verify --tag "$RELEASE_TAG" --source-sha "$GITHUB_SHA" --output-dir release-bundle
-          test "$(node -p "require('./node_modules/@vscode/vsce/package.json').version")" = "4.0.0"
+          test "$(node -p "require('./node_modules/@vscode/vsce/package.json').version")" = "4.1.1"
           node scripts/release.js plan --channel marketplace --tag "$RELEASE_TAG" --source-sha "$GITHUB_SHA" --output-dir release-bundle
 
       - name: Summarize common artifact
@@ -144,7 +144,7 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           node scripts/release.js verify --tag "$RELEASE_TAG" --source-sha "$GITHUB_SHA" --output-dir release-bundle
-          test "$(node -p "require('./node_modules/ovsx/package.json').version")" = "1.2.0"
+          test "$(node -p "require('./node_modules/ovsx/package.json').version")" = "1.5.0"
           node scripts/release.js plan --channel open-vsx --tag "$RELEASE_TAG" --source-sha "$GITHUB_SHA" --output-dir release-bundle
 
       - name: Summarize common artifact
