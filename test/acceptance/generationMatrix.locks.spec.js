@@ -11,6 +11,31 @@ const suite=process.env.SFTP_SYNC_TEST_LAB?describe:describe.skip;
 jest.setTimeout(30000);
 
 suite('T44 lock scope on one OpenSSH endpoint',()=>{
+  test.each(['Save','Watcher'])('T42 L7 sibling %s events create one shared missing directory',origin=>run(async f=>{
+    const owner=await f.add('Primary','DEV',{save:true});
+    const first=await owner.text('together/one.txt','first');
+    const second=await owner.text('together/two.txt','second');
+    const hold=f.hold(owner.p,entry=>entry.items.some(item=>item.state==='sending'&&item.path===owner.site+'/together'));
+    const dispatch=async uri=>{
+      if(origin==='Save')f.ui.saved({uri});
+      else await owner.event('together/'+require('node:path').basename(uri.fsPath));
+    };
+    monitor.init();
+    try {
+      await dispatch(first);
+      await hold.waiting;
+      await dispatch(second);
+      await until(()=>owner.p.pendingCount===2||f.ui.errors.length>0,'overlapping automatic events');
+      hold.release();
+      await until(()=>!owner.p.pendingCount,'both automatic transfers finished');
+      expect(f.ui.errors).toEqual([]);
+      expect(owner.writes.filter(row=>row.name==='mkdir')).toHaveLength(1);
+      expect(owner.writes.filter(row=>row.name==='open')).toHaveLength(2);
+      expect(String(await f.data('together/one.txt'))).toBe('first');
+      expect(String(await f.data('together/two.txt'))).toBe('second');
+    } finally {hold.release();monitor.destory();}
+  }));
+
   test('L6 simultaneous Local uploads cannot both create one missing folder',()=>run(async f=>{
     const owner=await f.add('Primary');
     const sibling=await f.add('Neighbour');

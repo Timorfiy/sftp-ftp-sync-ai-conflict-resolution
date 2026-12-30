@@ -1,21 +1,26 @@
 import * as path from 'path';
 import { codeError, SerialWrites } from './storage';
 import { currentTrace, Trace } from './trace';
+import { activeScope } from './scope';
 
 interface Route { protocol: string; host: string; port?: number; hop?: any }
-const claims = new Set<{ endpoint: string; names: string[]; parents: string[]; group?: Trace }>();
+type Group = Trace | AbortSignal;
+const claims = new Set<{ endpoint: string; names: string[]; parents: string[]; group?: Group }>();
 const normalized = (name:string) => path.posix.resolve('/', name).replace(/\/?$/, '/');
-const preparations = new WeakMap<Trace, SerialWrites>();
+const preparations = new WeakMap<Group, SerialWrites>();
 
-function selection() {
+function directoryGroup() {
   const trace = currentTrace();
+  // A burst of save and watcher events has separate receipts but the same
+  // file-service lifetime. Switching profiles retires that lifetime.
+  if (trace?.entry.source === 'Watcher' || trace?.entry.source === 'Save') return activeScope()?.signal;
   return trace?.entry.batchId ? trace : undefined;
 }
 
-/** Siblings selected in one command can share a missing ancestor. Only
+/** Siblings from one selection or event stream can share a missing ancestor. Only
  * their directory changes are ordered. No transfer or dialog waits here. */
 export function withDirectoryStep<T>(work: (shared:boolean) => Promise<T>): Promise<T> {
-  const group = selection();
+  const group = directoryGroup();
   if (!group) return work(false);
   let queue = preparations.get(group);
   if (!queue) preparations.set(group,queue = new SerialWrites());
@@ -27,7 +32,7 @@ export function reservePaths(route: Route, paths: readonly string[]) {
   const end = Array.isArray(route.hop) ? route.hop[route.hop.length - 1] : route.hop;
   const endpoint = JSON.stringify([route.protocol, String(end?.host || route.host).toLowerCase(),
     end?.port ?? route.port ?? (route.protocol === 'ftp' ? 21 : 22)]);
-  const claim = {endpoint, names:[] as string[], parents:[] as string[], group:selection()};
+  const claim = {endpoint, names:[] as string[], parents:[] as string[], group:directoryGroup()};
   function include(name:string, parent=false) {
     const key = normalized(name);
     const covers = (held:string) => key.startsWith(held);
