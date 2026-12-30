@@ -292,6 +292,12 @@ async function day(ctx,pilot=false){
   await checkAccess(ctx);
   await listeners(ctx,'active');
   await screenshot(ctx.cell,'endurance-active');
+  // T15: leave a real directory page unused beyond its ten-minute limit.
+  // The client, grant and SFTP session remain active throughout the wait.
+  const list=cursor=>ctx.user.run('remote_list',{...ctx.key,path:'.',limit:1,...(cursor?{cursor}:{})});
+  const first=await list();
+  assert(first.ok&&first.result.entries.length===1&&first.result.cursor,'Expected an open directory page');
+  const continuation=first.result.cursor;
   record.dayStart=new Date().toISOString();
   const start=performance.now();
   const duration=pilot?5000:(8*60*60+90)*1000;
@@ -304,6 +310,18 @@ async function day(ctx,pilot=false){
     previous=t;
     const elapsed=t-start;
     const ms=await checkAccess(ctx);
+    if(!record.directoryPage && (pilot||elapsed>=660000)){
+      const current=await caps(ctx.user,ctx.base);
+      assert.equal(current.sessionId,ctx.key.sessionId);
+      const page=await list(continuation);
+      record.directoryPage={ageMs:Math.round(performance.now()-start),
+        sameSession:true,accepted:page.ok,reason:page.error?.code};
+      if(pilot)assert(page.ok);
+      else {
+        assert(!page.ok&&page.error.code==='cursor_expired');
+        assert.equal(page.result?.entries,undefined);
+      }
+    }
     const row=await sample(ctx,'active-'+index);
     assert.equal(row.terminals,2);
     row.elapsedMs=Math.round(elapsed);
@@ -321,6 +339,7 @@ async function day(ctx,pilot=false){
     assert(Date.parse(record.dayEnd)-Date.parse(record.dayStart)>=8*60*60*1000);
     assert(index>=240);
     assert(record.longestGapMs<interval*2);
+    assert(record.directoryPage.ageMs>=600000);
   }
   await checkPair(ctx);
   await revokeAndSwitch(ctx);

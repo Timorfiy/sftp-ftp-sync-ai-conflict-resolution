@@ -113,7 +113,7 @@ Use a clean project test process in the source checkout. Keep `SFTP_SYNC_TEST_LA
 
 | Suite | Extra environment and evidence |
 |---|---|
-| `networkLifecycle.timing`, `networkLifecycle.access`, `networkLifecycle.journal` | `SFTP_NETWORK_LONG=1` and `SFTP_NETWORK_REPORT` set to an unused path prefix. Includes TCP closure, disabled keepalive and actual durable writes. |
+| `networkLifecycle.timing`, `networkLifecycle.access`, `networkLifecycle.watcher`, `networkLifecycle.journal` | `SFTP_NETWORK_LONG=1` and `SFTP_NETWORK_REPORT` set to an unused path prefix. Includes TCP closure, disabled keepalive, changes by a separate local process and actual durable writes. |
 | `networkLifecycle.pause` | `SFTP_NETWORK_PAUSE=1` in a dedicated process, plus `SFTP_NETWORK_REPORT`. A wall-clock process pause models resumption without suspending the machine. |
 | `mysqlIdle` | `SFTP_SYNC_MYSQL_IDLE=1`. Wait the full transaction idle period. |
 | `remoteFiles.publicOnly` | `SFTP_SYNC_PUBLIC_ONLY=1`. Separate disposable SFTP-only chroot. |

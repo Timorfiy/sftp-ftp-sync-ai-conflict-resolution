@@ -159,6 +159,17 @@ An enabled watcher can publish changes made by **any process**, including an age
 Local-to-Remote sync always requires modal confirmation. Both Directions writes
 both sides, compares modification times, and does not use `delete`.
 
+Sync rechecks a selected file before replacing or deleting it. If the destination
+appears or changes during the operation, review the affected entry in Activity
+before trying again. File size and modification time cannot detect every edit.
+External programs can also write after the last check. Sync is not an atomic
+update of the whole folder.
+
+Local downloads stop for unsaved editor changes. For a new name, the extension
+uses a hard link to the completed temporary file in the same folder and removes
+the temporary name. A filesystem that cannot create that link may refuse the
+download. Use a local folder that supports hard links.
+
 ## Backups
 
 ```json

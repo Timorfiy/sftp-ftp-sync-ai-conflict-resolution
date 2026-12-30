@@ -108,14 +108,16 @@ describe('T56 manual Local batch receipts',()=>{
     });
   },30000);
 
-  test.each([false,true])('a failed Local publication is never a successful folder, ambiguous=%s',async ambiguous=>{
+  test.each([false,true].flatMap(a=>[false,true].map(b=>[a,b])))(
+    'a failed Local publication is never a successful folder, ambiguous=%s existing=%s',async (ambiguous,existing)=>{
     await scenario({},async f=>{
       await prepare(f,names);
+      if(existing)await f.write(names[1],'previous local');
       const local=f.service.getLocalFileSystem();
-      const rename=local.renameAtomic.bind(local);
-      jest.spyOn(local,'renameAtomic').mockImplementation(async(from,to)=>{
-        if(path.basename(to)!==names[1])return rename(from,to);
-        if(ambiguous)await rename(from,to);
+      const commit=existing?local.renameAtomic.bind(local):fs.link;
+      jest.spyOn(existing?local:fs,existing?'renameAtomic':'link').mockImplementation(async(from,to)=>{
+        if(path.basename(to)!==names[1])return commit(from,to);
+        if(ambiguous)await commit(from,to);
         throw Object.assign(new Error('Synthetic local commit failure'),{code:ambiguous?'EIO':'EACCES'});
       });
       await expect(handlers.downloadFolder(f.uri(''))).rejects.toThrow();
@@ -126,6 +128,7 @@ describe('T56 manual Local batch receipts',()=>{
         const row=entry.items.find(step=>step.path===root+name);
         expect(row.state).toBe(name!==names[1]?'confirmed':ambiguous?'unknown':'refused');
         if(name!==names[1]||ambiguous)expect(await fs.readFile(f.file(name),'utf8')).toBe(bytes(name));
+        else if(existing)expect(await fs.readFile(f.file(name),'utf8')).toBe('previous local');
         else await expect(fs.stat(f.file(name))).rejects.toMatchObject({code:'ENOENT'});
       }
     });
@@ -148,6 +151,33 @@ describe('T56 manual Local batch receipts',()=>{
       }
     });
   });
+
+  test.each(['downloadFile','downloadFolder'].flatMap(action=>['create','replace','dirty'].map(kind=>[action,kind])))(
+    'T44 %s preserves %s changes made during download',async(action,kind)=>{
+      await scenario({},async f=>{
+        await f.connect();
+        const name='active.txt',file=f.file(name),docs=ui.workspace.textDocuments,save=jest.fn();
+        await f.box.seed(root+name,'service bytes');
+        if(kind!=='create')await f.write(name,'before');
+        let changed=false;
+        const mark=Trace.prototype.mark;
+        jest.spyOn(Trace.prototype,'mark').mockImplementation(async function(target,state,...args){
+          await mark.call(this,target,state,...args);
+          if(target!==root+name||state!=='sending'||changed)return;
+          changed=true;
+          if(kind==='dirty')ui.workspace.textDocuments=[{fileName:file,uri:f.uri(name),isDirty:true,save}];
+          else await f.write(name,'new local version');
+        });
+        try{
+          await expect(handlers[action](f.uri(action==='downloadFile'?name:''))).rejects.toThrow();
+          expect(changed).toBe(true);
+          expect(save).not.toHaveBeenCalled();
+          expect(await fs.readFile(file,'utf8')).toBe(kind==='dirty'?'before':'new local version');
+          expect((await fs.readdir(f.folder)).filter(n=>n.endsWith('.tmp'))).toEqual([]);
+          expect(f.p.journal.entries()[0]).toMatchObject({items:[{state:'refused'}]});
+        }finally{ui.workspace.textDocuments=docs;}
+      });
+    });
 
   test.each(['upload','download'])('%s keeps mixed file and folder selections on a single receipt',async action=>{
     await scenario({},async f=>{
@@ -273,7 +303,7 @@ describe('T56 manual Local batch receipts',()=>{
       await fs.unlink(f.file('incoming/file.txt'));
       await fs.rmdir(f.file('incoming'));
       await f.p.journal.clearCompleted();
-      jest.spyOn(f.service.getLocalFileSystem(),'renameAtomic').mockRejectedValueOnce(
+      jest.spyOn(fs,'link').mockRejectedValueOnce(
         Object.assign(new Error('Read only'),{code:'EACCES'}));
       await expect(handlers.downloadFolder(f.uri('incoming'))).rejects.toThrow();
       expect(f.p.journal.entries()).toMatchObject([{status:'partial',items:[
@@ -379,6 +409,57 @@ describe('T56 manual Sync deletions',()=>{
       expect((await f.box.read('/site/extra.txt')).toString()).toBe(bytes('extra.txt'));
       expect(f.count('DELE')).toBe(0);
       expect(states(f.p.journal.entries()[0])).toBe('not_sent,refused');
+    });
+  });
+});
+
+describe('T44 T56 Sync only changes the planned destination',()=>{
+  const cases=['create','replace','delete'].flatMap(kind=>[false,true].map(remote=>[kind,remote]));
+  test.each(cases)('%s preserves a newer version after the durable intent, server=%s',async(kind,remote)=>{
+    await scenario({},async f=>{
+      await f.connect();
+      ui.decide=(_message,_details,buttons)=>buttons[0];
+      const file='release.txt', target='/site/'+file;
+      const source='planned contents',latest='changed independently during sync';
+      if((remote&&kind!=='delete')||(!remote&&kind!=='create'))await f.write(file,remote?source:'old');
+      if((remote&&kind!=='create')||(!remote&&kind!=='delete'))await f.box.seed(target,remote?'old':source);
+      f.box.clearOperations();
+      let changed=0;
+      const mark=Trace.prototype.mark;
+      jest.spyOn(Trace.prototype,'mark').mockImplementation(async function(name,state,...args){
+        await mark.call(this,name,state,...args);
+        if(name!==target||state!=='sending'||changed++)return;
+        if(remote)await f.box.seed(target,latest);
+        else await f.write(file,latest);
+      });
+      await expect(handlers[remote?'sync2Remote':'sync2Local'](f.uri(''),{delete:kind==='delete'})).rejects.toThrow();
+      expect(changed).toBe(1);
+      const bytes=remote?await f.box.read(target):await fs.readFile(f.file(file));
+      expect(bytes.toString()).toBe(latest);
+      expect(f.count('STOR','DELE')).toBe(0);
+      const [entry]=f.p.journal.entries();
+      expect(entry.status).not.toBe('completed');
+      expect(entry.items).toMatchObject([{path:target,state:'refused'}]);
+    });
+  });
+
+  test.each(['replace','delete'])('%s does not remove a dirty Local document',async kind=>{
+    await scenario({},async f=>{
+      await f.connect();
+      ui.decide=(_message,_details,buttons)=>buttons[0];
+      const file='active.txt',save=jest.fn(),docs=ui.workspace.textDocuments;
+      await f.write(file,'saved');
+      if(kind==='replace')await f.box.seed('/site/'+file,'server version');
+      const plan=Trace.prototype.plan;
+      jest.spyOn(Trace.prototype,'plan').mockImplementation(async function(paths){
+        await plan.call(this,paths);
+        ui.workspace.textDocuments=[{fileName:f.file(file),uri:f.uri(file),isDirty:true,save}];
+      });
+      try{
+        await expect(handlers.sync2Local(f.uri(''),{delete:kind==='delete'})).rejects.toThrow();
+        expect(await fs.readFile(f.file(file),'utf8')).toBe('saved');
+        expect(save).not.toHaveBeenCalled();
+      }finally{ui.workspace.textDocuments=docs;}
     });
   });
 });

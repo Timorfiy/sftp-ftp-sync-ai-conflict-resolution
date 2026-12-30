@@ -223,18 +223,18 @@ export class MysqlAdapter {
       // The channel may close during the COMMIT acknowledgement. Let that
       // statement settle before deciding whether earlier work needs review.
       if (tx.operations.size && p.journal) {
-        void tx.queue.run(()=>this.closeReceipts(tx,false)).then(release,release);
+        void tx.queue.run(()=>this.closeReceipts(tx)).then(release,release);
       } else release();
     };
     ownerSignal.addEventListener('abort',lostOwner,{once:true});
     return tx;
   }
 
-  private async closeReceipts(tx: Transaction, confirmedEnd: boolean) {
+  private async closeReceipts(tx: Transaction, outcome = 'unknown') {
     const operations = tx.operations;
     tx.operations = new Set();
     if (operations.size && tx.project.journal) {
-      await tx.project.journal.closeTransaction(operations,confirmedEnd);
+      await tx.project.journal.closeTransaction(operations,outcome==='committed' || outcome==='rolledBack');
     }
   }
 
@@ -369,8 +369,11 @@ export class MysqlAdapter {
           catch {throw serverError(error,uncertain);}
           if (session.status & inTransaction) {
             const observed = await observedRequest(req,session,control,before);
-            if (!session.live) throw serverError(error,uncertain);
             const state = activeState(observed,req.intent === 'opaque' && observed.intent !== 'other');
+            // A procedure can finish the previous transaction, start another
+            // and then fail. Its new ID must not inherit the previous receipts.
+            if (state.transactionChange) await this.closeReceipts(tx,state.previousTransactionState);
+            if (!session.live) throw serverError(error,uncertain);
             record(job,state);
             retained = true;
             throw serverError(error,this.active(tx,state));
@@ -379,7 +382,7 @@ export class MysqlAdapter {
             {transactionState:'rolledBack',rolledBack:true} :
             {...uncertain,transactionChange:'endedAfterError'};
           record(job,state);
-          if (state.transactionState==='rolledBack') await this.closeReceipts(tx,true);
+          if (state.transactionState==='rolledBack') await this.closeReceipts(tx,state.transactionState);
           throw serverError(error,state);
         }
 
@@ -390,22 +393,19 @@ export class MysqlAdapter {
         let state = outcome(req);
         record(job,state,result.affectedRows);
         await job.confirmed();
-        if (tx && !(status & inTransaction)) {
-          await this.closeReceipts(tx,state.transactionState==='committed' || state.transactionState==='rolledBack');
-        }
-        if (job.ownerSignal.aborted) throw revoked();
         if (before) {
           const observed = await observedRequest(req,session,control,before);
-          if (job.ownerSignal.aborted) throw revoked();
           if (observed !== req) {
             state = outcome(observed);
             record(job,state,result.affectedRows);
           }
         }
-        if (!(status & inTransaction)) return result.finish(state);
-        if (tx && state.transactionChange) {
-          await this.closeReceipts(tx,state.previousTransactionState==='committed' || state.previousTransactionState==='rolledBack');
+        // Resolve indirect COMMIT/ROLLBACK before classifying earlier work.
+        if (tx && (!(status & inTransaction) || state.transactionChange)) {
+          await this.closeReceipts(tx,state.previousTransactionState ?? state.transactionState);
         }
+        if (job.ownerSignal.aborted) throw revoked();
+        if (!(status & inTransaction)) return result.finish(state);
         if (!session.live) {
           // Acknowledged COMMIT AND CHAIN can lose the *new* transaction.
           const closed = {...state,transactionState:'unknown',verifyPreviousChanges:true};
@@ -419,6 +419,13 @@ export class MysqlAdapter {
         retained = true;
         return result.finish(this.active(lease,state));
       } finally {prepared.close();}
+    } catch (error) {
+      if (tx && !dispatched && !retained && error instanceof OperationError && error.status==='cancelled') {
+        throw new OperationError(error.code,error.message,error.status,
+          {transactionState:'unknown',rollbackConfirmed:false,verifyPreviousChanges:true},
+          'The transaction connection was closed. Verify the effects before new work.');
+      }
+      throw error;
     } finally {
       clearTimeout(timer);
       // Losing an existing transaction while preparing this statement can

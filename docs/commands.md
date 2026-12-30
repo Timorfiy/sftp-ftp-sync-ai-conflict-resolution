@@ -93,7 +93,7 @@ See [Local publication](configuration.md), [Remote editing](remote-editor.md), [
 
 ### Sync Remote → Local
 
-This can overwrite local files. When deletion is enabled, review destination-only paths before approving. A successful download replacement has no extension recovery version.
+This can overwrite local files. When deletion is enabled, review destination-only paths before approving. A successful download replacement has no extension recovery version. If the file changed during the operation, [check the sync limits](options.md#sync-options) and compare the current files before trying again.
 
 ### Sync Local → Remote
 

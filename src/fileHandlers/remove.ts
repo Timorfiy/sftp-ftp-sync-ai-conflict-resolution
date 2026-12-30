@@ -2,8 +2,9 @@ import * as path from 'path';
 import { lstatSync } from 'fs';
 import { currentActivity } from '../modules/activity';
 import { codeError } from '../access/storage';
+import { currentTrace } from '../access/trace';
 import { refreshRemoteExplorer } from './shared';
-import { backup, FileType, FileSystem } from '../core';
+import { backup, FileEntry, FileType, FileSystem } from '../core';
 import { assertChild, changeRemote, inspectPath } from '../core/fs/guardedPath';
 import { toLocalPath } from '../helper/paths';
 import localFs from '../core/localFs';
@@ -35,6 +36,7 @@ interface Removal {
   name: string;
   type: FileType;
   sha256?: string;
+  metadata?: Pick<FileEntry, 'size' | 'mtime'>;
 }
 
 async function inventory(ctx: FileHandlerContext, fs: FileSystem, root: string, required: boolean) {
@@ -56,8 +58,12 @@ async function inventory(ctx: FileHandlerContext, fs: FileSystem, root: string, 
         await visit(path.posix.join(name, entry.name));
       }
     }
-    const sha256 = required && stat.type === FileType.File ? await backup.hashStream(await fs.get(name)) : undefined;
-    rows.push({ name, type: stat.type, sha256 });
+    const row: Removal = { name, type: stat.type };
+    if (stat.type === FileType.File) {
+      if (required) row.sha256 = await backup.hashStream(await fs.get(name));
+      else row.metadata = { size: stat.size, mtime: stat.mtime };
+    }
+    rows.push(row);
   };
   await visit(root);
   return rows;
@@ -110,16 +116,20 @@ export const removeRemote = createFileHandler<FileHandleOption & { skipDir?: boo
           rows = current;
         }
       }
+      // A backup may have registered individual files already. Complete the
+      // stable plan, including directories, before the first deletion.
+      if (rows.length > 1) await currentTrace()?.plan(rows.map(row => ({ path: row.name })));
       // Never recursively delete a newly discovered child after preflight.
       // An unexpected addition makes the final non-recursive rmdir fail.
-      for (const { name, type, sha256 } of rows) {
+      for (const { name, type, sha256, metadata } of rows) {
         const check = () => config.assertCurrent?.(toLocalPath(name, config.remotePath, fileService.baseDir));
         try {
           await changeRemote(name, check, () => type === FileType.Directory ? fs.rmdir(name, false) : fs.unlink(name), {
             sha256, backupId: prepared.get(name)?.id, beforeDispatch,
             preflight: async () => {
               const stat = await inspectPath(fs, name, type, check);
-              if (!stat || (sha256 && await backup.hashStream(await fs.get(name)) !== sha256)) {
+              if (!stat || (metadata && (stat.size !== metadata.size || stat.mtime !== metadata.mtime)) ||
+                  (sha256 && await backup.hashStream(await fs.get(name)) !== sha256)) {
                 throw new Error('The target changed during deletion. Review the remaining entries.');
               }
             },

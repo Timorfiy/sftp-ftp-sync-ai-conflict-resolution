@@ -67,7 +67,7 @@ export interface TransferOption {
   agentUpload?: boolean;
   expectedRemoteSha256?: string;
   checkedRemote?: {mtime:number; size:number} | null;
-  syncDestination?: {
+  localDestination?: {
     createOnly: boolean;
     check: (actual: Stats | undefined) => void;
     sha256?: string;
@@ -355,7 +355,7 @@ export default class TransferTask implements Task {
     check();
     if (config?.assertCurrent && option.localBasePath) {
       const actual = await requireSafeLocalPath(option.localBasePath, localPath, { type: 'file', allowMissingLeaf: download || !!option.restore });
-      if (download) option.syncDestination?.check(actual);
+      if (download) option.localDestination?.check(actual);
       assertChild(config.remotePath, download ? source : target);
     }
     if (download && config?.assertCurrent) await inspectPath(this._srcFs, source, FileType.File, check);
@@ -503,7 +503,7 @@ export default class TransferTask implements Task {
       }
       await close();
       if (download) {
-        const planned = option.syncDestination;
+        const planned = option.localDestination;
         const preflight = planned ? async () => {
           // Recheck after review, streaming, watcher verification and the durable intent.
           const verify = async () => {
@@ -525,7 +525,7 @@ export default class TransferTask implements Task {
           // replacing a file that appeared after the final check.
           try { await link(output, target); }
           catch (error) {
-            if (error.code === 'EEXIST') throw codeError('target_exists','A local file appeared. Review it before syncing again.');
+            if (error.code === 'EEXIST') throw codeError('target_exists','A local file appeared. Review it before continuing.');
             throw error;
           }
           await fs.unlink(output).catch(() => this._warn('File downloaded. Check the temporary file in its folder.'));

@@ -23,6 +23,7 @@ const {askApproval}=require('../../src/mcp/approval');
 const {OperationError}=require('../../src/mcp/operationContext');
 const {databaseSecret}=require('../../src/mysql/settings');
 const {MysqlAdapter}=require('../../src/mysql/adapter');
+const {MysqlSession}=require('../../src/mysql/driver');
 const {reserveCursor}=require('../../src/access/cursors');
 const {Journal}=require('../../src/access/trace');
 const {objectName}=require('./mysqlFixture');
@@ -137,7 +138,7 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
 
   test.each([
     ['commit','pending'],['rollback','pending'],['active','pending'],['chain','pending'],['ddl','pending'],
-    ['commit','completed'],
+    ['commit','completed'],['call','pending'],
   ])('T35 T36 T56 stdio closes during the %s receipt (%s)',async (action,phase)=>{
     await receiptTable(async (table,read)=>{
       const {transactionId}=(await transaction(one,'begin')).result;
@@ -147,12 +148,14 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
         if(action==='active')return query(one,'UPDATE '+table+' SET n=n+1,note=?',{...ids,values:[marker]});
         if(action==='ddl')return query(one,'CREATE TABLE '+table+' (n INT)',ids);
         if(action==='chain')return query(one,'COMMIT AND CHAIN',ids);
+        if(action==='call')return query(one,'CALL pages()',ids);
         return transaction(one,action,transactionId,{requestId});
       }
       if(action!=='active')expect((await query(one,'UPDATE '+table+' SET n=n+1',{transactionId})).ok).toBe(true);
       const save=p.journal.save.bind(p.journal);
       const step=action==='ddl'?'refused':'confirmed';
       const execution=jest.spyOn(adapter,'execute');
+      const inspections=jest.spyOn(MysqlSession.prototype,'inspect');
       let receipt,closedBeforeSave;
       const spy=jest.spyOn(p.journal,'save').mockImplementation(async row=>{
         if(!receipt && row.requestId===requestId && row.status===phase && row.items[0]?.state===step){
@@ -169,9 +172,12 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
         expect(['closed','session_revoked']).toContain(answer);
         await Promise.allSettled([...p.pending]);
         expect(execution).toHaveBeenCalledTimes(1);
-      } finally {spy.mockRestore();execution.mockRestore();}
+        // CALL reads the counters before execution. Losing the exchange while
+        // saving its acknowledgement must prevent the second inspection.
+        if(action==='call')expect(inspections).toHaveBeenCalledTimes(1);
+      } finally {spy.mockRestore();execution.mockRestore();inspections.mockRestore();}
       expect(closedBeforeSave).toBe(true);
-      const state={commit:'committed',rollback:'rolledBack',active:'active',chain:'active',ddl:'unknown'}[action];
+      const state={commit:'committed',rollback:'rolledBack',active:'active',chain:'active',call:'active',ddl:'unknown'}[action];
       expect(receipt.transactionState).toBe(state);
       const entry=await reopened(requestId);
       expect(entry).toMatchObject({operationId:receipt.operationId,transactionState:state,items:[{state:step}]});
@@ -182,6 +188,7 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
         expect(entry.error).toBeUndefined();
       }
       if(action==='active')expect(entry).toMatchObject({affectedRows:1,verifyPreviousChanges:true});
+      if(action==='call')expect(entry).toMatchObject({verifyPreviousChanges:true,previousTransactionState:'unknown'});
       if(action==='chain')expect(entry).toMatchObject({transactionChange:'chained',previousTransactionState:'committed'});
       if(action==='commit'||action==='rollback')expect(entry.transactionAction).toBe(action);
       if(action==='commit')expect(entry.verified).toBe(false);
@@ -561,6 +568,78 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
         if(phase==='revoke'){await p.grant();context={...base,sessionId:p.sessionId};}
       }
       expect(await read()).toBe(phase==='commit'?1:0);
+    });
+  },30000);
+
+  test('T34 T56 cancelling COMMIT after saving intent reports an unconfirmed transaction end',async()=>{
+    await receiptTable(async (table,read)=>{
+      const {transactionId}=(await transaction(one,'begin')).result;
+      const change=await query(one,'UPDATE '+table+' SET n=n+1',{transactionId});
+      expect(change.result.affectedRows).toBe(1);
+      const requestId=randomUUID();
+      const save=p.journal.save.bind(p.journal);
+      let release,paused=false;
+      const gate=new Promise(resolve=>{release=resolve;});
+      const spy=jest.spyOn(p.journal,'save').mockImplementation(async (entry,index)=>{
+        await save(entry,index);
+        if(entry.requestId===requestId && entry.items[0]?.state==='sending'){
+          paused=true;
+          await gate;
+        }
+      });
+      let pending;
+      try{
+        pending=await transaction(one,'commit',transactionId,{requestId,timeoutSeconds:1});
+        expect(pending.timedOut).toBe(true);
+        expect(paused).toBe(true);
+        expect((await control(one,pending.operationId,{},'db_cancel')).status).toBe('cancelRequested');
+      }finally{release();spy.mockRestore();}
+      const final=await control(one,pending.operationId);
+      await Promise.allSettled([...p.pending]);
+      expect(adapter.activeTransactions(p)).toBe(0);
+      expect(await read()).toBe(0);
+      expect(await reopened(requestId)).toMatchObject({status:'cancelled',transactionState:'unknown',verifyPreviousChanges:true});
+      expect(final).toMatchObject({status:'cancelled',result:{transactionState:'unknown',rollbackConfirmed:false}});
+    });
+  },30000);
+
+  test.each([
+    ['COMMIT','committed',false],
+    ['ROLLBACK','rolledBack',false],
+    ['COMMIT AND CHAIN','committed',true],
+    ['COMMIT; START TRANSACTION','unknown',true],
+  ])('T36 T56 CALL separates receipts across %s, prior outcome %s',async (boundary,prior,fail)=>{
+    await receiptTable(async (table,read)=>{
+      const proc='disposable.'+objectName('boundary');
+      const signal=fail?" SIGNAL SQLSTATE '45000';":'';
+      expect((await query(two,'CREATE PROCEDURE '+proc+'() SQL SECURITY INVOKER BEGIN '+boundary+';'+signal+' END')).ok).toBe(true);
+      try {
+        const begin=await transaction(one,'begin');
+        const {transactionId}=begin.result;
+        const change=await query(one,'UPDATE '+table+' SET n=n+1',{transactionId});
+        expect(change.result.affectedRows).toBe(1);
+        const call=await query(one,'CALL '+proc+'()',{transactionId});
+        expect(call.ok).toBe(!fail);
+        let next;
+        if(fail){
+          expect(call.result).toMatchObject({transactionState:'active',previousTransactionState:prior});
+          expect(call.result.transactionId).not.toBe(transactionId);
+          const current=call.result.transactionId;
+          next=await query(one,'UPDATE '+table+' SET n=n+10',{transactionId:current});
+          expect(next.result.affectedRows).toBe(1);
+          if(prior==='unknown')expect((await transaction(one,'commit',current)).result.committed).toBe(true);
+          else await one.close();
+        }else expect(call.result.transactionState).toBe(prior);
+        await Promise.allSettled([...p.pending]);
+        expect(adapter.activeTransactions(p)).toBe(0);
+        expect(await read()).toBe(prior==='unknown'?11:prior==='committed'?1:0);
+        const history=new Journal(bridge.store.root,p.connectionId);
+        await history.load();
+        await history.clearCompleted();
+        const retained=action=>history.entries().some(row=>row.operationId===action.operationId);
+        for(const entry of [begin,change,call])expect(retained(entry)).toBe(prior==='unknown');
+        if(next)expect(retained(next)).toBe(prior==='committed');
+      } finally {expect((await query(two,'DROP PROCEDURE IF EXISTS '+proc)).ok).toBe(true);}
     });
   },30000);
 

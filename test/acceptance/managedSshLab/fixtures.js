@@ -5,6 +5,19 @@ const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 const {utils} = require('ssh2');
 
+// A disposable fixture must be readable by the same client that runs the
+// tests. Never persist an unusable pair or print a key in an error message.
+function fixturePair(options) {
+  for(let attempt=0;attempt<3;attempt++) {
+    const pair=utils.generateKeyPairSync('ed25519',options);
+    const key=utils.parseKey(pair.private,options?.passphrase);
+    const published=utils.parseKey(pair.public);
+    if(!(key instanceof Error)&&!(published instanceof Error)&&
+      key.getPublicSSH().equals(published.getPublicSSH()))return pair;
+  }
+  throw new Error('Cannot prepare a readable disposable SSH key pair.');
+}
+
 function createFixtures(root) {
   const file = name => path.join(root,name);
   const write = (name,body) => fs.writeFileSync(file(name),body,{mode:0o600,flag:'wx'});
@@ -27,11 +40,11 @@ function createFixtures(root) {
   const data = {id:'synclab-'+random().slice(0,12), password:random(), passphrase:random(), sql:{}, ports:{}};
   for(const dir of ['ssh','db','init']) fs.mkdirSync(file(dir),{mode:0o700});
   for(const k of ['host','hop']){
-    const pair=utils.generateKeyPairSync('ed25519');
+    const pair=fixturePair();
     write('ssh/'+k,pair.private); data[k]=keyDigest(pair);
   }
-  const client=utils.generateKeyPairSync('ed25519');
-  const encrypted=utils.generateKeyPairSync('ed25519',{cipher:'aes256-ctr',passphrase:data.passphrase});
+  const client=fixturePair();
+  const encrypted=fixturePair({cipher:'aes256-ctr',passphrase:data.passphrase});
   write('client',client.private);write('encrypted',encrypted.private);
   write('ssh/authorized_keys',client.public+'\n'+encrypted.public+'\n');
   write('ssh/passwd','lab:'+data.password+'\n');

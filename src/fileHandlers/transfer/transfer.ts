@@ -53,7 +53,7 @@ export interface TransferLifecycleOption {
   reserveParent?: (path: string) => void;
   batch?: {paths:{path:string}[];deletions:(()=>Promise<void>)[]};
   reviews?: {prepare(): Promise<void>; fail(error: unknown): Promise<void>}[];
-  syncDownloads?: Array<() => Promise<void>>;
+  syncPlan?: { downloads: Array<() => Promise<void>> };
   serviceConfig?: TransferTaskTransferOption['serviceConfig'];
   localBasePath?: string;
   agentUpload?: boolean;
@@ -71,7 +71,7 @@ interface InternalTransferOption
     TransferTaskTransferOption,
     TransferLifecycleOption {
   sourceSize?: number;
-  listedLocal?: Pick<FileEntry,'mtime'|'size'>;
+  listedTarget?: Pick<FileEntry,'mtime'|'size'>;
 }
 
 type ExternalTransferOption<T extends InternalTransferOption> = Pick<
@@ -83,8 +83,8 @@ type ExternalTransferOption<T extends InternalTransferOption> = Pick<
     | 'mode'
     | 'fallbackMode'
     | 'sourceSize'
-    | 'listedLocal'
-    | 'syncDestination'
+    | 'listedTarget'
+    | 'localDestination'
     | 'backupPriority'
     | 'ensureUploadParent'
     | 'onTransferSuccess'
@@ -318,12 +318,12 @@ async function transferFolder(
   logger.info('folder transfered.');
 }
 
-// Keep the directory decision for each inbound file. A file under a
-// remote-only directory is also a create, even if a local folder now exists.
-function syncDestination(file: string, listed: InternalTransferOption['listedLocal'],
-  actual?: Stats): NonNullable<TransferTaskTransferOption['syncDestination']> {
-  const changed = () => codeError('conflict', 'The local sync destination changed. Review it before syncing again.');
-  if (listed ? !actual || actual.size !== listed.size || actual.mtime.getTime() !== listed.mtime : actual) {
+// A manual download starts with a local stat. Sync also has a listing:
+// null means the path was absent, even inside a previously missing folder.
+function localDestination(file: string, actual: Stats | undefined,
+  listed?: InternalTransferOption['listedTarget'] | null): NonNullable<TransferTaskTransferOption['localDestination']> {
+  const changed = () => codeError('conflict', 'The local destination changed. Review it before continuing.');
+  if (listed === null ? actual : listed && (!actual || actual.size !== listed.size || actual.mtime.getTime() !== listed.mtime)) {
     throw changed();
   }
   const stamp = (s?: Stats) => s && [s.dev, s.ino, s.birthtimeMs, s.ctimeMs, s.mtimeMs, s.size].join(':');
@@ -335,7 +335,7 @@ function syncDestination(file: string, listed: InternalTransferOption['listedLoc
       if (version !== stamp(live)) throw changed();
       if (getOpenTextDocuments().some(doc => doc.isDirty && !doc.isClosed && doc.uri?.scheme === 'file' &&
           localPathKey(doc.uri.fsPath) === key)) {
-        throw codeError('dirty_local_buffer', 'Save or revert the local document before syncing this file.');
+        throw codeError('dirty_local_buffer', 'Save or revert the local document before replacing or deleting it.');
       }
     },
   };
@@ -365,12 +365,12 @@ async function transferFile(
     const upload = config.transferDirection === TransferDirection.LOCAL_TO_REMOTE;
     const root = config.transferOption.localBasePath;
     const actual = await requireSafeLocalPath(root, localPath, { type: 'file', allowMissingLeaf: !upload });
-    const { syncDownloads, listedLocal } = config.transferOption;
-    if (!upload && syncDownloads) {
-      const planned = syncDestination(localPath, listedLocal, actual);
+    const { syncPlan, listedTarget } = config.transferOption;
+    if (!upload) {
+      const planned = localDestination(localPath,actual,syncPlan ? listedTarget ?? null : undefined);
       planned.check(actual);
-      config.transferOption.syncDestination = planned;
-      if (actual && security.conflictCheck && config.transferOption.reviews) syncDownloads.push(async () => {
+      config.transferOption.localDestination = planned;
+      if (syncPlan && actual && security.conflictCheck && config.transferOption.reviews) syncPlan.downloads.push(async () => {
         assertActivityNotCancelled();
         planned.check(await requireSafeLocalPath(root, localPath, {type:'file', allowMissingLeaf:true}));
         security.assertCurrent?.(localPath);
@@ -400,6 +400,12 @@ async function transferFile(
   const prepare = async () => {
     security?.assertCurrent?.(localPath);
     await beforeFileTransfer?.(lifecycleContext);
+    // The sync listing is a decision about a specific file, including its
+    // absence. Only an explicit review of newer bytes can replace that decision.
+    if (config.transferDirection === TransferDirection.LOCAL_TO_REMOTE && config.transferOption.syncPlan &&
+        !lifecycleContext.expectedRemoteSha256) {
+      lifecycleContext.checkedRemote = config.transferOption.listedTarget ?? null;
+    }
     enqueueTransfer(config,fileType,collect,lifecycleContext);
   };
   if (reviews && beforeFileTransfer && security?.conflictCheck &&
@@ -519,13 +525,13 @@ async function transferWithType(
 }
 
 async function removeFile(
-  file: string,
+  entry: FileEntry,
   fs: FileSystem,
-  fileType: FileType,
-  option,
+  option: SyncOption,
   direction: TransferDirection,
   requireAbsent: () => Promise<void>
 ) {
+  const {fspath:file,type:fileType} = entry;
   if (
     direction === TransferDirection.REMOTE_TO_LOCAL &&
     isConflictStatePathOrAncestor(file)
@@ -551,40 +557,60 @@ async function removeFile(
     ? toRemotePath(file,option.localBasePath,security.remotePath) : '';
   const batch: TransferLifecycleOption['batch'] = option.batch;
   const check = () => security?.assertCurrent?.(localPath);
+  let local: TransferTaskTransferOption['localDestination'];
+  let directory: Stats | undefined;
+  const listed = remote && security?.assertCurrent ? await ensureAccurateFileEntry(entry,fs) : entry;
   const inspect = async () => {
     check();
     if (fileType !== FileType.File && fileType !== FileType.Directory) {
       throw codeError('unsafe_path', 'Only regular files and directories can be removed by sync.');
     }
-    if (remote) await inspectPath(fs, file, fileType, check);
-    else if (option.localBasePath) {
-      await requireSafeLocalPath(option.localBasePath, file, { type: fileType === FileType.Directory ? 'directory' : 'file' });
+    if (remote) {
+      const live = await inspectPath(fs,file,fileType,check);
+      if (!live || (fileType === FileType.File && (listed.size !== live.size || listed.mtime !== live.mtime))) {
+        throw codeError('conflict','The server sync destination changed. Review it before deleting it.');
+      }
+    } else if (option.localBasePath) {
+      const live = await requireSafeLocalPath(option.localBasePath,file,{type:fileType===FileType.Directory?'directory':'file'});
+      if (fileType === FileType.File) {
+        local ??= localDestination(file,live,entry);
+        local.check(live);
+      } else {
+        // The planned child removals change directory timestamps.
+        if (directory && (directory.dev !== live?.dev || directory.ino !== live.ino || directory.birthtimeMs !== live.birthtimeMs)) {
+          throw codeError('conflict','The local sync folder was replaced. Review it before deleting it.');
+        }
+        directory = live;
+      }
     }
   };
   batch?.paths.push({path:remotePath});
+  if (security?.assertCurrent && (!remote || fileType === FileType.Directory)) await inspect();
   // Discover children before planning, then remove them before their parent.
   // Never recursively delete an excluded or newly appeared file.
   if (security?.assertCurrent && fileType === FileType.Directory) {
-    await inspect();
     await requireAbsent();
     for (const child of await fs.list(file)) {
       assertListedEntry(child, file, fs);
-      await removeFile(child.fspath, fs, child.type, option, direction, requireAbsent);
+      await removeFile(child,fs,option,direction,requireAbsent);
     }
   }
   const execute = () => recordActivityAction('delete', localPath, remote ? file : '', async () => {
     if (security?.assertCurrent) {
-      await inspect();
       check();
+      const preflight = async () => {
+        await requireAbsent();
+        await inspect();
+      };
       const remove = () => fileType === FileType.Directory ? fs.rmdir(file, false) : fs.unlink(file);
       if (remote) {
-        await changeRemote(file, check, remove, {preflight:requireAbsent});
+        await changeRemote(file, check, remove, {preflight});
         await recordBackupChange(security, file).catch(() => logger.warn('Refresh the backup history after sync.'));
       } else {
         await commitLocalChange(remotePath,check,() => {
           suppressWatcherFor(file);
           return remove();
-        }, {preflight:requireAbsent});
+        }, {preflight});
       }
       return;
     }
@@ -648,8 +674,8 @@ async function _sync(
     const dir2trans: [string, string, TransferDirection][] = [];
     const dir2sync: [string, string][] = [];
 
-    const fileMissed: string[] = [];
-    const dirMissed: string[] = [];
+    const fileMissed: FileEntry[] = [];
+    const dirMissed: FileEntry[] = [];
 
     for (const id of Object.keys(srcFileTable)) {
       let srcFile = srcFileTable[id];
@@ -719,8 +745,7 @@ async function _sync(
                 direction,
                 {
                   ...transferOption,
-                  listedLocal: transferOption.bothDiretions && direction === TransferDirection.REMOTE_TO_LOCAL ?
-                    {size:to.size,mtime:to.mtime} : undefined,
+                  listedTarget: {size:to.size,mtime:to.mtime},
                   mode: to.mode, // prefer target mode
                   mtime: from.mtime,
                   atime: from.atime,
@@ -808,11 +833,11 @@ async function _sync(
         deleted.push(file);
         switch (file.type) {
           case FileType.Directory:
-            dirMissed.push(file.fspath);
+            dirMissed.push(file);
             break;
           case FileType.File:
           case FileType.SymbolicLink:
-            fileMissed.push(file.fspath);
+            fileMissed.push(file);
             break;
           default:
           // do not process
@@ -831,12 +856,12 @@ async function _sync(
     };
     await settleActivityChildren(
       fileMissed.map(file =>
-        removeFile(file, targetFs, FileType.File, transferOption, transferDirection, requireAbsent(file))
+        removeFile(file, targetFs, transferOption, transferDirection, requireAbsent(file.fspath))
       )
     );
     await settleActivityChildren(
       dirMissed.map(file =>
-        removeFile(file, targetFs, FileType.Directory, transferOption, transferDirection, requireAbsent(file))
+        removeFile(file, targetFs, transferOption, transferDirection, requireAbsent(file.fspath))
       )
     );
 
@@ -930,14 +955,12 @@ export async function sync(
 ): Promise<FileEntry[]> {
   const deleted: FileEntry[] = [];
   const options = config.transferOption;
-  if (options.bothDiretions) {
-    const syncDownloads: Array<() => Promise<void>> = [];
-    try {
-      await _sync({...config, transferOption:{...options, syncDownloads}}, collect, deleted);
-      // collectAndRun releases the directory claim for upload reviews. Hash
-      // only selected existing downloads, one at a time, before that gap.
-      if (options.reviews?.length) for (const capture of syncDownloads) await capture();
-    } finally { syncDownloads.length = 0; }
-  } else await _sync(config, collect, deleted);
+  const syncPlan: NonNullable<SyncOption['syncPlan']> = {downloads:[]};
+  try {
+    await _sync({...config, transferOption:{...options, syncPlan}}, collect, deleted);
+    // collectAndRun releases the directory claim for upload reviews. Hash
+    // only selected existing downloads, one at a time, before that gap.
+    if (options.reviews?.length) for (const capture of syncPlan.downloads) await capture();
+  } finally { syncPlan.downloads.length = 0; }
   return deleted;
 }
