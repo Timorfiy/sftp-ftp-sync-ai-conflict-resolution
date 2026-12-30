@@ -22,7 +22,7 @@ In this example, Saturday closing time is still 16:00 on the server. **Unpublish
 
 1. Open Extensions in the desktop editor. From the **…** menu choose **Install from VSIX…** and select `sftp-sync-ai-1.0.0.vsix`. Check the ID `Timorfiy.sftp-sync-ai`, publisher **Timorfiy** and version. Public distribution channels are [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=Timorfiy.sftp-sync-ai) and [Open VSX](https://open-vsx.org/extension/Timorfiy/sftp-sync-ai). A local candidate may be newer than those listings.
 2. Reload the window. Open the Command Palette with Ctrl+Shift+P or Cmd+Shift+P. Open a folder you trust. In Restricted Mode, project access stays closed.
-3. **Upgrading from 0.10.0?** Read the [offline upgrade guide](docs/upgrade.md) before resuming automation. Review each destination. Restart the editor's MCP connection and any separate clients. Verify 36 tools. The extension cannot infer previous permission from a configuration file.
+3. **Upgrading from 0.10.0?** Before resuming automation, open **SFTP: Project Access Help** → **Upgrade and rollback**. This works offline even if your old MCP client cannot start. You can also open [`docs/upgrade.md`](docs/upgrade.md) in the installed extension folder. Review each destination. Restart the editor's MCP connection and any separate clients. Verify 36 tools. The extension cannot infer previous permission from a configuration file.
 
 ## Quick start
 
@@ -30,11 +30,13 @@ In this example, Saturday closing time is still 16:00 on the server. **Unpublish
 
 Run **SFTP: Set Up Project Access**. Choose the correct root and existing connection, **New Local Connection** or **New Remote Connection**. You can keep both kinds in the same folder. A profile such as DEV changes the destination of just its connection.
 
-For Local, **SFTP: Config** creates or opens `.vscode/sftp.json`. Set the server address, username and remote folder. Keep the password out of the file. Use the [examples below](#configuration-examples) or [recipes](docs/recipes.md). For Remote, enter the SSH route and server folder in the editor. Choose local backups and confirm a private staging directory outside the web root with your host before replacing existing files.
+For Local, **SFTP: Config** creates or opens `.vscode/sftp.json`. Set the server address, username and remote folder. Keep the password out of the file. Use the [examples below](#configuration-examples) or [recipes](docs/recipes.md). For Remote, enter the SSH route and server folder in the editor. Choose local backups and [set up a private staging directory](docs/remote-editor.md#first-connection) before replacing existing files.
 
 ### 2. Test the connection
 
-Use **SFTP: Test Connection** to check file access. Check an unfamiliar SSH fingerprint against a value obtained independently from the host. A test does not grant AI access or prove write permission. Choose **SFTP: Connect Project** to start a managed session. Inspect the profile, server and folder in **SFTP: Project Access**. Label the environment under **Project Settings**.
+Check the profile, server and folder in **SFTP: Project Access**. The examples below use **Base**. If **Confirm Destination** appears, verify the target before accepting it. In **SFTP: Project Settings**, label the actual **Environment** and, for Local, choose **Connection Mode**.
+
+Use **SFTP: Test Connection** to check file access. Check an unfamiliar SSH fingerprint against a value obtained independently from the host. A test does not grant AI access or prove write permission. Choose **SFTP: Connect Project** to start a managed session.
 
 ### 3. Make your first transfer
 
@@ -233,10 +235,12 @@ This universal package targets desktop editors. Linux and macOS support was impl
 | [Editor settings](docs/setting.md) | Extension settings outside `sftp.json` |
 | [Network interface](docs/network-interface.md) | Bind FTP or SFTP to a named network adapter |
 | [Troubleshooting](docs/troubleshooting.md) · [FAQ](FAQ.md) | Connection failures, recovery, and common questions |
-| [Changelog](CHANGELOG.md) · [Releases](https://github.com/Timorfiy/sftp-ftp-sync-ai-conflict-resolution/releases) | Changes and downloadable VSIX packages |
+| [Upgrade and rollback](docs/upgrade.md) · [Releases](https://github.com/Timorfiy/sftp-ftp-sync-ai-conflict-resolution/releases) | Updating an installation and downloading VSIX packages |
 
 ## License and attribution
 
-[MIT](LICENSE). Independently maintained by Timorfiy, with code contributions
-inherited from SFTP Neo and earlier vscode-sftp projects. See [LICENSE](LICENSE)
-and the historical [changelog](CHANGELOG.md) for attribution.
+MIT license. Independently maintained by Timorfiy, with code contributions
+inherited from SFTP Neo and earlier vscode-sftp projects.
+
+For offline release notes and attribution, open `changelog.md` and `LICENSE.txt`
+in the installed extension folder. In the repository, open `CHANGELOG.md` and `LICENSE`.

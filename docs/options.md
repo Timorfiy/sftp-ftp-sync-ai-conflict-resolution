@@ -4,7 +4,7 @@ Version 1.0.0 reads one Local connection object or a nonempty array from `.vscod
 
 These fields are owner-controlled public Local options. An agent can propose a non-secret change and validate it without connecting. A new template explicitly sets only the fields listed in the generated column or in its JSON. Other optional fields are absent. An omitted optional field without a default is inactive. The selected profile inherits the base unless otherwise specified. Review a new effective destination, hook, credential source or TLS setting before sending a file. A configuration reload can close the affected session. Use [Project Access](project-access.md) for all private decisions.
 
-Start with the strict-JSON examples in the [quick start](../README.md#quick-start).
+Start with the strict-JSON [Local walkthrough](configuration.md#start-with-one-site) or [connection recipes](recipes.md).
 Do not put passwords, passphrases, private keys, or tokens in examples or a
 committed workspace file.
 
@@ -246,7 +246,7 @@ Profiles inherit the top-level connection, then override specified values.
 - Keep destructive watcher and sync deletion disabled until tested.
 - The extension sends no telemetry.
 - Conflict state is private from transfer and bounded as documented in
-  [Recovery](../README.md#recovery).
+  [Recovery](recovery.md).
 
 ## Editor notifications
 

@@ -7,7 +7,7 @@ A code may appear as an operation error, an item status, a capability reason or 
 | Code | What to do |
 |---|---|
 | `workspace_required`, `wrong_workspace`, `workspace_unavailable` | Reopen the requested root in the trusted editor. Discover its current bucket. |
-| `ambiguous_workspace` | More than one root or window fits. Choose an exact bucket or close the duplicate window. |
+| `ambiguous_workspace` | For tools accepting `workspace`, pass the exact bucket from `conflicts_workspaces`. `get_configuration_schema` and `validate_configuration` have no such argument. With different windows, [restart the external client](mcp.md#external-client) with `--workspace` and the absolute folder path, or use that window's built-in client. Close duplicate windows for the same folder. |
 | `editor_required`, `editor_unavailable`, `unavailable` | Start the supported editor and open its intended project. Check registration and trust. |
 | `workspace_untrusted` | Review Workspace Trust yourself. Require both the trust feature and a trusted folder. |
 | `protocol_mismatch`, `exchange_lost` | Restart the editor and MCP registration. A lost exchange cannot resume the preceding session. |
@@ -46,8 +46,20 @@ A code may appear as an operation error, an item status, a capability reason or 
 | `message_too_large`, `edit_too_large` | Reduce the serialized request, scope or edit. Never truncate a command, SQL statement or replacement to force it through. |
 | `secret_input`, `protected_content` | Use editor credential prompts. A protected value cannot be sent in a tool argument or returned as ordinary text. |
 | `operation_failed`, `outcome_unknown`, `verification_required` | Inspect the exact request and current effect. Verify independently before considering new work. |
+| `delivery_interrupted` | Check [Activity History](recovery.md#activity-history) for the recorded database acknowledgement. Verify the affected data in an independent session before marking delivery reviewed. |
 
 ## Files and recovery
+
+Local file items and conflicts can explain a decision in `reason`. A stale conflict can include more than one comma-separated `staleReason`. Refresh the conflict and read both sides at the current revision before making a new decision.
+
+| Reason | Next step |
+|---|---|
+| `remote-changed` | The server version differs from the baseline or captured copy. Compare the latest bytes with your work. |
+| `timestamp-unavailable` | The server supplied no usable modification time. Check the captured content before deciding. |
+| `remote-recreated` | A previously removed name is occupied again. Check the new file before moving or deleting anything. |
+| `baseline-missing` | There is no reliable earlier version for comparison. Establish which file belongs at this path. |
+| `local-changed` | The saved candidate changed during review. Read it again and check its hash. |
+| `remote-missing` | The server file disappeared during review. Check for a move or deletion before deciding whether to create a file. |
 
 | Code | What to do |
 |---|---|
@@ -66,6 +78,7 @@ A code may appear as an operation error, an item status, a capability reason or 
 | `partial_read`, `range_unverified`, `independent_range` | The page is not a verified whole-file snapshot. Do not assemble an editable version from independent ranges. |
 | `page_limit`, `byte_limit`, `file_limit`, `time_limit`, `omitted_entries` | The search stopped at a budget or skipped unsupported entries. Follow the returned cursor when available. |
 | `path_busy`, `parent_missing` | Finish the competing operation or request creation of the necessary parent folders with permission. |
+| `source_changed` | Refresh the source folder. Sync could not establish that the source disappeared, so check both sides before deleting anything. |
 | `private_stage_required`, `safe_commit_unknown`, `safe_commit_unsupported`, `replacement_changed` | Confirm a usable private staging location and review the available method. Keep the existing file. Never fall back after an error. |
 | `attributes_unsupported` | The required mode or ownership could not be preserved. Consult the hosting administrator. |
 | `backup_unavailable`, `backup_verification_failed`, `backup_protected` | Check the correct profile, private folder, space and original digest. Do not release an unresolved copy. |

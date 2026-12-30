@@ -6,8 +6,10 @@ Use Remote when the server holds the published site and you want to open individ
 
 1. Open a trusted folder in the desktop editor. It can be empty. Choose **SFTP: Set Up Project Access** and **New Remote Connection**.
 2. Enter the SSH server, port, account and authentication method. Select the route, the absolute SFTP root and, if known, the matching directory for shell commands. Choose where to keep backups. Review the destination before saving.
-3. Choose **SFTP: Connect Project**. Verify an unfamiliar host fingerprint through a trusted channel. Expand a folder in Remote Explorer and select a text file.
-4. Edit in the ordinary text editor. The status bar shows the connection, profile, publication state, save action and source encoding. Choose **SFTP: Compare with Server** to review your edits. Choose **SFTP: Save to Server** when ready.
+3. Before replacing an existing file, open **SFTP: Project Settings** → **Private Staging Directory**. Enter the absolute SFTP path of an existing directory owned by your account, with permissions `0700`, outside the site and any web root, on the same filesystem as the file. For example, a host might provide `/srv/private/shop-stage` alongside `/srv/www/shop`. Verify the location with the host and choose **Confirm Private Directory**. [If the host cannot provide one](#hosting-limits), keep the draft local while you review the risks.
+4. If you chose **Remote** backups, verify the separate backup directory is private and outside web access. Choose **Project Settings** → **Confirm Server Backup Privacy** → **Confirm Private Backups**. Skip this step for local backups.
+5. Choose **SFTP: Connect Project**. Verify an unfamiliar host fingerprint through a trusted channel. Expand a folder in Remote Explorer and select a text file.
+6. Edit in the ordinary text editor. The status bar shows the connection, profile, publication state, save action and source encoding. Choose **SFTP: Compare with Server** to review your edits. Choose **SFTP: Save to Server** when ready.
 
 Opening a file creates a private working copy outside the workspace. Editor history, Hot Exit, other extensions and AI clients can retain content separately. Use a suitable profile and review which extensions can read your documents. Language support comes from the editor and its installed extensions. Features that require other source files can be limited because Remote does not build a local mirror.
 
@@ -47,6 +49,8 @@ For example, you edit `templates/header.php` while a colleague modifies the same
 
 **Needs verification** can follow an interrupted save. Compare the actual server file before deciding whether another save is necessary. A matching byte sequence can reconcile the working copy. It cannot prove who changed the server. If the file was removed or moved, inspect the directory and backups before choosing another destination. Saving an existing document never silently recreates a missing file.
 
+After a confirmed deletion, rename or move, the extension removes the clean cached copy at the old path. It preserves any edits made during the operation. Check **Unpublished Changes** and the open editor before closing a tab. For a move, open the new path and compare versions before applying those edits.
+
 New typing during a save stays in the editor. Only the submitted revision can become published. An agent cannot replace a dirty editor buffer, a locally saved unpublished version or an unresolved conflict through the file tools. An independent shell session or another computer can still change server files.
 
 ## Source encoding and line endings
@@ -71,4 +75,8 @@ Cache cleanup does not delete server files, backups, native editor history or da
 
 ## Hosting limits
 
-A verified private staging directory and a supported server replacement operation allow safer publication. If the host cannot replace a file safely, review **Project Settings** before deciding whether to allow direct overwrite for this destination. A dropped connection during a direct overwrite can leave a partial or empty live file. A required backup failure or conflict stops the operation. Neither backup nor atomic rename prevents another process from writing after the final check.
+A verified private staging directory and server support for atomic replacement allow the extension to prepare and check new bytes before switching the live file. Neither backup nor atomic rename prevents another process from writing after the final check.
+
+**No suitable staging directory?** Leave the directory unset and save locally. The default **Require Safe Replacement** blocks replacement when safe publication is unavailable. If the owner accepts the risk of downtime, choose **SFTP: Project Settings** → **Direct Overwrite** → **Allow direct overwrite when safe replacement is unavailable**. Check the destination and backup settings, then confirm **Allow Direct Overwrite**. This permission belongs to that destination. Safe replacement still takes priority.
+
+An interruption during a direct overwrite can leave an empty or partial live file. Verify the actual server bytes before another attempt. A conflict, failed required backup, invalid staging permissions or an inconclusive safety check still stops the operation.

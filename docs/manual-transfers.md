@@ -20,7 +20,7 @@ Choose regular files on this computer. Links, network UNC paths, protected setti
 
 ## Replacement and recovery
 
-Safe replacement requires a confirmed private staging directory on the same server filesystem and server support for atomic replacement. Configure it under **Project Settings**. If the server cannot provide safe replacement, review the profile's direct overwrite option. A broken direct overwrite can leave a partial or empty live file. The extension never switches to direct overwrite in response to a failed transfer.
+Safe replacement requires a [private staging directory](remote-editor.md#first-connection) on the same server filesystem and server support for atomic replacement. Configure it under **Project Settings → Private Staging Directory**. If the server cannot provide safe replacement, review the profile's [direct overwrite option](remote-editor.md#hosting-limits). A broken direct overwrite can leave a partial or empty live file. The extension never switches to direct overwrite in response to a failed transfer.
 
 **File permissions.** Safe replacement checks the owner, group and ordinary UNIX permission bits. SFTP v3 does not expose POSIX access control lists (ACLs) to this extension. Replacing a file can remove named ACL entries even when the owner, group and mode stay the same. If your site requires ACLs, verify the hosting policy before publishing and check the resulting ACL on the server. A content backup cannot restore those entries.
 

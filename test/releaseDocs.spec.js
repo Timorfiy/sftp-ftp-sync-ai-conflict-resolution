@@ -246,6 +246,14 @@ describe('first-release documentation surface', () => {
 
   test('resolves every shipped relative link and Markdown anchor', () => {
     const failures = [];
+    // VSCE renames these files. A path has to work with the same spelling
+    // both in a checkout and in a case-sensitive extension directory.
+    const packagedNames = new Map([
+      ['README.md', 'readme.md'], ['CHANGELOG.md', 'changelog.md'], ['LICENSE', 'LICENSE.txt'],
+    ]);
+    const sources = new Set(fs.readFileSync(path.join(root, '.vscodeignore'), 'utf8')
+      .split(/\r?\n/).filter(line => line.startsWith('!')).map(line => line.slice(1)));
+    const shipped = new Set([...sources].map(name => packagedNames.get(name) || name));
     for (const file of markdownFiles) {
       const markdown = fs.readFileSync(file, 'utf8');
       for (const match of markdown.matchAll(/!?\[[^\]]*]\(([^)]+)\)/g)) {
@@ -257,7 +265,8 @@ describe('first-release documentation surface', () => {
         const target = relative
           ? path.resolve(path.dirname(file), relative)
           : file;
-        if (!fs.existsSync(target)) {
+        const relativeTarget = path.relative(root, target).replace(/\\/g, '/');
+        if (!fs.existsSync(target) || (relative && (!sources.has(relativeTarget) || !shipped.has(relativeTarget)))) {
           failures.push(`${path.relative(root, file)} -> ${raw}`);
           continue;
         }
@@ -270,6 +279,16 @@ describe('first-release documentation surface', () => {
       }
     }
     expect(failures).toEqual([]);
+  });
+
+  test('keeps upgrade, attribution and version history available without a working MCP client', () => {
+    const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+    const help = fs.readFileSync(path.join(root, 'docs/project-access.md'), 'utf8');
+    expect(readme).toContain('**SFTP: Project Access Help** → **Upgrade and rollback**');
+    expect(help).toContain('[Upgrade and rollback](upgrade.md)');
+    for (const name of ['docs/upgrade.md', 'changelog.md', 'LICENSE.txt']) {
+      expect(readme).toContain('`' + name + '`');
+    }
   });
 
   test('keeps active support links on this product and removes stale upstream help', () => {

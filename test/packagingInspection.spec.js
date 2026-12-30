@@ -83,6 +83,18 @@ describe('VSIX actionable packaging inspection', () => {
     await expect(inspected).rejects.toThrow('universal');
   });
 
+  test.each([
+    ['[Offline upgrade](https://github.com/example/site/blob/HEAD/docs/upgrade.md)','repository HEAD'],
+    ['[Notes](CHANGELOG.md)','matching case'],
+    ['![Example](assets/missing.png)','matching case'],
+  ])('refuses offline help that would be broken in the installed package %s',async (markdown,message)=>{
+    const entries = new Map(packageContents());
+    entries.set('extension/readme.md',markdown);
+    const fixture = await createVsix(entries);
+    roots.push(fixture.root);
+    await expect(inspectVsix(fixture.filename)).rejects.toThrow(message);
+  });
+
   test('includes the locked MySQL and SSH runtime license notices',()=>{
     const text=require('../scripts/runtime-notices').notices();
     const deps=require('../package.json').dependencies;

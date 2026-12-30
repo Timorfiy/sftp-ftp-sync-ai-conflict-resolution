@@ -9,7 +9,9 @@ const {StdioClientTransport}=require('@modelcontextprotocol/sdk/client/stdio.js'
 const Ajv=require('ajv');
 const {render}=require('../../scripts/mcp-reference');
 const {validateCall}=require('../../src/mcp/tools');
-const {validateConfiguration}=require('../../src/access/configuration');
+const {getConfigurationSchema,validateConfiguration}=require('../../src/access/configuration');
+const {Job}=require('../../src/mcp/operations');
+const {textPage}=require('../../src/remote/text');
 const {textReply}=require('../fixtures/mcpText');
 const manifest=require('../../package.json');
 const guides=require('../../resources/mcp/guides.json');
@@ -60,26 +62,78 @@ describe('T60 installed MCP guide contracts and text-only reader',()=>{
     expect(guide).toEqual(render(tools));
     const pairs=examples(guide);
     const used=new Set();
+    const receipts=new Map();
     const ajv=new Ajv({strict:false,validateFormats:false});
     for(const [index,sample] of pairs.entries()){
       if(!sample.name)continue;
+      const args=sample.arguments,reply=pairs[index+1];
       const actual=tools.find(t=>t.name===sample.name);
       expect(actual).toBeDefined();
-      expect(ajv.validate(actual.inputSchema,sample.arguments)).toBe(true);
-      expect(()=>validateCall(actual.name,sample.arguments)).not.toThrow();
-      expect(typeof pairs[index+1].ok).toBe('boolean');
+      expect(ajv.validate(actual.inputSchema,args)).toBe(true);
+      expect(()=>validateCall(actual.name,args)).not.toThrow();
+      expect(typeof reply.ok).toBe('boolean');
+      expect(used.has(sample.name)).toBe(false);
       used.add(sample.name);
       const topic=await doc({topic:'tool:'+sample.name});
       expect(topic.ok).toBe(true);
-      expect(examples(topic.content)).toEqual([sample,pairs[index+1]]);
+      expect(examples(topic.content)).toEqual([sample,reply]);
       expect(topic.content).toContain('Required in a managed call');
       expect(topic.content).toContain('Optional or conditional');
+      const preview=Object.hasOwn(actual.inputSchema.properties,'dryRun');
+      expect(topic.content.includes('including dryRun')).toBe(preview);
+      const previewArgs={...args,dryRun:true};
+      expect(ajv.validate(actual.inputSchema,previewArgs)).toBe(preview);
+      if(preview)expect(validateCall(sample.name,previewArgs).dryRun).toBe(true);
+      else expect(()=>validateCall(sample.name,previewArgs)).toThrow();
+      if(args.requestId){
+        expect(reply.requestId).toBe(args.requestId);
+        expect(reply.operationId).toEqual(expect.any(String));
+        expect(receipts.has(reply.operationId)).toBe(false);
+        receipts.set(reply.operationId,args.requestId);
+      }
+      if(args.operationId)expect(reply.operationId).toBe(args.operationId);
+    }
+    for(const [index,sample] of pairs.entries()){
+      const id=sample.arguments?.operationId;
+      if(!id)continue;
+      expect(receipts.has(id)).toBe(true);
+      const reply=pairs[index+1];
+      if(sample.name==='ssh_output')expect(reply).not.toHaveProperty('requestId');
+      else expect(reply.requestId).toBe(receipts.get(id));
     }
     expect([...used].sort()).toEqual(tools.map(t=>t.name).sort());
     expect((await doc({topic:'../package.json'})).error.code).toBe('topic_not_found');
     expect((await doc({topic:'tool:missing'})).error.code).toBe('topic_not_found');
     expect((await doc({topic:'local',cursor:'not-a-cursor'})).error.code).toBe('cursor_expired');
   },35000);
+
+  test('sample replies match the documentation, configuration and byte-page handlers',async()=>{
+    const pairs=examples(await fs.readFile(path.join(root,'docs/mcp-tools.md'),'utf8'));
+    const samples=Object.fromEntries(pairs.flatMap((pair,i)=>pair.name?[[pair.name,{args:pair.arguments,reply:pairs[i+1]}]]:[]));
+    const help=samples.get_documentation;
+    expect(await doc(help.args)).toMatchObject(help.reply);
+    const schema=samples.get_configuration_schema;
+    expect({ok:true,...getConfigurationSchema(schema.args.section,schema.args.protocol)}).toMatchObject(schema.reply);
+    const config=samples.validate_configuration;
+    expect({ok:true,...validateConfiguration(config.args.configuration,config.args.profile)}).toMatchObject(config.reply);
+    const {args,reply}=samples.remote_read;
+    const source=Buffer.from(samples.remote_write.args.content);
+    expect(reply.result).toEqual({...textPage(source,'utf-8',args.offset,args.maxBytes),offset:args.offset,
+      revision:samples.remote_write.reply.result.revision});
+    expect(samples.conflicts_wait.args.expectedRevision).toBe(samples.conflicts_resolve.reply.revision);
+    expect(samples.db_query.args.transactionId).toBe(samples.db_transaction.reply.result.transactionId);
+    expect(samples.db_query.reply.result).toMatchObject(samples.db_wait.reply.result);
+
+    // Exercise the real page encoder with synthetic output. No SSH login or command.
+    const signal=new AbortController().signal;
+    const project={aiSignal:signal,guard:()=>()=>{},traceTarget:()=>({}),sessionId:samples.ssh_exec.args.sessionId};
+    const job=new Job(project,'ssh_exec',{owner:'guide',signal,check(){}},{release(){}},samples.ssh_exec.args);
+    try {
+      job.output('No syntax errors detected in index.php\n','',false);
+      const page=samples.ssh_output;
+      expect(job.outputPage(page.args)).toEqual({...page.reply,operationId:job.operationId});
+    } finally { job.expire(); }
+  });
 
   test('topic pages reconstruct every supplied guide verbatim and use byte-safe offsets',async()=>{
     for(const [topic,[,file,...related]] of Object.entries(guides)){

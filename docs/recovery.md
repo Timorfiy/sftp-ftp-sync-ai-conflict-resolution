@@ -4,6 +4,8 @@ If a change might have reached the server, first stop competing work. Keep draft
 
 Silent network failures can take time to detect. Setting `keepalive` to `0` stops periodic checks. A stalled SFTP request can then wait for the operating system to report a broken connection. For FTP, an explicit `ftpKeepAliveInterval` takes precedence. If work stalls, use **Disconnect Project** or **Emergency Disconnect**. Verify any change already sent before starting another operation.
 
+With Local FTP and a separate SSH connection, losing FTP leaves the independent SSH service available. Losing SSH closes its terminals, tunnels and database sessions while the FTP service can stay connected. Check each service in **SFTP: Project Access** and reconnect only the missing one. SFTP and SSH on a shared transport can go offline together.
+
 ## Activity History
 
 Open **SFTP: Open Activity**. Select **SFTP: Activity History** and the affected connection. Search by time, operation ID or request ID. Inspect the recorded profile and environment, even if the current selection has changed. Expand the date and operation for the per-item result. A multi-connection invocation can have separate parts sharing one batch ID. To stop one live AI job, select it in Activity History and choose **Request Cancellation** → **Stop Operation**. Check the final outcome, especially if a command or database statement was already sent.
@@ -18,7 +20,15 @@ Open **SFTP: Open Activity**. Select **SFTP: Activity History** and the affected
 
 History retains the most recent **100 completed groups per connection**, shared by its profiles. Unresolved changes, pending work and conflicts are kept separately from that limit. Waits, page reads and refreshes do not create a group per poll. **SFTP: Clear Completed** removes the selected connection's completed activity from disk and the current list. It keeps drafts, backups, unresolved verification and live duplicate protection. It does not erase the editor's logs, local history or AI conversations.
 
-After a crash, reopen the same folder and editor profile. Look for each request ID in Activity History. Use **Set Profile** for the recorded destination and sign in explicitly where required. Verify each affected path, both names of a move, the independently observable outcome of a command or the rows and schema a SQL operation could have changed. The agent cannot recover a previous client's output, active transaction or consent. Mark verification reviewed only after investigating. This acknowledges your review without converting an unknown result into success. Keep the label unknown if no independent check exists.
+After a crash, reopen the same folder and editor profile. Look for each request ID in Activity History. Use **Set Profile** for the recorded destination and sign in explicitly where required. Verify each affected path, both names of a move, the independently observable outcome of a command or the rows and schema a SQL operation could have changed. The agent cannot recover a previous client's output, active transaction or consent.
+
+These records survive **Clear Completed** and the 100-group limit until you explicitly review them.
+
+- **Interrupted batch** can include confirmed items alongside unfinished ones. Inspect each item and verify the remaining work before starting another batch.
+- **Review delivery** can appear even after the database confirms COMMIT. The recorded commit stands. Verify the affected rows in a separate session and never repeat the COMMIT.
+- **Check prior changes** can appear when a transaction boundary is uncertain even if the latest statement has a known result. Check the earlier transaction separately. A rollback of a later transaction cannot undo an earlier commit.
+
+Only after investigating, select the operation in **Activity History** → **Mark Verification Reviewed** → **Mark Reviewed**. This acknowledges your review without converting an unknown result into success. Leave unresolved work pending if no independent check exists.
 
 ## Backups
 
@@ -39,8 +49,9 @@ The limit applies to a single file history at the selected destination. A curren
 1. Select the connection and original profile. Connect explicitly where required. Select the file in Remote Explorer and refresh Backups. For a deleted file choose **SFTP: Find Deleted Files in Backups**.
 2. Confirm the original path, history, size, date and digest. An acknowledged move follows its history. Deleting and recreating a name starts a new history. A matching filename in another profile or an unassigned old archive is insufficient.
 3. Open a text version for comparison. For binary data keep the original bytes intact. Preserve any outstanding editor changes. Verify whether the server file has been recreated. Do not replace an unexpected occupant.
-4. Use **SFTP: Restore Backup**. Review the destination. Preserve the selected copy and make sure any required copy of the current file can be created. With a two-version limit, verify that the version being restored and the version it replaces are available as required. Check the result independently. Stop on failure or loss of acknowledgement.
-5. Use **SFTP: Delete Backup** only for an unneeded version. An unresolved replacement may still need a protected copy. Verify the operation in Activity before releasing protection.
+4. Use **SFTP: Restore Backup**. Review the destination and make sure any required copy of the current file can be created. Check the result independently. Stop on failure or loss of acknowledgement.
+5. If the restore outcome is uncertain, the selected version and its rollback copy, when created, stay protected until verification. For example, when restoring B over C, compare the live file with both B and C before marking the operation reviewed. Return to the original profile and reconnect for server backups. After review the version limit applies again, so keep any copies you still need before releasing protection.
+6. Use **SFTP: Delete Backup** only for an unneeded version.
 
 ## Remote drafts and cache
 

@@ -77,6 +77,7 @@ describe('release bundle automation', () => {
     expect(path.basename(packaged.outputPath)).toBe('dynamic-name-1.2.3.vsix');
     expect(calls).toHaveLength(1);
     expect(calls[0].args).toContain('package');
+    expect(calls[0].args).toContain('--no-rewrite-relative-links');
   });
 
   test.each(['0.1.0', 'v1', 'v01.2.3', 'v1.2.3.4', 'release-v1.2.3'])(

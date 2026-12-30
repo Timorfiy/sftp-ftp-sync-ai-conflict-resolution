@@ -62,6 +62,7 @@ function inspectVsix(vsixPath, manifest = require('../package.json')) {
       const names = new Set();
       let bytes = 0;
       const pngDimensions = new Map();
+      const guideTargets = new Set();
       const violations = [];
       let iconPath;
       let settled = false;
@@ -118,6 +119,19 @@ function inspectVsix(vsixPath, manifest = require('../package.json')) {
               return;
             }
             const text = contents.toString('utf8');
+            if (name.endsWith('.md')) {
+              const markdown = text.replace(/^`{3}[^\n]*\n[\s\S]*?^`{3}.*$/gm, '');
+              const links = /(?:\[[^\]\n]*\]\(|<img\s+src=")([^"\s)]*)/g;
+              for (const match of markdown.matchAll(links)) {
+                const target = match[1].split('#')[0];
+                if (!target) continue;
+                if (/^https?:\/\/[^/]+\/.*\/(?:blob|raw)\/HEAD\//i.test(target)) {
+                  violations.push('Offline guide points to repository HEAD in ' + name);
+                }
+                if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
+                guideTargets.add(path.posix.join(path.posix.dirname(name),target));
+              }
+            }
             if (name === 'extension/package.json') {
               try {
                 const packagedManifest = JSON.parse(text);
@@ -157,6 +171,9 @@ function inspectVsix(vsixPath, manifest = require('../package.json')) {
         }
         settled = true;
         for (const name of requiredPaths) if (!entrySizes.has(name)) violations.push('missing required file: ' + name);
+        for (const name of guideTargets) {
+          if (!entrySizes.has(name)) violations.push('Missing offline document or image with matching case: ' + name);
+        }
         if (!iconPath || !/^extension\/resources\/[a-z\d_-]+\.png$/i.test(iconPath) || !entrySizes.has(iconPath)) {
           violations.push('Missing or invalid extension icon.');
         }

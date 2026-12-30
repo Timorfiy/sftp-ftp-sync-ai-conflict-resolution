@@ -5,7 +5,7 @@ Use Local when you have a project on disk and want the editor or an agent to pub
 ## Start with one site
 
 1. Open a trusted project folder in desktop VS Code or Cursor. Review its existing `.vscode/sftp.json` without exposing credentials. If there is no configuration, choose **SFTP: Config** or **SFTP: Set Up Project Access** → **New Local Connection**. Choose an [ignore template](ignore-templates.md). Do not replace a working file with an example.
-2. Choose a DEV profile. Replace `dev.example.com`, `site-user` and `/srv/www/demo` in this example with your test host, account and server folder. Keep the private key, password and host confirmation with the owner. See [field definitions and path rules](connection-settings.md).
+2. Replace `dev.example.com`, `site-user` and `/srv/www/demo` in this example with your test host, account and server folder. This connection has only **Base**. If your existing configuration defines a DEV profile, choose it with **SFTP: Set Profile** and check its actual destination. Keep the private key, password and host confirmation with the owner. See [field definitions and path rules](connection-settings.md).
 
 ```json
 {
@@ -24,10 +24,11 @@ Use Local when you have a project on disk and want the editor or an agent to pub
 }
 ```
 
-3. Ask the agent to validate the **non-secret** object with `validate_configuration`, including the intended profile when applicable. Read both `errors` and `warnings`, even if `valid` is true. `unchecked` identifies facts requiring a real host or an editor decision. Validation neither writes files nor signs in.
-4. Choose **SFTP: Test Connection**, check the fingerprint independently and sign in with **SFTP: Connect Project**. Set **Project Settings → Environment** to DEV. Choose **Connection Mode**. Automatic allows approved file events to connect. Manual discards offline events. A connection does not replay skipped work.
-5. Under **SFTP: Manage AI Permissions** choose Manual and **Read and Edit** on the needed directories. Choose **SFTP: Grant AI Access**. For unattended work you can explicitly select On Connect. Use **Read, Edit, Rename, Move and Delete** only for tasks that need those actions. Independently allow a verified PHP check in [SSH Actions](ssh.md) or grant an appropriate database policy in [Database Connections](mysql.md).
-6. Confirm the editor agent has access to the saved Local files and the [MCP tools](mcp.md). A separate client also requires the owner's User setting. Ask the agent to discover the exact folder and live profile before submitting anything.
+3. Ask the agent to validate the **non-secret** object with `validate_configuration`. Omit `profile` for Base. Read both `errors` and `warnings`, even if `valid` is true. `unchecked` identifies facts requiring a real host or an editor decision. Validation neither writes files nor signs in. Review and save the configuration in the editor.
+4. Open **SFTP: Project Access**. Check the effective host, account and folder, then choose **Confirm Destination** if offered. For this test site choose **SFTP: Project Settings** → **Environment** → **DEV**. This labels the selected destination without creating a profile or changing hosts. Reopen **Project Settings** → **Connection Mode** and choose **Manual** to require sign-in. **Automatic** allows approved file events to connect. Manual discards offline events. Skipped work never replays.
+5. Choose **SFTP: Test Connection**, verify the fingerprint independently and sign in with **SFTP: Connect Project**. Switching from Automatic to Manual closes the session. If you changed the mode after signing in, connect again before granting access.
+6. Under **SFTP: Manage AI Permissions** choose **Manual** and **Read and Edit** on the needed directories. Choose **SFTP: Grant AI Access**. For unattended work you can explicitly select **On Connect**. Use **Read, Edit, Rename, Move and Delete** only for tasks that need those actions. Independently allow a verified PHP check in [SSH Actions](ssh.md) or grant an appropriate database policy in [Database Connections](mysql.md).
+7. Confirm the editor agent has access to the saved Local files and the [MCP tools](mcp.md). A separate client also requires the owner's User setting. Ask the agent to discover the exact folder and live profile before submitting anything.
 
 ## Publish an explicit list
 

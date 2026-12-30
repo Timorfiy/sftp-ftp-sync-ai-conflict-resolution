@@ -12,7 +12,7 @@ MCP is the tool connection between your agent and the editor. The extension hand
 
 External access is off by default. In the intended editor profile set **User** setting `sftp.externalMcp.enable` to `true`. Workspace settings cannot opt you in. The running extension advertises its private local exchange. A descriptor contains no key, file contents or project credentials. Do not copy the registry or any private state to a project, another account or a client profile.
 
-For an external stdio client, use a supported local Node.js runtime and the **installed** launcher. Replace the three paths with absolute paths on your computer. The launcher path points into the installed extension. In your editor's user data directory locate `User/globalStorage/timorfiy.sftp-sync-ai/external-mcp` for the selected profile. Supply it explicitly when using VS Code, a portable installation or a nondefault profile.
+For an external stdio client, use a local Node.js runtime and the **installed** launcher. The primary runtime tested was Node.js **24.14.1**. The checks also covered **22.0.0** and, for historical compatibility, **20.0.0**. Replace the three paths with absolute paths on your computer. The launcher path points into the installed extension. In your editor's user data directory locate `User/globalStorage/timorfiy.sftp-sync-ai/external-mcp` for the selected profile. Supply it explicitly when using VS Code, a portable installation or a nondefault profile.
 
 ```json
 {
@@ -32,6 +32,8 @@ For an external stdio client, use a supported local Node.js runtime and the **in
 ```
 
 Use forward slashes or escaped backslashes on Windows. The external client's own configuration format may differ. The exact executable arguments are the same. Keep a client configuration outside the site. If you have the launcher from a previous installation, replace it with the matching version or use the installed path above. For default Cursor installations the launcher can also locate the extension from a private copy. Omit `--workspace` only if the client should discover every opted-in root in the chosen registry.
+
+**Two different editor windows open?** `get_configuration_schema` and `validate_configuration` take no `workspace` argument. If either returns `ambiguous_workspace`, restart the external client with `--workspace` followed by the absolute project folder as shown above, or use the built-in client in the intended window. A bucket works only on tools that accept `workspace`. If two windows advertise the same folder, close the duplicate or use the intended built-in client.
 
 Disable the User setting to withdraw external access immediately. This leaves built-in access subject to the project policy. Protection uses a local user-specific IPC endpoint, a private key separate from discovery and proof of possession in both directions. Other programs running as your OS account may be able to read your files or automate the editor. Treat them as part of your trust boundary. Do not run untrusted clients under that account.
 
@@ -60,7 +62,9 @@ All clients have the same project rights. Operations, confirmations, transaction
 | `completed` | Verify `ok` and the subject result. Check file counts, row counts, revisions or exit code. |
 | `unknown`, `partial` or interrupted delivery | Check every effect independently. Keep drafts and backups. Verify both names after a move. Never replay a mutation on inference. |
 
-New wait values are 1–60 seconds, default 30. This limits a single wait inside the extension. Client startup, transport and editor processing add to the time measured by the caller. Leave room for the client's own timeout. Stopping a client wait can lose a reply while the original work continues. An owner approval expires after five minutes. Confirmed access itself has no countdown. Command and SQL execution default to 120 seconds. Finished results last at most ten minutes, subject to access and memory limits. The window retains up to 256 operation results and 32 MiB of payloads. At most 64 jobs are pending and at most two command or database jobs run per connection. Duplicate protection admits up to 4,096 request receipts before an access refresh is needed. Text snapshots use a separate 32 MiB budget. Directory, search and database continuations share up to 128 live cursors.
+Waits default to 30 seconds. `files_wait`, `uploads_wait`, `ssh_wait` and `db_wait` accept 1–60 seconds. `conflicts_wait` accepts 1–120 seconds. This limits a single wait inside the extension. Client startup, transport and editor processing add to the time measured by the caller. Leave room for the client's own timeout. Stopping a client wait can lose a reply while the original work continues.
+
+An owner approval expires after five minutes. Confirmed access itself has no countdown. Command and SQL execution default to 120 seconds. Finished results last at most ten minutes, subject to access and memory limits. The window retains up to 256 operation results and 32 MiB of payloads. At most 64 jobs are pending and at most two command or database jobs run per connection. Duplicate protection admits up to 4,096 request receipts before an access refresh is needed. Text snapshots use a separate 32 MiB budget. Directory, search and database continuations share up to 128 live cursors.
 
 ## Read the result
 

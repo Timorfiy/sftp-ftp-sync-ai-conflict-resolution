@@ -26,8 +26,8 @@ The following settings belong to a connection, profile and verified destination.
 
 | Field | Type and initial value | Owner action and effect |
 |---|---|---|
-| `environment` | `unknown`, `DEV` or `PROD` | Choose in setup. On PROD or unknown, review each Remote change unless you explicitly select otherwise. |
-| `connectionMode` | Local `automatic`, Remote `manual` only | Choose in setup. Manual requires a user connection before any remote work. Automatic permits ordinary Local file events to connect. |
+| `environment` | `unknown`, `DEV` or `PROD` | Choose **Project Settings → Environment** for the selected profile. On PROD or unknown, review each Remote change unless you explicitly select otherwise. |
+| `connectionMode` | Local `automatic`, Remote `manual` only | Choose **Project Settings → Connection Mode** for Local. Changing modes closes the session. Manual requires sign-in. Automatic permits ordinary Local file events to connect. |
 | `automationConfirmed` | Boolean, unset until needed | Confirm the destination when old shared profiles could send files elsewhere. Skipped events do not replay. |
 | `aiAccess` | `disabled`, `manual` or `onConnect`. Unset until chosen. Manual is suggested. | Manage AI Permissions. Manual requires Grant AI Access in each live session. On Connect does not override an explicit revocation. |
 | `revoked` | Boolean, initially false | Revoke AI Access ends all AI access to this profile, including output. Grant access again or reconnect explicitly to clear the revocation. |
@@ -37,9 +37,9 @@ The following settings belong to a connection, profile and verified destination.
 | `autoServices` | Boolean, false | Explicitly allow Automatic with On Connect to start approved SSH or database work on a known host. Unknown keys and interactive authentication still need a person. |
 | `workingDirectory` | Absolute shell directory, initially the configured SSH directory or file root | Confirm the mapping for file checks. A file hash alone cannot identify a site. |
 | `directoryConfirmed` | Boolean, false | Confirm that the file root maps to the shell directory. Changes require a new confirmation. |
-| `privateDirectory` | Optional absolute SFTP directory outside the site | Confirm a nonpublic staging location. Permission, link and filesystem checks still apply. |
-| `privateBackupConfirmed` | Boolean, false | Confirm that the specified server backup destination is private. A required copy cannot silently change location. |
-| `directOverwrite` | Boolean, false | Remote advanced save settings. Permit direct overwrite only when safe replacement is known to be unavailable. An interruption can leave an empty or partial live file. |
+| `privateDirectory` | Optional absolute SFTP directory outside the site | In **Project Settings → Private Staging Directory**, confirm an existing private directory with mode `0700` on the target filesystem. See [Remote setup](remote-editor.md#first-connection). |
+| `privateBackupConfirmed` | Boolean, false | Use **Project Settings → Confirm Server Backup Privacy** for a verified private server backup destination. A required copy cannot silently change location. |
+| `directOverwrite` | Boolean, false | **Project Settings → Direct Overwrite** in Remote. Permit direct overwrite only when safe replacement is known to be unavailable. An interruption can leave an empty or partial live file. |
 | `actions` | Named actions, initially none approved | Manage SSH Actions. Changes to program, arguments, script, environment or directory invalidate approval. |
 | `databases` | Array, empty | Manage Database Connections. Each alias has a generated ID, server-side host, TCP port (3306), user, schema, TLS settings and an independent policy. Policies are Disabled (default), Read Only, Ask Every Time and Full Access. |
 | `tunnels` | Array of saved descriptions, empty | Start SSH Tunnel. Select loopback address, local port (0 selects a free port), remote host and port. Starting is always manual. Stopping closes connected clients. |

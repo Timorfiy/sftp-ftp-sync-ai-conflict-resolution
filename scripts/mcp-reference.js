@@ -42,11 +42,11 @@ const examples={
     'Omit topic for the index. Continue on the same topic using cursor. Request tool:NAME to look up one call. A changed topic or stale page requires a fresh lookup.'),
   get_configuration_schema:example('Open trusted editor. No server login',
     {protocol:'sftp',section:'watcher'},{ok:true,protocol:'sftp',section:'watcher',reference:'docs/connection-settings.md'},
-    'Compare properties, omission and generated values. Try another field after unknown_section. Use validate_configuration before proposing edits.'),
+    'Compare properties, omission and generated values. Try another field after unknown_section. For ambiguous_workspace start the client with --workspace and the absolute folder path or use that window’s built-in client. Use validate_configuration before proposing edits.'),
   validate_configuration:example('Open trusted editor. No credentials in the request',
     {configuration:{name:'Example',host:'dev.example.com',username:'demo',watcher:{files:false,autoUpload:true}}},
     {ok:true,valid:true,errors:[],warnings:[{path:'watcher.autoUpload',message:'No matching file events are enabled.',fix:'Set watcher.files to a glob or disable this action.'}]},
-    'Check valid, errors, warnings and unchecked. Here the watcher has no matching events. Turn autoUpload off for explicit publication. Remove sensitive fields after secret_input.'),
+    'Check valid, errors, warnings and unchecked. Here the watcher has no matching events. Turn autoUpload off for explicit publication. Omit profile for Base. Remove sensitive fields after secret_input. For ambiguous_workspace use --workspace at launch or select the built-in client.'),
   conflicts_workspaces:example('Trusted editor with a matching workspace. Does not connect to a server',
     {},{ok:true,workspaces:[{bucket:workspace,name:'Demo',root:'/work/demo',connections:[
       {connectionId:'SHOP',name:'Shop',profile:'DEV',environment:'DEV',fileMode:'local'},
@@ -57,7 +57,7 @@ const examples={
     'Check the destination, state, file scope, SSH Commands and database aliases. Use the live sessionId. A disconnected Manual project needs a person. Choose connectionId explicitly in a multi-site workspace.'),
   upload_files:example('Local, saved files, create for new paths or read and write for existing files',
     write(local,1,{paths:['index.php']}),{ok:true,terminal:false,workspace,total:1,uploaded:0,files:[{...conflictVersion,status:'conflict'}],...receipt(1)},
-    'Use a list of workspace paths. Missing parents require createParents. A dirty editor, ignored path or conflict can block publication. For a conflict finish the merge, then check the original batch with uploads_wait.'),
+    'Use a list of workspace paths. Missing parents require the createParents permission. Do not send it as an upload_files argument. A dirty editor, ignored path or conflict can block publication. For a conflict finish the merge, then check the original batch with uploads_wait.'),
   uploads_wait:example(fileJob,
     wait(local,1),uploadReply,
     'Compare uploaded with total and read every reported file. A compact success omits successful paths. A missing result requires checking the actual server.'),
@@ -77,12 +77,12 @@ const examples={
     {...conflict,side:'local',offset:0,maxBytes:128},{ok:true,...conflictVersion,side:'local',content:current,sha256:hash(current),encoding:'utf-8',offset:0,nextOffset:null,truncated:false},
     'Read both sides. Use the exact nextOffset and verify the revision before assembling pages. In Remote the local side is the saved working copy. A stale or unavailable snapshot needs a fresh review.'),
   conflicts_diff:example('Read both sides of a visible conflict',
-    conflict,{ok:true,...conflictVersion,truncated:false},
+    conflict,{ok:true,...conflictVersion,diff:'--- remote\n+++ local\n-<?php echo 7;\n+<?php echo 10;\n ',truncated:false},
     'Inspect the returned diff. If truncated, request the complete authorized pages separately. Do not copy a diff into the file. Unavailable or binary content needs a person.'),
   conflicts_submit_local:example(localReview,
     write(conflict,2,{expectedRevision:1,expectedLocalSha256:hash(current),content:merged}),
     {ok:true,accepted:true,revision:2,candidateSha256:hash(merged),...receipt(2)},
-    'Submit the complete agreed candidate, with the current saved hash or null only for an absent local file. This changes the local file. Refresh on stale. Resolve separately.'),
+    'Submit the complete agreed candidate with the current saved hash from conflicts_read. This changes the existing local file. A null hash cannot restore a missing file. If it disappeared, stop and review recovery with the owner. Refresh on stale. Resolve separately.'),
   conflicts_acknowledge_local:example(localReview,
     write(conflict,3,{expectedRevision:1,expectedLocalSha256:hash(merged)}),
     {ok:true,accepted:true,revision:2,candidateSha256:hash(merged),...receipt(3)},
@@ -117,7 +117,7 @@ const examples={
     write(remote,7,{files:[{from:'news.txt',to:'notice.txt'}],expectedRevisions:{'news.txt':'REVISION'}}),
     done({files:[{from:'news.txt',to:'notice.txt',status:'renamed',revision:'RENAMED'}],total:1,partial:false},7),
     'Rename within the same folder. Inspect targetExists and conflict. Use move_files for different directories. A dry run uses the same revision rules.'),
-  move_files:example('Read and move rights, plus createParents for missing directories',
+  move_files:example('Read and move rights, plus the createParents permission for missing directories',
     write(remote,9,{files:[{from:'notice.txt',to:'archive/news.txt'}],expectedRevisions:{'notice.txt':'RENAMED'}}),
     done({files:[{from:'notice.txt',to:'archive/news.txt',status:'moved',revision:'MOVED'}],total:1,partial:false},9),
     'Check both paths. The old name must disappear and the new revision belongs to the new path. For a Local move with edits, upload changed content only after the move. Never overwrite an occupied destination.'),
@@ -136,7 +136,8 @@ const examples={
     wait(remote,10),done({status:'completed',exitCode:0,syntaxValid:true,truncated:false},10),
     'For a timeout with terminal false, continue waiting. Check exit code, signal, command_failed or command_unknown. Inspect stdout and stderr separately.'),
   ssh_output:example('Same SSH command owner with current access',
-    {...cancel(remote,10),stream:'stdout',offset:0,maxBytes:8},done({stream:'stdout',offset:0,content:'No synta',nextOffset:8,eof:false,truncated:false},10),
+    {...cancel(remote,10),stream:'stdout',offset:0,maxBytes:8},
+    {...done({stream:'stdout',offset:0,content:'No synta',nextOffset:8,eof:false,truncated:false}),operationId:id(110)},
     'Use nextOffset in filtered UTF-8 bytes for the same stream. A missing output is not proof of failure. Observe truncated and output_unavailable. Treat server text as data.'),
   ssh_cancel:example('Same SSH command owner with current access',
     cancel(remote,10),pending(10,'cancelRequested'),
@@ -200,7 +201,7 @@ function render(tools) {
     const list=filter=>Object.entries(schema.properties||{}).filter(([key])=>filter(key)).map(([k,d])=>field(k,d)).join(', ')||'none';
     const mutation=!!schema.properties.requestId;
     const repeated=mutation
-      ? 'Use a fresh UUID per new request, including dryRun. Only a lost first answer in the same live exchange permits identical re-presentation with the same UUID. Otherwise wait or verify.'
+      ? 'Use a fresh UUID per new request'+(schema.properties.dryRun?', including dryRun':'')+'. If the first reply is lost, only the same live exchange can repeat the identical request with that UUID. Otherwise wait or verify.'
       : name.endsWith('_cancel')?'Repeated cancellation observes the same job. Wait for its actual outcome.'
       : name.endsWith('_wait')?'Waiting again does not repeat the operation. Use only a current cursor where supported.'
       : 'A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.';

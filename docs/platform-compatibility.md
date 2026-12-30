@@ -22,7 +22,9 @@ Linux/macOS. Editor UI, credential storage, and editor MCP integration remain
 unverified in those environments.
 
 Linux ARM64, other distributions, browser editors, Remote SSH, WSL and Dev
-Containers are outside this compatibility stage. Read the [upgrade notes](upgrade.md) before resuming automation. FTPS remains experimental. The built-in MCP server uses the editor's runtime. An external Node launcher requires a compatible local Node.js installation. SSH and MySQL run in the desktop extension host. Nothing needs to be installed in the site's application directories.
+Containers are outside this compatibility stage. Read the [upgrade notes](upgrade.md) before resuming automation. FTPS remains experimental. SSH and MySQL run in the desktop extension host. Nothing needs to be installed in the site's application directories.
+
+The built-in MCP server uses the editor's runtime. The [external stdio launcher](mcp.md#external-client) requires a local Node.js installation. Tests used **24.14.1** as the primary runtime, **22.0.0** for additional coverage and **20.0.0** for historical compatibility.
 
 Local paths keep the local OS syntax; server paths use POSIX syntax. Linux paths
 are case-sensitive. macOS path matching uses read-only filesystem detection,

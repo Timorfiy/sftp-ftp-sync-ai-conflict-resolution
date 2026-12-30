@@ -317,7 +317,7 @@ Remote file lifecycle: rename, move, and delete on the server without leaving th
 
 ## 2.0.5 - 2026-06-10
 * **Fix:** Extension failed to activate when installed from a packaged `.vsix` ("command 'sftp.config' not found", config not detected). `ssh2` was marked as a webpack external but `node_modules` is not shipped in the package, so `require("ssh2")` threw during activation. `ssh2` is now bundled into `dist/extension.js`; only its optional native acceleration addons (`cpu-features`, `sshcrypto.node`) remain external and fall back to pure JS.
-* **Docs:** Document [Secure password storage](README.md#secure-password-storage) — passwords and key passphrases can be stored in the OS keychain via VS Code Secret Storage instead of plaintext in `sftp.json` (set `"password": null`). Use `SFTP: Delete Saved Password` to manage saved credentials.
+* **Docs:** Document [Secure password storage](docs/connection-settings.md#settings-that-need-attention) — passwords and key passphrases can be stored in the OS keychain via VS Code Secret Storage instead of plaintext in `sftp.json` (set `"password": null`). Use `SFTP: Delete Saved Password` to manage saved credentials.
 
 ## 1.16.3 - 2023-06-16
 * [#356] New Feature : Upload to all profiles (Pull request [#313](https://github.com/philipdaoud/sftp-neo/pull/313) from @wewawa vscode-sftp:create_multi_command).

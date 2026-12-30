@@ -94,7 +94,9 @@ async function packageVsix({
 
   const result = runner(
     process.execPath,
-    [vsceCli, 'package', '--out', outputPath],
+    // Keep the installed help and screenshots on this exact release, even
+    // offline. VSCE otherwise rewrites local links to the repository HEAD.
+    [vsceCli, 'package', '--no-rewrite-relative-links', '--out', outputPath],
     { cwd: root, stdio: 'inherit' }
   );
   if (result.error) {
