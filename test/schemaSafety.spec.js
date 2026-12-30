@@ -40,7 +40,7 @@ describe('safe setup schema and onboarding', () => {
     expect(manifest.contributes.menus['view/item/context']).toContainEqual(
       expect.objectContaining({
         command,
-        when: 'view == remoteExplorer && (viewItem == root || viewItem == managedRoot)',
+        when: 'view == remoteExplorer && viewItem =~ /^(root|managedRoot):/',
       })
     );
   });

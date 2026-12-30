@@ -412,22 +412,34 @@ export class Project implements ServiceAccess {
     });
   }
   async grant() {
-    this.assertLive(this.generation);
+    const generation = this.generation;
+    this.assertLive(generation);
     if (!this.connected || !this.policy.aiAccess || this.policy.aiAccess === 'disabled') {
       throw codeError('grant_required', 'Select an access policy and connect the project first.');
     }
     this.newAccess();
+    const session = this.accessId;
+    const policy = this.policy;
     this.policy.revoked = false;
     await this.folder.save();
+    this.assertLive(generation);
+    if (this.accessId !== session || this.policy !== policy || !this.connected) {
+      throw codeError('session_revoked', 'The session changed. Check the destination before granting access again.');
+    }
     this.granted = true;
     this.changed();
   }
   async revoke() {
     this.cancelSwitch();
-    this.policy.revoked = true;
+    // Invalidate pending editors of the old policy as well as running jobs.
+    this.setPolicy({ ...this.policy, revoked: true });
     this.newAccess();
     this.changed('revoked');
     await this.folder.save();
+  }
+  private setPolicy(next: Policy) {
+    this.saved.targets[this.currentKey] = next;
+    this.policies.set(this.currentKey, next);
   }
   async changePolicy(next: Policy) {
     requireTrust();
@@ -435,10 +447,12 @@ export class Project implements ServiceAccess {
       throw codeError('target_required','Choose and confirm the current profile first.');
     }
     const prior = this.policy;
+    // Only a new explicit sign-in or a grant may lift a previous revocation.
+    if (prior.revoked !== next.revoked) next = { ...next, revoked: prior.revoked };
     const modeChanged = prior.connectionMode !== next.connectionMode;
     if (this.isRemote && next.connectionMode !== 'manual') throw codeError('manual_required', 'Remote requires a manual connection.');
     if (modeChanged) this.endGeneration('closed');
-    else if (prior.aiAccess !== next.aiAccess || prior.revoked !== next.revoked || prior.environment !== next.environment) this.newAccess();
+    else if (prior.aiAccess !== next.aiAccess || prior.environment !== next.environment) this.newAccess();
     else {
       const changed = (...keys: (keyof Policy)[]) => keys.some(key => JSON.stringify(prior[key]) !== JSON.stringify(next[key]));
       if (changed('files','askChanges','directOverwrite','privateDirectory','privateBackupConfirmed','privateBackupFolder')) {
@@ -452,8 +466,7 @@ export class Project implements ServiceAccess {
         if (JSON.stringify(db) !== JSON.stringify(replacement) || changed('autoServices')) this.stopService('db:' + db.databaseId);
       }
     }
-    this.saved.targets[this.currentKey] = next;
-    this.policies.set(this.currentKey, next);
+    this.setPolicy(next);
     await this.folder.save();
     this.changed('revoked');
   }
@@ -539,19 +552,32 @@ export class Project implements ServiceAccess {
       if (currentTrace() || !/^(?:upload|sync|removeRemote|rename|move|create|download|restore)/.test(action)) return fn();
       const target = { ...this.traceTarget(), targetId:config.targetId!, profile:config.targetProfile ?? null,
         environment:this.policies.get(config.targetId!)!.environment };
-      const trace = new Trace(this.journal, target, source, action, check);
-      trace.entry.batchId = currentActivity()?.batchId;
+      // One editor selection may fan out across files, profiles and services.
+      // Reuse a durable record within one destination. Its owner finishes it
+      // after all selected files settle, including rejected items.
+      const invocation = currentActivity();
+      const parts = !this.isRemote && invocation?.parts;
+      const key = target.targetId + ':' + this.generation + ':' + action;
+      const part = (parts && parts.get(key)) || {
+        trace:new Trace(this.journal, target, source, action, check), outcome:'completed' as const,
+      };
+      if (parts) parts.set(key, part);
+      const trace = part.trace;
+      trace.entry.batchId = invocation?.batchId;
       return withTrace(trace, async () => {
         try {
-          if (action.startsWith('download')) await trace.start();
+          if (parts && (action==='upload file' || action==='download file')) await trace.plan([{path:file}]);
+          else if (action.startsWith('download')) await trace.start();
           const result = await fn();
           if (action.startsWith('download')) await trace.mark(file, 'confirmed');
-          await trace.finish('completed');
+          if (!parts) await trace.finish('completed');
           return result;
         } catch (error) {
           const stopped = scope.signal.reason === 'closed' &&
             trace.entry.items.every(item => ['not_sent', 'refused', 'skipped'].includes(item.state));
-          await trace.finish(stopped ? 'cancelled' : 'failed');
+          const outcome = stopped ? 'cancelled' : 'failed';
+          if (parts) part.outcome = outcome;
+          else await trace.finish(outcome);
           throw error;
         }
       });

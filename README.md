@@ -14,6 +14,10 @@ Use VS Code or Cursor to work on a site over SFTP, FTP or experimental FTPS. Kee
 
 **I want to open a file on the server and decide when to involve an agent.** Use **Remote** in a trusted folder, even an empty one. Connect, open one file in Remote Explorer and save a draft with Ctrl+S. Choose **SFTP: Compare with Server** to see the difference. Publish only when ready. Follow the [Remote walkthrough](docs/remote-editor.md).
 
+![A DEV site and an offline Local connection in one workspace. Compare with Server shows a draft change to Saturday hours.](assets/showcase/remote-compare.png)
+
+In this example, Saturday closing time is still 16:00 on the server. **Unpublished Changes** shows one draft. **Save to Server** publishes the new time after checking the server version.
+
 ## Install or update
 
 1. Open Extensions in the desktop editor. From the **…** menu choose **Install from VSIX…** and select `sftp-sync-ai-1.0.0.vsix`. Check the ID `Timorfiy.sftp-sync-ai`, publisher **Timorfiy** and version. Public distribution channels are [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=Timorfiy.sftp-sync-ai) and [Open VSX](https://open-vsx.org/extension/Timorfiy/sftp-sync-ai). A local candidate may be newer than those listings.

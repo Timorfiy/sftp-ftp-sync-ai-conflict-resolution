@@ -11,6 +11,14 @@ Use Remote when the server holds the published site and you want to open individ
 
 Opening a file creates a private working copy outside the workspace. Editor history, Hot Exit, other extensions and AI clients can retain content separately. Use a suitable profile and review which extensions can read your documents. Language support comes from the editor and its installed extensions. Features that require other source files can be limited because Remote does not build a local mirror.
 
+In the Harbor Books example, the owner saved new opening hours locally. Choose **Unpublished Changes** to find the working copy even after closing the tab.
+
+![Unpublished Changes lists opening-hours.php on Harbor Books DEV.](../assets/showcase/unpublished.png)
+
+After **Save to Server**, check the **Published** status and the result in Activity. The draft count drops to zero. Use **Compare with Server** to verify the file.
+
+![Published Remote document with zero unpublished changes and a completed user upload in Activity.](../assets/showcase/remote-published.png)
+
 ## Saving
 
 **SFTP: Project Settings** → **Ctrl+S** changes the action for this connection. The equivalent shortcut on macOS is Cmd+S.

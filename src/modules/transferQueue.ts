@@ -79,6 +79,22 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
     return date ? records.sort((a,b)=>b.entry.time-a.entry.time) : [...groups.values()].sort((a,b)=>b.id.localeCompare(a.id));
   }
   setFilter(filter: ActivityFilter): void { this.filter = filter; this.changed.fire(undefined); }
+  // Keep the live queue for progress, cancellation and actionable errors.
+  // Once recorded, a successful transfer appears only in its date group.
+  private inHistory(group: ActivityGroup) {
+    return !!this.projects && !!group.receipt && !groupIsActive(group) && !groupAttentionCount(group);
+  }
+  revealTarget(group: ActivityGroup): QueueItem | undefined {
+    if (!this.inHistory(group)) return {id:group.id,type:'group',group};
+    const ref = group.receipt!;
+    const id = ref.connectionId + '-' + ref.operationId;
+    for (const date of this.history()) {
+      if (date.type !== 'date') continue;
+      const row = this.history(date).find(candidate => candidate.id === id);
+      if (row) return row;
+    }
+    return undefined;
+  }
   clearCompleted(connectionId?: string): void { activityStore.clearCompleted(connectionId); }
   cancel(id: string): void {
     for (const group of activityStore.groups.values()) {
@@ -107,7 +123,8 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
   }
   getChildren(node?: QueueItem): QueueItem[] {
     if (!node) return [...activityStore.groups.values()]
-      .filter(group => group.entered && (this.filter === 'All' || (this.filter === 'Active' ? groupIsActive(group) : groupAttentionCount(group) > 0)))
+      .filter(group => group.entered && !this.inHistory(group) &&
+        (this.filter === 'All' || (this.filter === 'Active' ? groupIsActive(group) : groupAttentionCount(group) > 0)))
       .sort((a, b) => Number(groupIsActive(b) || groupAttentionCount(b) > 0) - Number(groupIsActive(a) || groupAttentionCount(a) > 0) || b.startedAt - a.startedAt)
       .map<QueueItem>(group => ({ id: group.id, type: 'group', group })).concat(this.history());
     if (node.type === 'date') return this.history(node);

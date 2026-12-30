@@ -23,7 +23,8 @@ export function initializeActivityUi(context: vscode.ExtensionContext): vscode.D
     const groups = [...activityStore.groups.values()];
     const group = id ? activityStore.groups.get(id) : groups.find(candidate => groupAttentionCount(candidate) > 0)
       || groups.find(groupIsActive) || groups[groups.length - 1];
-    if (group) await view.reveal({ id: group.id, type: 'group', group }, { select: true, focus: true, expand: true });
+    const target = group && transferQueueProvider.revealTarget(group);
+    if (target) await view.reveal(target, { select: true, focus: true, expand: true });
     else await vscode.commands.executeCommand('transferQueue.focus');
   };
   const notify = async (group: ActivityGroup) => {

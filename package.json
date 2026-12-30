@@ -1055,7 +1055,7 @@
         {
           "command": "sftpSyncAI.testConnection",
           "group": "navigation@1",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)"
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/"
         },
         {
           "command": "sftpSyncAI.transferQueue.cancel",
@@ -1065,7 +1065,7 @@
         {
           "command": "sftpSyncAI.openConnectInTerminal",
           "group": "navigation",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)"
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/ && viewItem =~ /:ssh:/"
         },
         {
           "command": "sftpSyncAI.remoteExplorer.editInLocal",
@@ -1080,60 +1080,60 @@
         {
           "command": "sftpSyncAI.revealInExplorer",
           "group": "2_files",
-          "when": "view == remoteExplorer && (viewItem == folder || viewItem == file)"
+          "when": "view == remoteExplorer && viewItem =~ /^(folder|ftpFolder|file)$/"
         },
         {
           "command": "sftpSyncAI.upload.folder",
           "group": "3_trans@1",
           "alt": "sftpSyncAI.forceUpload",
-          "when": "sftpSyncAI.enabled && view == remoteExplorer && (viewItem == root || viewItem == folder)"
+          "when": "sftpSyncAI.enabled && view == remoteExplorer && viewItem =~ /^(root:|folder$|ftpFolder$)/"
         },
         {
           "command": "sftpSyncAI.upload.file",
           "group": "3_trans@1",
-          "when": "view == remoteExplorer && viewItem != root && viewItem == file"
+          "when": "view == remoteExplorer && viewItem == file"
         },
         {
           "command": "sftpSyncAI.upload.folder.to.allProfiles",
           "group": "3_trans@1",
           "alt": "sftpSyncAI.forceUpload.to.allProfiles",
-          "when": "sftpSyncAI.enabled && view == remoteExplorer && (viewItem == root || viewItem == folder)"
+          "when": "sftpSyncAI.enabled && view == remoteExplorer && viewItem =~ /^(root:|folder$|ftpFolder$)/"
         },
         {
           "command": "sftpSyncAI.upload.file.to.allProfiles",
           "group": "3_trans@1",
-          "when": "view == remoteExplorer && viewItem != root && viewItem == file"
+          "when": "view == remoteExplorer && viewItem == file"
         },
         {
           "command": "sftpSyncAI.download.folder",
           "group": "3_trans@2",
           "alt": "sftpSyncAI.forceDownload",
-          "when": "sftpSyncAI.enabled && view == remoteExplorer && (viewItem == root || viewItem == folder)"
+          "when": "sftpSyncAI.enabled && view == remoteExplorer && viewItem =~ /^(root:|folder$|ftpFolder$)/"
         },
         {
           "command": "sftpSyncAI.download.file",
           "group": "3_trans@2",
-          "when": "view == remoteExplorer && viewItem != root && viewItem == file"
+          "when": "view == remoteExplorer && viewItem == file"
         },
         {
           "command": "sftpSyncAI.rename.remote",
           "group": "7_modification@1",
-          "when": "view == remoteExplorer && (viewItem == folder || viewItem == file || viewItem == managedFile)"
+          "when": "view == remoteExplorer && viewItem =~ /^(folder|ftpFolder|file|managedFile)$/"
         },
         {
           "command": "sftpSyncAI.delete.remote",
           "group": "7_modification@2",
-          "when": "view == remoteExplorer && (viewItem == folder || viewItem == file || viewItem == managedFile)"
+          "when": "view == remoteExplorer && viewItem =~ /^(folder|ftpFolder|file|managedFile)$/"
         },
         {
           "command": "sftpSyncAI.create.folder",
           "group": "7_modification",
-          "when": "view == remoteExplorer && (viewItem == folder || viewItem == root)"
+          "when": "view == remoteExplorer && viewItem =~ /^(root:|folder$|ftpFolder$)/"
         },
         {
           "command": "sftpSyncAI.create.file",
           "group": "7_modification",
-          "when": "view == remoteExplorer && (viewItem == folder || viewItem == root)"
+          "when": "view == remoteExplorer && viewItem =~ /^(root:|folder$|ftpFolder$)/"
         },
         {
           "command": "sftpSyncAI.remoteBackups.open",
@@ -1162,37 +1162,37 @@
         },
         {
           "command": "sftpSyncAI.projectAccess",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/",
           "group": "inline@0"
         },
         {
           "command": "sftpSyncAI.connectProject",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/ && viewItem =~ /:connect:/",
           "group": "inline@1"
         },
         {
           "command": "sftpSyncAI.grantAiAccess",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/ && viewItem =~ /:grant:/",
           "group": "1_access@2"
         },
         {
           "command": "sftpSyncAI.revokeAiAccess",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/ && viewItem =~ /:revoke:/",
           "group": "1_access@3"
         },
         {
           "command": "sftpSyncAI.manageAiPermissions",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/",
           "group": "1_access@4"
         },
         {
           "command": "sftpSyncAI.setProfile",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/ && viewItem =~ /:profiles:/",
           "group": "1_access@5"
         },
         {
           "command": "sftpSyncAI.disconnectProject",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/ && viewItem =~ /:disconnect:/",
           "group": "1_access@6"
         },
         {
@@ -1202,7 +1202,7 @@
         },
         {
           "command": "sftpSyncAI.manageSshActions",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/ && viewItem =~ /:ssh:/",
           "group": "1_access@6"
         },
         {
@@ -1212,7 +1212,7 @@
         },
         {
           "command": "sftpSyncAI.remoteUploadFiles",
-          "when": "view == remoteExplorer && (viewItem == managedRoot || viewItem == managedFolder)",
+          "when": "view == remoteExplorer && viewItem =~ /^(managedRoot:|managedFolder$)/",
           "group": "2_files@1"
         },
         {
@@ -1227,27 +1227,27 @@
         },
         {
           "command": "sftpSyncAI.unpublishedChanges",
-          "when": "view == remoteExplorer && viewItem == managedRoot",
+          "when": "view == remoteExplorer && viewItem =~ /^managedRoot:/",
           "group": "2_files@4"
         },
         {
           "command": "sftpSyncAI.clearRemoteCache",
-          "when": "view == remoteExplorer && viewItem == managedRoot",
+          "when": "view == remoteExplorer && viewItem =~ /^managedRoot:/",
           "group": "2_files@5"
         },
         {
           "command": "sftpSyncAI.manageDatabaseConnections",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/ && viewItem =~ /:ssh:/",
           "group": "2_services@1"
         },
         {
           "command": "sftpSyncAI.startSshTunnel",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/ && viewItem =~ /:ssh:/",
           "group": "2_services@2"
         },
         {
           "command": "sftpSyncAI.stopSshTunnel",
-          "when": "view == remoteExplorer && (viewItem == root || viewItem == managedRoot)",
+          "when": "view == remoteExplorer && viewItem =~ /^(root|managedRoot):/ && viewItem =~ /:stopTunnel:/",
           "group": "2_services@3"
         }
       ],

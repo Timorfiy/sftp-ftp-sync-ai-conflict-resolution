@@ -261,3 +261,128 @@ test('T12 a targeted permission change leaves unrelated work and personal resour
   await project.disconnect();
   expect(terminal).toHaveBeenCalledTimes(1);
 });
+
+test('T12 stale policy dialogs cannot change an explicit revocation', async () => {
+  const {checkChoice}=require('../src/access/choices');
+  const p=local();
+  await p.changePolicy({...p.policy,aiAccess:'onConnect'});
+  const check=checkChoice(p);
+  const oldSettings={...p.policy};
+  await p.revoke();
+  expect(()=>check()).toThrow(/changed/);
+  await p.changePolicy({...oldSettings,timeoutSeconds:150});
+  expect(p.state()).toBe('revoked');
+  expect(p.saved.targets[p.targetId].revoked).toBe(true);
+});
+
+test('T41 a delayed Manual grant never transfers to the next connected profile',async()=>{
+  const server=await startFTP();
+  try {
+    const p=local({port:server.port});
+    await p.changePolicy({...p.policy,aiAccess:'manual'});
+    await p.explicit('files');
+    expect(p.state()).toBe('awaitingGrant');
+    let release;
+    const pending=new Promise(resolve=>{release=resolve;});
+    jest.spyOn(store,'save').mockImplementationOnce(()=>pending);
+    const approval=p.grant();
+    await p.switchProfile('PROD',false);
+    await p.changePolicy({...p.policy,aiAccess:'manual'});
+    await p.explicit('files');
+    expect(p.state()).toBe('awaitingGrant');
+    release();
+    const completion=await approval.then(()=>undefined,error=>error.code);
+    expect(p.state()).toBe('awaitingGrant');
+    expect(completion).toBe('session_revoked');
+    await p.disconnect();
+  }finally{await server.close();}
+});
+
+test('T59 tree menus follow one selected service, current access and its actual tunnel count',async()=>{
+  const {rootMenu}=require('../src/access/presentation');
+  const menu=require('../package.json').contributes.menus['view/item/context'];
+  const has=(value,cmd)=>menu.some(row=>row.command==='sftpSyncAI.'+cmd &&
+    row.when?.startsWith('view == remoteExplorer && viewItem =~ /^(root|managedRoot):/') &&
+    [...row.when.matchAll(/viewItem =~ \/([^/]+)\//g)].every(m=>new RegExp(m[1]).test(value)));
+  const plain=local();
+  await plain.changePolicy({...plain.policy,aiAccess:'disabled'});
+  const offline=rootMenu(plain,0);
+  expect(has(offline,'testConnection')).toBe(true);
+  expect(has(offline,'connectProject')).toBe(true);
+  expect(has(offline,'manageAiPermissions')).toBe(true);
+  for(const name of ['openConnectInTerminal','manageSshActions','startSshTunnel','stopSshTunnel',
+     'manageDatabaseConnections','disconnectProject','revokeAiAccess','grantAiAccess']) {
+    expect([name,has(offline,name)]).toEqual([name,false]);
+  }
+  const fixture=await startFTP();
+  try {
+    const p=local({name:'Other',port:fixture.port,ssh:{host:'127.0.0.1',username:'lab',port:2200}});
+    await p.changePolicy({...p.policy,aiAccess:'manual'});
+    await p.explicit('files');
+    const before=rootMenu(p,0);
+    expect(has(before,'grantAiAccess')).toBe(true);
+    expect(has(before,'revokeAiAccess')).toBe(false);
+    expect(has(before,'startSshTunnel')).toBe(true);
+    expect(has(before,'stopSshTunnel')).toBe(false);
+    expect(has(before,'manageDatabaseConnections')).toBe(true);
+    await p.grant();
+    const after=rootMenu(p,1);
+    expect(has(after,'grantAiAccess')).toBe(false);
+    expect(has(after,'revokeAiAccess')).toBe(true);
+    expect(has(after,'stopSshTunnel')).toBe(true);
+    expect(has(after,'disconnectProject')).toBe(true);
+    expect(rootMenu(plain,0)).toEqual(offline);
+    await p.disconnect();
+  }finally{await fixture.close();}
+});
+
+test('T59 one completed Local event appears only once and can be revealed from its notification',async()=>{
+  const {activityStore,withActivityOrigin,withActivityOperation,recordActivityAction}=require('../src/modules/activity');
+  const {TransferQueueProvider}=require('../src/modules/transferQueue');
+  const p=local();
+  const provider=new TransferQueueProvider();
+  provider.bind({all:[p]});
+  activityStore.reset();
+  const info={connectionId:p.connectionId,key:'only',label:'Shop',workspace:dir,basePath:dir,remotePath:'/dev',protocol:'ftp'};
+  try{
+    await withActivityOrigin('save',()=>p.run(p.config,'upload','/dev/p.txt',()=>
+      withActivityOperation('upload',info,()=>recordActivityAction('upload',path.join(dir,'p.txt'),'/dev/p.txt',async()=>{
+        expect(provider.getChildren().filter(row=>row.type==='group')).toHaveLength(1);
+        await beforeChange('/dev/p.txt');
+        await changeConfirmed('/dev/p.txt');
+      }))));
+    const [group]=activityStore.groups.values();
+    expect(p.journal.entries()).toHaveLength(1);
+    const tree=provider.getChildren();
+    expect(tree.map(item=>item.type)).toEqual(['date']);
+    const [row]=provider.getChildren(tree[0]);
+    expect(row.entry).toMatchObject({source:'Save',status:'completed'});
+    expect(provider.revealTarget(group).id).toBe(row.id);
+    expect(provider.getChildren(row)).toHaveLength(1);
+  }finally{provider.dispose();activityStore.reset();}
+});
+
+test('T59 one selection retains one ordered group per destination, even when one item fails', async()=>{
+  const {withActivityInvocation}=require('../src/modules/activity');
+  const first=local(),second=local({name:'Other'});
+  const send=(p,file,fail=false)=>p.run(p.config,'upload file',file,async()=>{
+    await beforeChange(file);
+    if(fail){await changeRejected(file);throw new Error('Rejected by fixture.');}
+    await changeConfirmed(file);
+  });
+  await withActivityInvocation('Upload Files',async()=>{
+    const tasks=await Promise.allSettled([send(first,'/dev/a'),send(first,'/dev/b',true),send(second,'/dev/c')]);
+    expect(tasks.map(item=>item.status)).toEqual(['fulfilled','rejected','fulfilled']);
+  });
+  expect(first.journal.entries()).toHaveLength(1);
+  expect(second.journal.entries()).toHaveLength(1);
+  const a=first.journal.entries()[0],b=second.journal.entries()[0];
+  expect(a.batchId).toBeTruthy();
+  expect(a.batchId).toBe(b.batchId);
+  expect(a.status).toBe('partial');
+  expect(a.items).toMatchObject([{path:'/dev/a',state:'confirmed'},{path:'/dev/b',state:'refused'}]);
+  expect(b).toMatchObject({status:'completed',items:[{path:'/dev/c',state:'confirmed'}]});
+  const reopened=new Journal(store.root,first.connectionId);
+  await reopened.load();
+  expect(reopened.entries()).toEqual([a]);
+});

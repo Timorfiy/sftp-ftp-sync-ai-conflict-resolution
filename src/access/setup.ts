@@ -7,6 +7,7 @@ import type { Projects } from './registry';
 import type { Project } from './project';
 import { FileAction, FolderStore, newConnection, Policy, RemoteBinding, SavedConnection } from './state';
 import { codeError } from './storage';
+import { displayPolicy } from './presentation';
 
 export async function folderChoice(registry: Projects) {
   const stores = registry.stores;
@@ -338,8 +339,8 @@ export async function permissions(project: Project) {
     }
   }
   await confirm(project.label + ' · Apply AI access?', 'Apply Access',
-    endpoint(project) + '\n' + next.aiAccess + ' · ' + (next.aiAccess === 'disabled' ? 'All AI access blocked' :
-      next.files.map(r => r.path + ' · ' + r.actions.join(', ')).join('\n') + '\nSSH ' + next.sshCommands +
+    endpoint(project) + '\n' + displayPolicy[next.aiAccess] + ' · ' + (next.aiAccess === 'disabled' ? 'All AI access blocked' :
+      (next.files.map(r => r.path + ' · ' + r.actions.join(', ')).join('\n') || 'No AI file access') + '\nSSH ' + displayPolicy[next.sshCommands] +
       ' · ' + next.databases.length + ' database profiles') +
       '\nApplies to all agents on this connection and profile. Automatic file events are independent.');
   check();

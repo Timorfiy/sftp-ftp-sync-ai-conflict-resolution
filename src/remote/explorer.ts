@@ -3,7 +3,7 @@ import { posix } from 'path';
 import type { ExplorerItem, ExplorerRoot } from '../modules/remoteExplorer/treeDataProvider';
 import { UResource } from '../core';
 import type { ProjectControls } from '../access/controls';
-import { projectDescription, treeCaption } from '../access/presentation';
+import { projectDescription, rootMenu, treeCaption } from '../access/presentation';
 import { Project } from '../access/project';
 import { ask, confirm, Dismissed } from '../access/choices';
 import { requireTrust, validRelative } from '../access/guards';
@@ -96,6 +96,10 @@ export class RemoteView {
     return relative;
   }
 
+  rootContext(project: Project) {
+    return rootMenu(project, this.ui.tunnels.list(project).length);
+  }
+
   describe(project:Project,item:ExplorerItem):vscode.TreeItem {
     const node = item.managed;
     if (!node) {
@@ -103,7 +107,7 @@ export class RemoteView {
       return { label:treeCaption(project), accessibilityInformation:{label:project.label+' · '+projectDescription(project)},
         description:projectDescription(project) + (count ? ' · ' + count + ' unpublished' : ''),
         resourceUri:item.resource.uri,iconPath:new vscode.ThemeIcon('server-environment'),
-        contextValue:'managedRoot',collapsibleState:vscode.TreeItemCollapsibleState.Collapsed,
+        contextValue:this.rootContext(project),collapsibleState:vscode.TreeItemCollapsibleState.Collapsed,
         tooltip:project.label + '\n' + project.config.host + ':' + project.config.port + ' · ' + project.config.remotePath +
           '\n' + projectDescription(project) };
     }

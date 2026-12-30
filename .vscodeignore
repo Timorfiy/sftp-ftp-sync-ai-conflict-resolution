@@ -21,8 +21,9 @@
 !schema/definitions.json
 !schema/ftp.schema.json
 !schema/sftp.schema.json
-!assets/faq/upload_changed_files_shortcut.png
-!assets/showcase/remote-explorer.png
+!assets/showcase/remote-compare.png
+!assets/showcase/unpublished.png
+!assets/showcase/remote-published.png
 !docs/commands.md
 !docs/common_configuration.md
 !docs/configuration.md

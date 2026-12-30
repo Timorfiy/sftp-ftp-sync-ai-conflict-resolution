@@ -5,6 +5,7 @@ import * as path from 'path';
 import { localPathContains, localPathKey } from '../helper/localPaths';
 import { classifyError, ActionableError, ErrorContext } from '../errors/actionable';
 import { redactText } from '../security/redaction';
+import { currentTrace, Trace } from '../access/trace';
 import type TransferTask from '../core/transferTask';
 
 export type ActivityOrigin = 'manual' | 'save' | 'watcher' | 'open' | 'ai';
@@ -45,6 +46,7 @@ export interface ActivityItem {
 }
 export interface ActivityGroup {
   id: string;
+  receipt?: {connectionId: string; operationId: string};
   label: string;
   origin: ActivityOrigin;
   startedAt: number;
@@ -65,6 +67,7 @@ export interface ActivityGroup {
 }
 interface ActivityScope {
   batchId?: string;
+  parts?: Map<string, {trace: Trace; outcome: 'completed' | 'failed' | 'cancelled'}>;
   origin: ActivityOrigin;
   label?: string;
   invocation?: boolean;
@@ -293,17 +296,24 @@ export function withActivityOrigin<T>(origin: ActivityOrigin, fn: () => Promise<
   return scopeStorage.run({ origin }, fn);
 }
 export async function withActivityInvocation<T>(label: string, fn: () => Promise<T>): Promise<T> {
-  const scope: ActivityScope = { origin: currentActivity()?.origin || 'manual', label, invocation: true, batchId: randomUUID() };
+  const scope: ActivityScope = {
+    origin: currentActivity()?.origin || 'manual', label, invocation: true, batchId: randomUUID(), parts: new Map(),
+  };
   return scopeStorage.run(scope, async () => {
     try { return await fn(); }
     catch (error) { if (scope.group) activityStore.recordError(scope.group, error); throw error; }
-    finally { if (scope.group) { scope.group.owners -= 1; activityStore.finish(scope.group); } }
+    finally {
+      await Promise.all([...scope.parts!.values()].map(part=>part.trace.finish(part.outcome)));
+      if (scope.group) { scope.group.owners -= 1; activityStore.finish(scope.group); }
+    }
   });
 }
 export async function withActivityOperation<T>(label: string, connection: ActivityConnection, fn: () => Promise<T>): Promise<T> {
   const parent = currentActivity();
   const origin = parent?.origin || 'manual';
   const group = parent?.group || activityStore.begin(parent?.label || label, origin, connection, Boolean(parent?.invocation));
+  const record = currentTrace()?.entry;
+  if (record) group.receipt = {connectionId:record.connectionId,operationId:record.operationId};
   if (parent?.invocation && !parent.group) parent.group = group;
   group.entered = true;
   group.connections.set(connection.key, connection);

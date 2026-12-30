@@ -86,7 +86,10 @@ export function createFileMultiCommand(commandOption: FileCommandOption & { name
       const targetList: Uri[] = Array.isArray(target) ? target : [target];
       const pendingTasks = targetList.map(async uri => {
         try {
-          await Promise.all(allHandleCtxFromUri(uri).map(commandOption.handleFile));
+          // A failed destination must not finish the invocation while another
+          // profile is still transferring its part of the selection.
+          const results = await Promise.allSettled(allHandleCtxFromUri(uri).map(commandOption.handleFile));
+          for (const result of results) if (result.status === 'rejected') reportError(result.reason);
         } catch (error) {
           reportError(error);
         }

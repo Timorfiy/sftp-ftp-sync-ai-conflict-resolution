@@ -12,7 +12,7 @@ const files = [
   'resources/mcp/launch.cjs', 'resources/mcp/conflict-resolution-instructions.md', 'resources/mcp/guides.json',
   'resources/remote-explorer.svg', 'resources/dark/refresh.svg', 'resources/light/refresh.svg',
   'resources/dark/upload.svg', 'resources/light/upload.svg',
-  'assets/faq/upload_changed_files_shortcut.png', 'assets/showcase/remote-explorer.png',
+  'assets/showcase/remote-compare.png', 'assets/showcase/unpublished.png', 'assets/showcase/remote-published.png',
   'docs/home.md', 'docs/common_configuration.md', 'docs/sftp_configuration.md', 'docs/ftp_configuration.md',
   ...Object.values(guides).map(([, file])=>file).filter(file=>file.startsWith('docs/')),
 ];

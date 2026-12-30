@@ -15,7 +15,7 @@ import { DatabaseControls } from '../mysql/controls';
 import { openTerminal } from '../ssh/terminal';
 import { SSHClient } from '../core/remote-client';
 import { releaseReviewedBackup } from '../core/backup';
-import { redactedErrorMessage } from '../security/redaction';
+import { redactText, redactedErrorMessage } from '../security/redaction';
 import { requireTrust, trusted } from './guards';
 import { Project } from './project';
 import { Projects } from './registry';
@@ -25,7 +25,7 @@ import { codeError } from './storage';
 import { COMMAND_NAMESPACE } from '../constants';
 import type { RemoteDocuments } from '../remote/documents';
 import { fileCapabilities, replacementState, pendingRemoteCleanup, cleanupRemoteStages } from '../remote/files';
-import { displayPolicy, projectDescription, projectStatus } from './presentation';
+import { compactName, displayPolicy, projectDescription, projectStatus } from './presentation';
 
 type Action = (project: Project, target?: any) => Promise<unknown>;
 type Item = {label:string; description?:string; detail?:string; run?: () => Promise<unknown>};
@@ -105,20 +105,26 @@ export class ProjectControls {
       try {
         if (sensitive) requireTrust();
         return await handler(target);
-      } catch (error) {
-        if (error instanceof Dismissed) return;
-        const message = redactedErrorMessage(error).replace(/[\p{Cc}]/gu, ' ').slice(0, 512);
-        void vscode.window.showErrorMessage('SFTP · ' + message, 'View Instructions').then(choice =>
-          choice ? vscode.commands.executeCommand('sftpSyncAI.projectHelp') : undefined);
-      }
+      } catch (error) { this.report(error); }
     }));
+  }
+  private report(error: unknown, target?: string) {
+    if (error instanceof Dismissed) return;
+    const message = redactedErrorMessage(error).replace(/[\p{Cc}]/gu, ' ').slice(0, 512);
+    const label = target ? redactText(target) : 'SFTP';
+    void vscode.window.showErrorMessage(label + ' · ' + message, 'View Instructions').then(choice =>
+      choice ? vscode.commands.executeCommand('sftpSyncAI.projectHelp') : undefined);
   }
   add(id: string, action: Action) {
     this.actions.set(id, action);
     this.register(id, async target => {
       const project = await this.select(target);
       if (!project) return;
-      return action(project, target);
+      const label = [compactName(project.saved.label,48),
+        project.profile && project.profile !== project.environment ? compactName(project.profile,24) : undefined,
+        project.environment].filter(Boolean).join(' · ');
+      try { return await action(project, target); }
+      catch (error) { this.report(error, label); }
     });
   }
   async select(target?: any) {

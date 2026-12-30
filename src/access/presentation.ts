@@ -1,7 +1,7 @@
 import type { Project } from './project';
 
 export const displayPolicy: Record<string, string> = {
-  onConnect:'On Connect', manual:'Manual', disabled:'Disabled', policyRequired:'Choose access',
+  onConnect:'On Connect', manual:'Manual', disabled:'Disabled', policyRequired:'not configured',
   awaitingGrant:'Awaiting grant', granted:'Active', revoked:'Revoked', disconnected:'Disconnected',
   readyToConnect:'Ready to connect', blocked:'Blocked', untrusted:'Untrusted', automatic:'Automatic',
   askEveryTime:'Ask Every Time', fullAccess:'Full Access', approvedActions:'Approved Actions', readOnly:'Read Only',
@@ -23,6 +23,21 @@ export function compactName(name:string, max=20) {
 export function treeCaption(project: Project) {
   return [project.environment,compactName(project.saved.label,18),
     project.profile && project.profile!==project.environment ? compactName(project.profile,14) : undefined].filter(Boolean).join(' · ');
+}
+
+/** Only display hints for this node. Actions always recheck the selected project. */
+export function rootMenu(p: Project, tunnels: number): string {
+  const flags = [p.isRemote ? 'managedRoot' : 'root'];
+  const state = p.state();
+  if (p.sshOptions) flags.push('ssh');
+  if (tunnels) flags.push('stopTunnel');
+  if (p.service.getAvailableProfiles().length || p.missingProfile) flags.push('profiles');
+  if (!p.filesConnected || (p.sshOptions && !p.sshConnected)) flags.push('connect');
+  if (p.connected) flags.push('disconnect');
+  if (state === 'granted' || state === 'readyToConnect') flags.push('revoke');
+  else if (p.connected && (state === 'awaitingGrant' || state === 'revoked') &&
+           p.policy.aiAccess && p.policy.aiAccess !== 'disabled') flags.push('grant');
+  return flags.join(':') + ':';
 }
 
 export function projectStatus(p:Project) {

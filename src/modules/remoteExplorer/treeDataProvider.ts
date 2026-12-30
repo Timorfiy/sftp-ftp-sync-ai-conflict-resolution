@@ -222,6 +222,8 @@ export default class RemoteTreeData
       customLabel = upath.basename(item.resource.fsPath);
     }
     const project = isRoot ? (item as ExplorerRoot).explorerContext.fileService.access as Project | undefined : undefined;
+    const folderOwner = item.isDirectory && !isRoot
+      ? this.findRoot(item.resource.uri)?.explorerContext.fileService.access as Project | undefined : undefined;
     return {
       label: customLabel,
       ...(project ? {
@@ -236,7 +238,8 @@ export default class RemoteTreeData
         tooltip: `${actionableMessage(failure)} Refresh this folder to try reading it again.`,
       } : {}),
       collapsibleState: item.isDirectory ? vscode.TreeItemCollapsibleState.Collapsed : undefined,
-      contextValue: isRoot ? 'root' : item.isDirectory ? 'folder' : 'file',
+      contextValue: isRoot ? (project && this.remote ? this.remote.rootContext(project) : 'root')
+        : !item.isDirectory ? 'file' : folderOwner && !folderOwner.sshOptions ? 'ftpFolder' : 'folder',
       command: item.isDirectory
         ? undefined
         : {

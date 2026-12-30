@@ -1,6 +1,7 @@
 import { backup, FileType, fileOperations, upath } from '../core';
 import { assertChild, changeRemote, inspectPath } from '../core/fs/guardedPath';
 import { codeError } from '../access/storage';
+import { currentTrace } from '../access/trace';
 import { toLocalPath } from '../helper/paths';
 import { recordRemoteChange } from './transfer/remoteBaseline';
 import logger from '../logger';
@@ -74,6 +75,7 @@ export const renameRemote = createFileHandler<RenameOption>({
     if (!source) {
       throw codeError('SOURCE_NOT_FOUND_TARGET_FREE', 'The source is absent and the destination is free.');
     }
+    await currentTrace()?.plan([{path:src, destination:dest}]);
     if (destParent !== srcParent && !await inspectPath(remoteFs, destParent, FileType.Directory, check)) {
       await changeRemote(destParent, check, () => remoteFs.ensureDir(destParent));
     }
