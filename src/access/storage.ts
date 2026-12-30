@@ -44,6 +44,20 @@ export async function privateDirectory(dir: string): Promise<void> {
   }
 }
 
+// On Windows a reader can briefly block replacement of the prior record.
+// Retry only this local rename, with the same flushed file and at most
+// 120 ms of delays. A persistent failure leaves the prior record intact.
+async function replacePrivate(temp: string, file: string) {
+  for (let delay = 8; ; delay *= 2) {
+    try { return await fs.promises.rename(temp, file); }
+    catch (error) {
+      if (process.platform !== 'win32' || delay > 64 ||
+          (error.code !== 'EPERM' && error.code !== 'EBUSY')) throw error;
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+}
+
 /** A checked envelope detects truncated/corrupt state. It is not a trust boundary against the OS user. */
 export async function writePrivate(file: string, value: unknown, maxBytes = 4 * 1024 * 1024): Promise<void> {
   const data = JSON.stringify(value);
@@ -58,7 +72,7 @@ export async function writePrivate(file: string, value: unknown, maxBytes = 4 * 
       await handle.writeFile(digest(data) + '\n' + data, 'utf8');
       await handle.sync();
     } finally { await handle.close(); }
-    await fs.promises.rename(temp, file);
+    await replacePrivate(temp, file);
   } catch (error) {
     await fs.promises.unlink(temp).catch(() => undefined);
     throw error;

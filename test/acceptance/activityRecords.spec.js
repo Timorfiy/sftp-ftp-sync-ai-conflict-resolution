@@ -112,6 +112,58 @@ test('T56 an interrupted header update cannot authorize an appended row',async()
   expect(entry.status).toBe('partial');
 });
 
+test('T56 an open reader retains the previous bytes while the next record becomes visible',async()=>{
+  const trace=start();
+  await trace.plan(rows(1));
+  const name=pathFor(trace);
+  const original=await fs.readFile(name);
+  const reader=await fs.open(name,'r');
+  const rename=fs.rename;
+  let observed;
+  try{
+    jest.spyOn(fs,'rename').mockImplementationOnce(async(from,to)=>{
+      try{return await rename(from,to);}
+      finally{observed=await reader.readFile();await reader.close();}
+    });
+    await trace.mark(file(0),'sending');
+    expect(observed).toEqual(original);
+    expect((await readPrivate(name)).items[0].state).toBe('sending');
+  }finally{await reader.close();}
+});
+
+test('T56 replacing a private record reuses the same flushed file after brief Windows contention',async()=>{
+  const trace=start();
+  await trace.plan(rows(1));
+  const name=pathFor(trace);
+  const attempts=jest.spyOn(fs,'rename').mockImplementationOnce(async()=>{
+    throw Object.assign(new Error('Reader has the old record open'),{code:'EPERM'});
+  });
+  if(process.platform==='win32'){
+    await trace.mark(file(0),'sending');
+    expect(attempts).toHaveBeenCalledTimes(2);
+    expect(attempts.mock.calls[0]).toEqual(attempts.mock.calls[1]);
+    expect((await readPrivate(name)).items[0].state).toBe('sending');
+  }else{
+    await expect(trace.mark(file(0),'sending')).rejects.toMatchObject({code:'state_unavailable'});
+    expect(attempts).toHaveBeenCalledTimes(1);
+    expect((await readPrivate(name)).items[0].state).toBe('not_sent');
+  }
+  expect(await fs.readdir(dir)).toEqual([path.basename(name)]);
+});
+
+test.each(['EPERM','EBUSY','EACCES','ENOSPC'])('T56 persistent local %s leaves the old record and refuses the dispatch',async code=>{
+  const trace=start();
+  await trace.plan(rows(1));
+  const name=pathFor(trace);
+  const original=await fs.readFile(name);
+  const attempts=jest.spyOn(fs,'rename').mockRejectedValue(Object.assign(new Error('Synthetic denial'),{code}));
+  await expect(trace.mark(file(0),'sending')).rejects.toMatchObject({code:'state_unavailable'});
+  expect(trace.entry.items[0].state).toBe('not_sent');
+  expect(attempts).toHaveBeenCalledTimes(process.platform==='win32'&&['EBUSY','EPERM'].includes(code)?5:1);
+  expect(await fs.readFile(name)).toEqual(original);
+  expect(await fs.readdir(dir)).toEqual([path.basename(name)]);
+});
+
 test('T56 before a failed send no file is marked sent, after a failed acknowledgement verification remains mandatory',async()=>{
   const trace=start();
   await trace.plan(rows(100));
