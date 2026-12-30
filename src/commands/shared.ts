@@ -1,48 +1,9 @@
 import * as path from 'path';
 import { Uri, window } from 'vscode';
-import { FileType } from '../core';
 import { getAllFileService } from '../modules/serviceManager';
 import { ExplorerItem } from '../modules/remoteExplorer';
 import { getActiveTextEditor } from '../host';
-import { listFiles, toLocalPath, simplifyPath } from '../helper';
-
-function configIngoreFilterCreator(config) {
-  if (!config || !config.ignore) {
-    return;
-  }
-
-  return file => !config.ignore(file.fsPath);
-}
-
-function createFileSelector(filterCreator?) {
-  return async (): Promise<Uri | undefined> => {
-    const remoteItems = getAllFileService().map((fileService, index) => {
-      const config = fileService.getConfig();
-      return {
-        name: config.name || config.remotePath,
-        description: config.host,
-        fsPath: config.remotePath,
-        type: FileType.Directory,
-        filter: filterCreator ? filterCreator(config) : undefined,
-        getFs: () => fileService.getRemoteFileSystem(config),
-        index,
-        remoteBaseDir: config.remotePath,
-        baseDir: fileService.baseDir,
-      };
-    });
-
-    const selected = await listFiles(remoteItems);
-
-    if (!selected) {
-      return;
-    }
-
-    const rootItem = remoteItems[selected.index];
-    const localTarget = toLocalPath(selected.fsPath, rootItem.remoteBaseDir, rootItem.baseDir);
-
-    return Uri.file(localTarget);
-  };
-}
+import { simplifyPath } from '../helper';
 
 export function selectContext(): Promise<Uri | undefined> {
   return new Promise((resolve, reject) => {
@@ -164,9 +125,3 @@ export function selectFolderFallbackToConfigContext(item, items): Promise<undefi
 
   return selectContext();
 }
-
-// selected file from all remote files
-export const selectFileFromAll = createFileSelector();
-
-// selected file from remote files expect ignored
-export const selectFile = createFileSelector(configIngoreFilterCreator);

@@ -89,7 +89,7 @@ async function quietLink(fixture) {
 }
 
 async function setup({mode='ftp',manual=true,remote=false,keepalive=0,timeout=4000,quiet=false,stall,legacyInterval,
-  hooks,watch=false,backup=false,loadBackup=false,separateSsh,database}={}) {
+  hooks,watch=false,backup=false,loadBackup=false,separateSsh,database,profiles}={}) {
   const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'net-state-'));
   const storage=path.join(root,'private'),folder=path.join(root,'workspace');
   await fs.mkdir(folder);await fs.mkdir(storage);
@@ -105,6 +105,7 @@ async function setup({mode='ftp',manual=true,remote=false,keepalive=0,timeout=40
     get:(key,fallback)=>state.get(key)||fallback,update:async(key,value)=>state.set(key,value),
   });
   const settings={protocol:ssh?'sftp':'ftp',name:'Network fixture',host:'127.0.0.1',port,
+    ...(profiles?{profiles}:{}),
     username:box.credentials.username,password:'secretStorage',connectTimeout:timeout,keepalive,
     ...(separateSsh?{ssh:separateSsh}:{}),
     ...(legacyInterval===undefined?{}:{ftpKeepAliveInterval:legacyInterval}),

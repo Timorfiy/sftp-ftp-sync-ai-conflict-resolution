@@ -1,13 +1,11 @@
 import * as path from 'path';
-import { Uri } from 'vscode';
 import { COMMAND_LIST_ACTIVEFOLDER } from '../constants';
-import { showTextDocument } from '../host';
 import { FileType } from '../core';
-import { downloadFile, downloadFolder } from '../fileHandlers';
+import { downloadSelected, listSource } from './listDownload';
 import { checkCommand } from './abstract/createCommand';
 import { getActiveFolder } from './shared';
 import { handleCtxFromUri } from '../fileHandlers';
-import { listFiles, toLocalPath } from '../helper';
+import { listFiles } from '../helper';
 
 export default checkCommand({
   id: COMMAND_LIST_ACTIVEFOLDER,
@@ -20,16 +18,17 @@ export default checkCommand({
 
     const ctx = handleCtxFromUri(folderUri);
     const config = ctx.config;
-    const remotefs = await ctx.fileService.getRemoteFileSystem(config);
+    const getFs = listSource(ctx.fileService, config);
+    const remotefs = await getFs(ctx.target.remoteFsPath);
     const fileEntry = await remotefs.list(ctx.target.remoteFsPath);
     const filter = config.ignore ? file => !config.ignore!(file.fsPath) : undefined;
 
-    const listItems = fileEntry.map(file => ({
+    const listItems = fileEntry.filter(file => !config.ignore?.(file.fspath)).map(file => ({
       name: path.basename(file.fspath) + (file.type === FileType.Directory ? '/' : ''),
       fsPath: file.fspath,
       type: file.type,
       description: '',
-      getFs: remotefs,
+      getFs,
       filter,
     }));
     const selected = await listFiles(listItems);
@@ -37,18 +36,6 @@ export default checkCommand({
       return;
     }
 
-    const localUri = Uri.file(
-      toLocalPath(selected.fsPath, config.remotePath, ctx.fileService.baseDir)
-    );
-    if (selected.type !== FileType.Directory) {
-      await downloadFile(localUri);
-      try {
-        await showTextDocument(localUri);
-      } catch (error) {
-        // ignore
-      }
-    } else {
-      await downloadFolder(localUri);
-    }
+    await downloadSelected(ctx.fileService, config, selected);
   },
 });

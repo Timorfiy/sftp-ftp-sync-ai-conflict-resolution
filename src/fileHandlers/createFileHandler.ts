@@ -69,7 +69,11 @@ export function handleCtxFromUri(uri: Uri): FileHandlerContext {
       throw new Error(`Config Not Found. (${uri.toString(true)})`);
     }
   }
-  const config = fileService.getConfig();
+  return boundFileContext(uri, fileService, fileService.getConfig());
+}
+
+export function boundFileContext(uri: Uri, fileService: FileService, config: ServiceConfig,
+  profile = fileService.profile): FileHandlerContext {
   const target = UResource.from(uri, {
     localBasePath: fileService.baseDir,
     remoteBasePath: config.remotePath,
@@ -84,8 +88,8 @@ export function handleCtxFromUri(uri: Uri): FileHandlerContext {
     fileService,
     config,
     target,
-    connectionLabel: fileService.getConnectionLabel(),
-    profile: fileService.profile,
+    connectionLabel: fileService.getConnectionLabel(profile),
+    profile,
   };
 }
 
@@ -99,26 +103,8 @@ export function allHandleCtxFromUri(uri: Uri): Array<FileHandlerContext> {
     }
   }
 
-  return fileService.getAvailableProfiles().map(profile => {
-    const config = fileService.getConfig(profile);
-    const target = UResource.from(uri, {
-      localBasePath: fileService.baseDir,
-      remoteBasePath: config.remotePath,
-      remoteId: fileService.id,
-      remote: {
-        host: config.host,
-        port: config.port,
-      },
-    });
-
-    return {
-      fileService,
-      config,
-      target,
-      connectionLabel: fileService.getConnectionLabel(profile),
-      profile,
-    };
-  });
+  return fileService.getAvailableProfiles().map(profile =>
+    boundFileContext(uri, fileService, fileService.getConfig(profile), profile));
 }
 
 export default function createFileHandler<T>(

@@ -20,11 +20,12 @@ interface FileListItem {
   name: string;
   fsPath: string;
   type: FileType;
+  index?: number;
 
   description: string;
 
-  getFs: (() => Promise<FileSystem>) | FileSystem;
-  filter?: (x: string) => boolean;
+  getFs: (folder: string) => Promise<FileSystem>;
+  filter?: (item: {fsPath: string}) => boolean;
 }
 
 async function showFiles<T extends FileListChildItem>(
@@ -101,13 +102,13 @@ async function showFiles<T extends FileListChildItem>(
 
   const selectedValue = result.value;
   const selectedPath = selectedValue.fsPath;
-  const fileSystem =
-    typeof selectedValue.getFs === 'function' ? await selectedValue.getFs() : selectedValue.getFs;
-
-  const nextItems = fileLookUp[selectedPath];
+  // One picker can browse several services with the same remote root.
+  const key = selectedPath === ROOT ? ROOT : JSON.stringify([selectedValue.index,selectedPath]);
+  const nextItems = fileLookUp[key];
   if (nextItems !== undefined) {
     return showFiles(fileLookUp, selectedValue, nextItems, option);
   }
+  const fileSystem = await selectedValue.getFs(selectedPath);
 
   return fileSystem.list(selectedPath).then(subFiles => {
     const subItems = subFiles.map(file =>
@@ -142,7 +143,7 @@ async function showFiles<T extends FileListChildItem>(
       );
     }
 
-    fileLookUp[selectedPath] = subItems;
+    fileLookUp[key] = subItems;
     return showFiles(fileLookUp, selectedValue, subItems, option);
   });
 }

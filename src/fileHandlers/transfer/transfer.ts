@@ -50,6 +50,7 @@ export interface FileTransferContext {
 }
 
 export interface TransferLifecycleOption {
+  selectedType?: FileType;
   reserveParent?: (path: string) => void;
   batch?: {paths:{path:string}[];deletions:(()=>Promise<void>)[]};
   reviews?: {prepare(): Promise<void>; fail(error: unknown): Promise<void>}[];
@@ -939,6 +940,9 @@ export async function transfer(
   const stat = await sourceOperation(config.transferDirection, () =>
     config.srcFs.lstat(config.srcFsPath)
   );
+  if (config.transferOption.selectedType !== undefined && config.transferOption.selectedType !== stat.type) {
+    throw codeError('source_changed','The selected entry changed type. Open the list again.');
+  }
   const transferOption = {
     ...config.transferOption,
     localDestination: config.transferDirection === TransferDirection.REMOTE_TO_LOCAL &&
