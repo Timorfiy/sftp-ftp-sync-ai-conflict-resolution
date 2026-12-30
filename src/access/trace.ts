@@ -63,6 +63,9 @@ const idPattern = /^[a-f\d-]{36}$/i;
 
 /** One replaceable record per operation. Disjoint transfers do not rewrite each other's history. */
 export class Journal {
+  // A reload can coincide with any part of a paged write. Its pages and
+  // header are one operation, including the time between individual renames.
+  private static readonly active = new Map<string, {journal: Journal}>();
   private data = new Map<string, Entry>();
   private records = new ActivityRecords();
   private writes = new SerialWrites();
@@ -76,9 +79,30 @@ export class Journal {
     if (!idPattern.test(id)) throw codeError('state_invalid', 'Invalid operation identifier.');
     return path.join(this.directory, id + '.record');
   }
-  load(): Promise<void> {
-    if (!this.loaded) this.loaded = this.read();
+  load(previous?: Journal): Promise<void> {
+    if (this.loaded) return this.loaded;
+    const active = Journal.active.get(this.directory)?.journal;
+    const live = active || (previous?.entries().some(entry => !entry.ended) ? previous : undefined);
+    if (live?.loaded && live.directory === this.directory) {
+      // Share only history and serialization. Each Project keeps its own
+      // event listener, generation, permissions and transport lifetime.
+      this.data = live.data;
+      this.records = live.records;
+      this.writes = live.writes;
+      this.loaded = live.loaded;
+    } else this.loaded = this.withDisk(() => this.read());
     return this.loaded;
+  }
+  private withDisk(work: () => Promise<void>): Promise<void> {
+    const active = Journal.active.get(this.directory);
+    if (active && active.journal.writes !== this.writes) {
+      return Promise.reject(codeError('state_unavailable','Activity is being updated. Reopen this project.'));
+    }
+    const lease = {journal:this};
+    Journal.active.set(this.directory,lease);
+    return this.writes.run(work).finally(() => {
+      if (Journal.active.get(this.directory) === lease) Journal.active.delete(this.directory);
+    });
   }
   private async read() {
     let names: string[];
@@ -141,7 +165,7 @@ export class Journal {
   }
   async save(entry: Entry, index?: number): Promise<void> {
     await this.load();
-    return this.writes.run(async () => {
+    return this.withDisk(async () => {
       if (entry.connectionId !== this.connectionId) throw codeError('state_invalid', 'Wrong Activity destination.');
       await this.records.write(this.file(entry.operationId), entry, index);
       this.data.set(entry.operationId, entry);
@@ -151,7 +175,7 @@ export class Journal {
   }
   async clearCompleted(): Promise<void> {
     await this.load();
-    await this.writes.run(() => this.prune(0));
+    await this.withDisk(() => this.prune(0));
     this.changed();
   }
   async review(id: string): Promise<void> {
@@ -170,7 +194,7 @@ export class Journal {
   }
   /** IDs are Activity operation IDs only. Never persist a live transaction handle. */
   async closeTransaction(operations: Iterable<string>, verifiedEnd: boolean) {
-    await this.writes.run(async()=>{
+    await this.withDisk(async()=>{
       for (const id of operations) {
         const entry = this.data.get(id);
         if (!entry?.transactionOpen) continue;

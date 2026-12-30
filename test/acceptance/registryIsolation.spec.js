@@ -39,6 +39,7 @@ jest.mock('../../src/modules/fileWatcher',()=>({__esModule:true,default:{dispose
 const ui=require('vscode');
 const {getConfigPath}=require('../../src/modules/config');
 const {Projects}=require('../../src/access/registry');
+const {Journal,Trace}=require('../../src/access/trace');
 const {localPathKey}=require('../../src/helper/localPaths');
 const {ProjectControls}=require('../../src/access/controls');
 const {automationSummary}=require('../../src/access/presentation');
@@ -99,6 +100,51 @@ async function duringReload(check) {
     await registry.folders.get(localPathKey(workspace)).queue.flush();
   }
 }
+
+test.each(['header','between checkpoints','final write refused'])('T56 T57 reload during a paged Activity plan at %s',async phase=>{
+  const [old,neighbour]=registry.all;
+  const guard=old.guard();
+  const trace=new Trace(old.journal,old.traceTarget(),'User','upload folder',()=>{});
+  const dir=path.join(store.root,'activity',old.connectionId);
+  const header=path.join(dir,trace.entry.operationId+'.record');
+  const rows=Array.from({length:65},(_,i)=>({path:'/shop/'+i+'.txt'}));
+  const replace=async()=>{
+    await write({...one,uploadOnSave:false},two);
+    await registry.reload(workspace);
+  };
+  let reload;
+  const rename=fs.rename;
+  jest.spyOn(fs,'rename').mockImplementation(async(from,to)=>{
+    if(to===header){
+      if(phase==='final write refused'&&trace.entry.ended)throw Object.assign(new Error('Synthetic full disk'),{code:'ENOSPC'});
+      if(phase!=='between checkpoints'&&!reload){
+        reload=replace();
+        await delay(50);
+      }
+    }
+    return rename(from,to);
+  });
+  await trace.plan(rows);
+  await (reload||replace());
+  const [current,other]=registry.all;
+  expect(current).not.toBe(old);
+  expect(current.connectionId).toBe(old.connectionId);
+  expect(other).toBe(neighbour);
+  expect(()=>guard()).toThrow();
+  expect(current.journal.entries()[0]).toMatchObject({status:'pending',items:rows});
+  expect((await fs.readdir(dir)).filter(n=>n.endsWith('.items'))).toHaveLength(3);
+  await trace.finish('cancelled');
+  if(phase==='final write refused')expect(trace.entry.warning).toBe('activity_write_failed');
+  jest.restoreAllMocks();
+  expect(current.journal.entries()[0].status).toBe('cancelled');
+  const reopened=new Journal(store.root,current.connectionId);
+  await reopened.load();
+  const [entry]=reopened.entries();
+  expect(entry.status).toBe('cancelled');
+  expect(entry.items).toHaveLength(65);
+  expect(entry.items.every(item=>item.state==='not_sent')).toBe(true);
+  expect(server.sandbox.connectionCount).toBe(0);
+});
 
 test.each(['changed','invalid','reordered'])('T57 concurrent reload of a %s sibling keeps the accepted operation live',async kind=>{
   const [a,b]=registry.all;

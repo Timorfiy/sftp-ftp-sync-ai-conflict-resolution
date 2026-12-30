@@ -383,6 +383,7 @@ export class Projects implements ProjectHost {
       needed.set(saved.id, {config: remoteConfig(saved), saved, signature: digest(JSON.stringify([saved.remote,saved.remoteProfiles])), risk:false});
     }
     const order = [...needed.keys()];
+    const previous = new Map<string,Project['journal']>();
     for (const [id, current] of folder.services) {
       const target = needed.get(id);
       if (target && current.signature === target.signature && !current.project.retired && target.saved.fileMode ===
@@ -390,6 +391,7 @@ export class Projects implements ProjectHost {
         needed.delete(id);
         continue;
       }
+      if (target) previous.set(id,current.project.journal);
       disposeFileService(current.project.service);
       folder.services.delete(id);
     }
@@ -400,7 +402,7 @@ export class Projects implements ProjectHost {
           service.completeProfiles = saved.fileMode === 'remote';
           project = new Project(service, store, saved, this, risk);
         });
-        try { await project.journal.load(); }
+        try { await project.journal.load(previous.get(saved.id)); }
         catch (error) { disposeFileService(service); throw error; }
         folder.services.set(saved.id, {project, signature});
         if (project.missingProfile || !project.policy.targetConfirmed || !project.policy.automationConfirmed) {

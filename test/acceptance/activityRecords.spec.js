@@ -94,6 +94,40 @@ test.each([1,32,64,65,257])('T56 plan with %i items keeps exact confirmed, uncer
   expect(await fs.readdir(dir)).toEqual([]);
 });
 
+test.each(['none','empty','confirmed'])('T56 a reload during page publication preserves the whole plan, prior header %s',async prior=>{
+  const trace=start();
+  const planned=rows(512);
+  if(prior==='empty')await trace.start();
+  if(prior==='confirmed'){
+    await trace.plan(planned.slice(0,1));
+    await trace.mark(file(0),'confirmed');
+  }
+  const header=pathFor(trace);
+  const rename=fs.rename;
+  let reopened;
+  jest.spyOn(fs,'rename').mockImplementation(async(from,to)=>{
+    if(to===header+'.96.items'&&!reopened){
+      expect((await fs.readdir(dir)).filter(n=>n.endsWith('.items'))).toHaveLength(3);
+      reopened=await open();
+    }
+    return rename(from,to);
+  });
+  await trace.plan(planned);
+  expect((await readPrivate(header)).itemCount).toBe(512);
+  expect((await fs.readdir(dir)).filter(n=>n.endsWith('.items'))).toHaveLength(16);
+  expect(reopened.entries()[0].items).toHaveLength(512);
+  const crash=path.join(root,'snapshot');
+  await fs.cp(dir,path.join(crash,'activity',target.connectionId),{recursive:true});
+  const restored=new Journal(crash,target.connectionId);
+  await restored.load();
+  const [entry]=restored.entries();
+  expect(entry.items).toHaveLength(512);
+  expect(entry.items.filter(item=>item.state==='confirmed')).toHaveLength(prior==='confirmed'?1:0);
+  expect(entry.status).toBe(prior==='confirmed'?'partial':'cancelled');
+  await trace.finish('cancelled');
+  expect(reopened.entries()[0].status).toBe(entry.status);
+});
+
 test('T56 an interrupted header update cannot authorize an appended row',async()=>{
   const trace=start();
   await trace.plan(rows(95));
