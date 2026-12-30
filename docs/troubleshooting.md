@@ -135,7 +135,7 @@ Safe automatic recovery is limited to connection/read/list operations and staged
 
 An operation summary reports deterministic completed, failed, cancelled, not-started, and warning counts. Earlier attempts remain part of the same operation result when a safe retry is made.
 
-Cancelling marks queued work as cancelled instead of dropping it. Review completed items before starting again: cancellation does not roll back transfers that already finished.
+Cancelling preserves a record of the remaining work. Review completed items before starting again. Cancellation does not roll back transfers that already finished. If other items are missing, check the original profile and request ID in [Activity History](recovery.md#activity-history). A damaged group or missing item requires independent verification.
 
 ## Remote drafts and uncertain changes
 
@@ -154,4 +154,4 @@ Check separate SSH capabilities. A shell refusal does not establish that SFTP or
 
 For a certificate error verify the MySQL DNS name and trusted CA on the database leg. For an unverified Read Only login, request a dedicated restricted account and test it again. A missing CLI, an unsupported Unix-socket-only database and a denied TCP forward require different host changes. Do not copy application passwords into a command or silently switch methods.
 
-An expired transaction ID cannot be resumed. A disconnected command might continue running. Verify the affected rows, files or server process before a new action. See [SSH](ssh.md), [personal tunnels](ssh-tunnels.md) and [transaction outcomes](mysql-driver.md).
+An expired transaction ID cannot be resumed. If the last statement reported `active` before the connection closed, verify earlier changes on a fresh connection. A disconnected command might continue running. Verify the affected rows, files or server process before a new action. See [SSH](ssh.md), [personal tunnels](ssh-tunnels.md) and [transaction outcomes](mysql-driver.md).

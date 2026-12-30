@@ -377,7 +377,7 @@ export class ProjectControls {
     if (!item) return;
     check();
     const {entry} = item;
-    const review = entry.ended && needsReview(entry);
+    const review = entry.ended && !entry.transactionOpen && needsReview(entry);
     const choice = await vscode.window.showQuickPick([
       {label:entry.source + ' · ' + entry.action, description:entry.phase || entry.status, detail:entry.warning || entry.error},
       ...(outcomeDetails(entry) ? [{label:outcomeDetails(entry)}] : []),
@@ -423,7 +423,13 @@ export class ProjectControls {
         const release = async () => {
           const ctx = await backupContext(p.service,config);
           check();
-          await releaseReviewedBackup(config,step.path,step.backupId!,ctx,step.state,entry.operationId);
+          await releaseReviewedBackup(config,step.path,step.backupId!,ctx,step.state,entry.operationId,{
+            started:step.releaseStarted,
+            begin:async()=>{
+              await p.journal.beginRelease(entry.operationId,step.backupId!);
+              check();
+            },
+          });
         };
         if (config.backup.location === 'local') await release();
         else await p.run(config,'review backup',step.path,release);

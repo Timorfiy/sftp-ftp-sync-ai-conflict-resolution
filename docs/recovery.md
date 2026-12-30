@@ -22,15 +22,19 @@ History retains the most recent **100 completed groups per connection**, shared 
 
 After a crash, reopen the same folder and editor profile. Look for each request ID in Activity History. Use **Set Profile** for the recorded destination and sign in explicitly where required. Verify each affected path, both names of a move, the independently observable outcome of a command or the rows and schema a SQL operation could have changed. The agent cannot recover a previous client's output, active transaction or consent.
 
+A folder transfer is one group. Expand it and check the entire list, including items marked **not sent**, before marking the group reviewed. A large group can span several private storage files, each limited to 4 MiB. Keep those files together when recovering a profile. If the editor could not read the full record, stop and check the destination independently. Missing history cannot prove that a transfer never started.
+
 These records survive **Clear Completed** and the 100-group limit until you explicitly review them.
 
 - **Interrupted batch** can include confirmed items alongside unfinished ones. Inspect each item and verify the remaining work before starting another batch.
 - **Interrupted operation** means the editor stopped before the group closed. A confirmed last step stays confirmed. A step marked `not_sent` did not reach the server. Find the request ID before considering any new work.
 - **Review backup protection** means a recovery copy might still be held. Verify the destination and preserve any copies you need before releasing protection. Use the original profile. Reconnect for backups stored on the server.
-- **Review delivery** can appear even after the database confirms COMMIT. The recorded commit stands. Verify the affected rows in a separate session and never repeat the COMMIT.
+- **Review delivery** can follow an acknowledged file change, shell command or SQL operation if contact with the client was lost. Keep the known results. For a confirmed COMMIT, verify the affected rows in a separate session and never repeat that COMMIT.
 - **Check prior changes** can appear when a transaction boundary is uncertain even if the latest statement has a known result. Rejecting a pending COMMIT or ROLLBACK closes the connection without confirming a rollback. Check the earlier transaction separately. A rollback of a later transaction cannot undo an earlier commit.
 
 Only after investigating, select the operation in **Activity History** → **Mark Verification Reviewed** → **Mark Reviewed**. This acknowledges your review without converting an unknown result into success. Leave unresolved work pending if no independent check exists.
+
+An open database transaction keeps its acknowledged steps available until COMMIT or ROLLBACK. If the connection ends between statements, look for **Check prior changes**. The server acknowledged those statements inside a transaction. Closing the channel alone does not confirm the final outcome. After a storage error during backup review, correct the storage problem and repeat **Mark Verification Reviewed** for that operation.
 
 ## Backups
 

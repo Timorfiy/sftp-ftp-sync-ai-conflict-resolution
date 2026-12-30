@@ -80,7 +80,7 @@ function resolveFile(root: string, relative: string): FileHandlerContext {
 
 /** Resolve every name and check the whole batch before the first remote command. */
 export function planFiles(workspace: string, job: FileJob): (FilePlan | undefined)[] {
-  const claims: { item: FileJob['files'][number]; name: string }[] = [];
+  const claims: { item: FileJob['files'][number]; name: string; localDestination?:string }[] = [];
   const plans = job.files.map(item => {
     try {
       if ('path' in item) item.path = relativeFile(workspace, item.path);
@@ -99,21 +99,26 @@ export function planFiles(workspace: string, job: FileJob): (FilePlan | undefine
         throw new FileCheckError('Use move_files to change directories.');
       }
       const caseOnly = !!to && posix.dirname(from) === posix.dirname(to) && fold(from) === fold(to);
-      if (to && !caseOnly && (fold(from + '/').startsWith(fold(to + '/')) || fold(to + '/').startsWith(fold(from + '/')))) {
+      if (to && (from.startsWith(to + '/') || to.startsWith(from + '/'))) {
         throw new FileCheckError('A file cannot be its own parent.');
       }
-      const endpoint = JSON.stringify([ctx.config.protocol, ctx.config.host, ctx.config.port]);
+      const endpoint = JSON.stringify([ctx.config.protocol, ctx.config.host.toLowerCase(), ctx.config.port]);
       for (const file of [from, to]) {
         if (!file) continue;
-        const name = fold(endpoint + '/' + file + '/');
+        // The server can hold distinct case and Unicode spellings even on
+        // a Windows client. Check the Local name only for a destination
+        // shared by two selection items, using its own volume's policy.
+        const name = endpoint + '/' + file + '/';
+        const localDestination = dest && file===to ? localPathKey(dest.target.localFsPath) : undefined;
         for (const claim of claims) {
-          if (claim.item !== item && (name.startsWith(claim.name) || claim.name.startsWith(name))) {
+          if (claim.item !== item && (name.startsWith(claim.name) || claim.name.startsWith(name) ||
+              (localDestination !== undefined && claim.localDestination === localDestination))) {
             const message = 'Duplicate or overlapping batch paths. Split dependent changes into separate confirmed calls.';
             Object.assign(claim.item, { status: 'blocked', message });
             Object.assign(item, { status: 'blocked', message });
           }
         }
-        claims.push({ item, name });
+        claims.push({ item, name, localDestination });
       }
       return { ctx, from, to, localTo: dest?.target.localFsPath, caseOnly };
     } catch (error) {

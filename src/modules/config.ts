@@ -153,8 +153,32 @@ export function parseConfigDocument(configPath: string, text: string): ConfigDoc
   return { path: configPath, configs };
 }
 
+function decodeConfig(data: Buffer) {
+  return new TextDecoder('utf-8', { fatal: true }).decode(data);
+}
+
 async function readText(configPath: string) {
-  return new TextDecoder('utf-8', { fatal: true }).decode(await fse.readFile(configPath));
+  return decodeConfig(await fse.readFile(configPath));
+}
+
+/** Classify a change before a running operation next checks its binding.
+ * Only a small, stable local file qualifies. Never wait for external
+ * references here or use this preview to activate a new configuration. */
+export function previewConfigEntries(workspace: string): ConfigEntries | undefined {
+  const file = getConfigPath(workspace);
+  try {
+    const before = fse.lstatSync(file);
+    if (!before.isFile() || !before.size || before.size > 256 * 1024) return;
+    const bytes = Buffer.allocUnsafe(before.size + 1);
+    const fd = fse.openSync(file, fse.constants.O_RDONLY | fse.constants.O_NONBLOCK);
+    try {
+      if (fse.readSync(fd, bytes, 0, bytes.length, 0) !== before.size) return;
+    } finally { fse.closeSync(fd); }
+    const after = fse.lstatSync(file);
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
+        before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) return;
+    return readEntries(decodeConfig(bytes.subarray(0, before.size)));
+  } catch { return; }
 }
 
 const readError = 'Unable to read configuration. Check the file permissions and UTF-8 encoding.';

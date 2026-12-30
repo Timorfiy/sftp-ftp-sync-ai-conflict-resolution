@@ -9,6 +9,8 @@ A managed SSH connection is shared by independent channels. Files use SFTP, a pe
 3. Enter passwords, key passphrases and interactive challenges at the trusted prompts. A request for an MFA code requires the actual code. Do not copy it into chat, a file, an environment variable or an action. A test account can use a dedicated agent socket without forwarding that agent to the server.
 4. In **Project Settings → Map Shell Directory**, verify that the file root and console directory refer to the same deployment. For instance `/public` in an SFTP jail might correspond to `/home/site/public` in the shell. Select the connection where both roots have been checked.
 
+Each project allows up to two simultaneous diagnostics. Connection tests for Files, SSH and MySQL share these slots with new SSH and database jobs started through MCP. If both are occupied, wait for a result before starting another job. You can still check an existing result or request cancellation. An open personal terminal does not occupy a diagnostic slot.
+
 ## Personal shell
 
 Use **SFTP: Open SSH in Terminal** for the selected site or folder. It opens a managed shell on the verified transport. The extension quotes directory names and checks the requested start directory. If it cannot start there, decide whether to open the login directory. Check `pwd` yourself before any command that changes data. Use **SFTP: Disconnect SSH Terminal** or **SFTP: Reconnect SSH Terminal** to choose one tab.

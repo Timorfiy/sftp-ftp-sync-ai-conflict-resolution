@@ -43,14 +43,16 @@ export function outcomeDetails(entry: Entry) {
   const label = (value: string) => value.replace(/([a-z])([A-Z])/g,'$1 $2').toLowerCase();
   return [
     entry.transactionAction?.toUpperCase(),
-    entry.transactionState && 'Transaction ' + label(entry.transactionState),
+    entry.transactionState && (entry.transactionState==='active' && !entry.transactionOpen ?
+      'Transaction was active at acknowledgement' : 'Transaction ' + label(entry.transactionState)),
     entry.transactionChange && label(entry.transactionChange),
     entry.previousTransactionState && 'Previous transaction ' + label(entry.previousTransactionState),
     entry.verified === false ? 'Not independently verified' : undefined,
     entry.verifyPreviousChanges && 'Check prior changes',
+    entry.warning==='transaction_interrupted' && 'Connection closed without a confirmed transaction outcome',
     entry.interrupted && (entry.warning==='delivery_interrupted' ? 'Review delivery'
       : entry.status==='partial' ? 'Interrupted batch' : 'Interrupted operation'),
-    !entry.reviewed && entry.items.some(item=>item.backupPending) && 'Review backup protection',
+    entry.ended && !entry.reviewed && entry.items.some(item=>item.backupPending) && 'Review backup protection',
     entry.affectedRows !== undefined ? entry.affectedRows + (entry.affectedRows===1?' row affected':' rows affected') : undefined,
     entry.databaseId && 'Database ID ' + entry.databaseId,
     entry.reviewed && 'Reviewed',

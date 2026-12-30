@@ -155,7 +155,7 @@ The Local conflict menu also provides Open Diff, Copy Agent Prompt, Troubleshoot
 | **View Transfer Details** | Tree | Inspect a transfer or choose a conflict action for the selected row. | `activity.details` |
 | **Filter Activity** | Palette, View toolbar | Choose All, Active or Needs Attention. | `activity.filter` |
 | **Cancel Operation** | Tree | Request cancellation of the selected active group or conflict. | `activity.cancelOperation` |
-| **Activity History** | Palette, View toolbar | Find an operation or request ID across profiles of one connection and review an uncertain result. | `activity.history` |
+| **Activity History** | Palette, View toolbar | Find an operation or request ID across profiles of one connection. Check every item before marking the entire group reviewed. | `activity.history` |
 | **Cancel Transfer** | Palette, Tree | Cancel the selected transfer. Inspect already dispatched changes separately. | `transferQueue.cancel` |
 | **Clear Completed** | Palette, View toolbar | Remove completed groups for one selected connection from memory and disk. Preserve active work, unresolved checks and backups. | `transferQueue.clear` |
 

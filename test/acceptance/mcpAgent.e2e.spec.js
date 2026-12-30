@@ -861,10 +861,15 @@ for (const protocol of ['ftp', 'sftp']) {
       for (const files of [
         [{ from: 'a.txt', to: 'b.txt' }, { from: 'b.txt', to: 'a.txt' }],
         [{ from: 'b.txt', to: 'new' }, { from: 'folder/c.txt', to: 'new/child' }],
-        [{ from: 'b.txt', to: 'new' }, { from: 'folder/c.txt', to: 'NEW' }],
+        [{ from: 'b.txt', to: 'new' }, { from: 'folder/c.txt', to: 'new' }],
       ]) {
         expect((await call('move_files', { files })).files.map(f => f.status)).toEqual(['blocked', 'blocked']);
       }
+      const {localPathKey}=require('../../src/helper/localPaths');
+      const alias=localPathKey(path.join(root,'new'))===localPathKey(path.join(root,'NEW'));
+      const caseTargets=[{from:'b.txt',to:'new'},{from:'folder/c.txt',to:'NEW'}];
+      const plan=await call('move_files',{files:caseTargets,dryRun:!alias});
+      expect(plan.files.map(f=>f.status)).toEqual(alias?['blocked','blocked']:['ready','ready']);
       expect(await call('delete_files', { workspace: 'bad', paths: ['b.txt'] })).toMatchObject({ ok: false });
       expect(await call('delete_files', { workspace: workspaces.find(w => w.root === second).bucket,
         paths: ['b.txt'] })).toMatchObject({ ok: false, files: [{ status: 'blocked' }] });

@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { posix } from 'path';
 import { reserveCursor } from '../access/cursors';
+import { diagnosticLimit, reserveDiagnostic } from '../access/locks';
 import { inScope } from '../access/scope';
 import { fileRight, protectedPath, validRelative } from '../access/guards';
 import type { Project } from '../access/project';
@@ -12,7 +13,7 @@ import { Exchange, rejected } from './ipc';
 import { FailureStatus, OperationContext, OperationError, ToolData } from './operationContext';
 
 export const budgets = {resultBytes:32 * 1024 * 1024, resultCount:256, requests:4096, pending:64,
-  resultsMs:600000, approvalsMs:300000, commandOutput:256 * 1024, parallelDiagnostics:2};
+  resultsMs:600000, approvalsMs:300000, commandOutput:256 * 1024, parallelDiagnostics:diagnosticLimit};
 
 type Group = 'files' | 'ssh' | 'db';
 type Action = (job: Job) => Promise<ToolData>;
@@ -78,6 +79,8 @@ export class Job implements OperationContext {
   private streams?: { stdout:string; stderr:string; truncated:boolean };
   private detach: () => void;
   private inFlight = true;
+  private initialReplyPending = false;
+  private deliveryUpdate?: Promise<void>;
   status = 'pending';
   finished = 0;
   bytes = 0;
@@ -113,7 +116,17 @@ export class Job implements OperationContext {
         this.trace.entry.transactionAction = input.action;
       }
     }
-    const revoke = () => { this.controller.abort(); this.expire(); };
+    if (exchange.replied) {
+      this.initialReplyPending = true;
+      void exchange.replied.then(()=>{this.initialReplyPending=false;});
+    }
+    const revoke = () => {
+      // Protect an acknowledged effect immediately, even while the final
+      // save is waiting and a user clears completed activity concurrently.
+      if (this.inFlight || this.initialReplyPending) this.noteDeliveryLoss();
+      this.controller.abort();
+      this.expire();
+    };
     this.ownerSignal.addEventListener('abort',revoke,{once:true});
     this.detach = () => {
       this.ownerSignal.removeEventListener('abort',revoke);
@@ -148,8 +161,9 @@ export class Job implements OperationContext {
     this.check();
     this.sent = true;
   }
-  async confirmed() {
+  async confirmed(exitCode?:number) {
     this.sent = false;
+    if (this.group === 'ssh' && Number.isSafeInteger(exitCode)) this.trace.entry.exitCode = exitCode;
     await this.trace.mark(this.tool,'confirmed');
   }
   recordDatabaseOutcome(receipt: ToolData) {
@@ -159,6 +173,7 @@ export class Job implements OperationContext {
     const entry = this.trace.entry;
     entry.transactionState = ['none','active','committed','rolledBack','unknown'].includes(receipt.transactionState)
       ? receipt.transactionState : undefined;
+    if (entry.transactionState !== 'active') delete entry.transactionOpen;
     entry.transactionChange = ['implicitCommit','ended','endedAfterError','restarted','boundaryRechecked','chained']
       .includes(receipt.transactionChange) ? receipt.transactionChange : undefined;
     entry.previousTransactionState = ['committed','rolledBack','unknown'].includes(receipt.previousTransactionState)
@@ -225,6 +240,22 @@ export class Job implements OperationContext {
   setProgress(get:()=>ToolData) { this.progress = get; }
   conflict() { this.firstConflict = true; this.wake(); }
 
+  private noteDeliveryLoss() {
+    const entry = this.trace.entry;
+    if (this.dryRun || !entry.items.some(item=>item.state==='confirmed')) return;
+    entry.interrupted = true;
+    entry.warning ??= 'delivery_interrupted';
+    if (entry.transactionState === 'active') {
+      delete entry.transactionOpen;
+      entry.verifyPreviousChanges = true;
+    }
+    if (entry.ended && !this.deliveryUpdate) {
+      this.deliveryUpdate = this.project.track(this.project.journal.save(entry).catch(()=>{
+        entry.warning='activity_write_failed';
+      }));
+    }
+  }
+
   async run(action: Action, admission: 'immediate' | 'localPlan') {
     const p = this.project;
     const scope = {service:p.service, ai:true, owner:this.owner, implicitLocal:this.implicitLocal, signal:this.signal, check:this.check,
@@ -263,26 +294,19 @@ export class Job implements OperationContext {
       value.files.every((file:ToolData)=>['cancelled','uploaded','deleted','moved','renamed'].includes(file.status));
     const stoppedBeforeSend = this.signal.aborted && failed && !this.sent && !this.trace.entry.transactionState &&
       this.trace.entry.items.every(item=>['not_sent','skipped','conflict','refused'].includes(item.state));
-    // The client may disappear or lose access after the server acknowledged a
-    // statement. Delivery stays closed. Keep the known server result on disk.
-    const acknowledged = this.group === 'db' && this.trace.entry.items.some(item=>item.state==='confirmed');
+    // Delivery and the confirmed server effects have independent outcomes.
+    const acknowledged = this.trace.entry.items.some(item=>item.state==='confirmed');
     const deliveryLost = acknowledged && this.ownerSignal.aborted;
-    const keepAcknowledgement = () => {
-      delete this.trace.entry.error;
-      this.trace.entry.interrupted = true;
-      this.trace.entry.warning ??= 'delivery_interrupted';
-      if (this.trace.entry.transactionState === 'active') this.trace.entry.verifyPreviousChanges = true;
-    };
-    if (deliveryLost) keepAcknowledgement();
-    const state = deliveryLost ? 'completed' : value.status === 'unknown' || value.unknown ? 'unknown'
+    const confirmedOnly = this.trace.entry.items.every(item=>item.state==='confirmed' || item.state==='unchanged');
+    const lostAfterSuccess = deliveryLost && confirmedOnly && value.error?.code==='session_revoked' &&
+      (this.group !== 'ssh' || this.trace.entry.exitCode === 0);
+    if (lostAfterSuccess) delete this.trace.entry.error;
+    if (deliveryLost) this.noteDeliveryLoss();
+    const state = lostAfterSuccess ? 'completed' : value.status === 'unknown' || value.unknown ? 'unknown'
       : stoppedBeforeSend || cancelledBatch || value.status === 'cancelled' ? 'cancelled'
         : value.status === 'denied' ? 'denied' : failed ? 'failed' : 'completed';
     if (!this.dryRun) await this.trace.finish(state);
-    if (!this.dryRun && acknowledged && !deliveryLost && this.ownerSignal.aborted) {
-      // The final flush is itself an asynchronous delivery boundary.
-      keepAcknowledgement();
-      await this.project.journal.save(this.trace.entry).catch(()=>{this.trace.entry.warning='activity_write_failed';});
-    }
+    if (this.deliveryUpdate) await this.deliveryUpdate;
     if (this.trace.entry.warning) value.warnings = [this.trace.entry.warning];
     this.progress = undefined;
     this.inFlight = false;
@@ -454,11 +478,14 @@ export class Operations {
       }
     }
     const active = [...this.jobs.values()].filter(job=>!job.finished);
-    if (active.length >= budgets.pending || (group !== 'files' &&
-      active.filter(job=>job.project === p && job.group !== 'files').length >= budgets.parallelDiagnostics)) {
+    if (active.length >= budgets.pending) error('busy','Wait for or cancel one of the active operations.');
+    const release = group === 'files' ? undefined : reserveDiagnostic(p);
+    if (group !== 'files' && !release) {
       error('busy','Wait for or cancel one of the active operations.');
     }
-    const job = new Job(p,name,exchange,this,input,input.dryRun === true);
+    let job:Job;
+    try { job = new Job(p,name,exchange,this,input,input.dryRun === true); }
+    catch (error) { release?.(); throw error; }
     this.jobs.set(job.operationId,job);
     if (input.requestId) this.receipts.set(input.requestId,{owner:job.owner,signature,session:job.session,operationId:job.operationId,lifetime:p.aiSignal});
     // Register the receipt synchronously, before any approval, I/O or queue wait.
@@ -466,6 +493,7 @@ export class Operations {
     // transaction and the final IPC authorization check for that same call.
     // Revocation and Emergency Disconnect still invalidate it synchronously.
     const work = job.run(action,admission);
+    if (release) void work.then(release,release);
     const completion = exchange.replied ? Promise.all([work,exchange.replied]).then(()=>undefined) : work;
     void p.track(completion).catch(()=>job.expire());
     return {data:await job.wait(input.timeoutSeconds,true),check:job.checkAccess};

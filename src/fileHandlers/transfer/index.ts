@@ -45,15 +45,30 @@ async function refreshTree(...args: Parameters<typeof refreshRemoteExplorer>) {
 }
 
 async function collectAndRun(ctx:FileHandlerContext, lifecycle:TransferLifecycleOption,
-  scheduler, collect: (reserveParent:(path:string)=>void) => Promise<unknown>): Promise<TransferOperationResult> {
+  scheduler, collect: (options:Pick<TransferLifecycleOption,'reserveParent'|'batch'>) => Promise<unknown>): Promise<TransferOperationResult> {
   const claim = () => reserveRemotePaths(ctx,[ctx.target.remoteFsPath],false);
   let release: ReturnType<typeof claim> | undefined;
   const reviews = lifecycle.reviews || [];
+  const trace = currentTrace();
+  // MCP owns a separate plan, including paths for other services.
+  const batch: TransferLifecycleOption['batch'] = trace?.entry.source==='User' ? {paths:[],deletions:[]} : undefined;
   try {
     release = claim();
-    await collect(parent => release!.include(parent));
+    try {
+      await collect({reserveParent:parent=>release!.include(parent),batch});
+    } finally {
+      // Keep the part we discovered even if another child failed. Single
+      // file commands already have an intent or a shared selection receipt.
+      if (batch?.paths.length && trace) {
+        const single = batch.paths.length===1 && batch.paths[0].path===ctx.target.remoteFsPath;
+        const selection = trace.entry.batchId && /^(upload|download)$/.test(trace.entry.action);
+        if (!single || selection) await trace.plan(batch.paths);
+        batch.paths=[];
+      }
+    }
+    if (batch) for (const remove of batch.deletions) await remove();
     if (reviews.length) {
-      // Collection can create directories or remove extraneous sync files.
+      // Collection can create directories and sync can remove extra files.
       // Finish those steps first. During review the scheduler is paused, so
       // other callers can use this directory without overlapping a mutation.
       release();
@@ -69,7 +84,10 @@ async function collectAndRun(ctx:FileHandlerContext, lifecycle:TransferLifecycle
     scheduler.stop?.();
     await Promise.allSettled(reviews.splice(0).map(review=>review.fail(error)));
     throw error;
-  } finally { release?.(); }
+  } finally {
+    if (batch) batch.deletions.length=0;
+    release?.();
+  }
 }
 
 function reportTransferWarnings(
@@ -154,8 +172,8 @@ function createTransferHandle(direction: TransferDirection) {
               transferDirection: TransferDirection.LOCAL_TO_REMOTE,
             };
           }
-          const transferResult = await collectAndRun(this,lifecycle,scheduler, reserveParent => {
-            transferConfig.transferOption.reserveParent = reserveParent;
+          const transferResult = await collectAndRun(this,lifecycle,scheduler, internal => {
+            Object.assign(transferConfig.transferOption,internal);
             return transfer(transferConfig, task => scheduler.add(task));
           });
 
@@ -236,7 +254,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
             this.config.concurrency,
             operation
           );
-          const transferResult = await collectAndRun(this,lifecycle,scheduler, reserveParent => sync(
+          const transferResult = await collectAndRun(this,lifecycle,scheduler, internal => sync(
             {
               srcFsPath: localFsPath,
               srcFs: localFs,
@@ -245,7 +263,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
               transferOption: {
                 ...option,
                 ...lifecycle,
-                reserveParent,
+                ...internal,
               },
               transferDirection: TransferDirection.LOCAL_TO_REMOTE,
             },
@@ -327,7 +345,7 @@ export const sync2Local = createFileHandler<SyncOption>({
           this.config.concurrency,
           operation
         );
-        await collectAndRun(this,lifecycle,scheduler, reserveParent => sync(
+        await collectAndRun(this,lifecycle,scheduler, internal => sync(
           {
             srcFsPath: remoteFsPath,
             srcFs: remoteFs,
@@ -336,7 +354,7 @@ export const sync2Local = createFileHandler<SyncOption>({
             transferOption: {
               ...option,
               ...lifecycle,
-              reserveParent,
+              ...internal,
             },
             transferDirection: TransferDirection.REMOTE_TO_LOCAL,
           },

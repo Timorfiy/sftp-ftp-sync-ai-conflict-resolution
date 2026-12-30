@@ -5,6 +5,7 @@ const fs=require('node:fs/promises');
 const os=require('node:os');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
+const {setTimeout:delay}=require('node:timers/promises');
 const ftp=require('../fixtures/ftpServer');
 jest.mock('vscode',()=>{
   const watchers=[];
@@ -70,10 +71,192 @@ beforeEach(async()=>{
 });
 afterEach(async()=>{
   ui.window.showQuickPick.mockReset();
+  jest.restoreAllMocks();
   try { await registry?.dispose(); }
   finally {
     await server?.close();
     await fs.rm(dir,{recursive:true,force:true});
+  }
+});
+
+// Hold the normal asynchronous reload after its synchronous admission check.
+// Exercising both sides of that boundary catches a lost save even on fast disks.
+async function duringReload(check) {
+  let release,entered;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const reading=new Promise(resolve=>{entered=resolve;});
+  const load=registry.load.bind(registry);
+  jest.spyOn(registry,'load').mockImplementationOnce(async folder=>{
+    entered();
+    await gate;
+    return load(folder);
+  });
+  const pending=registry.reload(workspace);
+  try {await check(reading);}
+  finally {
+    release();
+    await pending;
+    await registry.folders.get(localPathKey(workspace)).queue.flush();
+  }
+}
+
+test.each(['changed','invalid','reordered'])('T57 concurrent reload of a %s sibling keeps the accepted operation live',async kind=>{
+  const [a,b]=registry.all;
+  await b.changePolicy({...b.policy,connectionMode:'manual',aiAccess:'manual'});
+  await b.explicit('files');
+  await b.grant();
+  const session=b.sessionId,guard=b.guard(),binding=b.config;
+  const update=kind==='invalid'?{...one,protocol:'invalid'}:{...one,remotePath:'/revised'};
+  if(kind==='reordered')await write(two,update);
+  else await write(update,two);
+  await duringReload(async reading=>{
+    expect(()=>a.guard()()).toThrow();
+    expect(a.canAutomate()).toBe(false);
+    expect(guard).not.toThrow();
+    await reading;
+    expect(()=>binding.assertCurrent(path.join(workspace,'office','candidate.txt'))).not.toThrow();
+    expect(b.canAutomate()).toBe(true);
+    expect(b.state()).toBe('granted');
+  });
+  expect(a.retired).toBe(true);
+  expect(guard).not.toThrow();
+  expect(b.sessionId).toBe(session);
+  expect(registry.all.includes(b)).toBe(true);
+  expect(server.sandbox.connectionCount).toBe(1);
+});
+
+test.each(['syntax','duplicate','nested','partial','overlap','large'])('T57 concurrent reload blocks uncertain ownership at %s',async kind=>{
+  const [a,b]=registry.all;
+  const guard=b.guard();
+  if(kind==='syntax')await fs.writeFile(projectFile,'[{');
+  if(kind==='partial')await fs.writeFile(projectFile,Buffer.from([0xf0,0x9f]));
+  if(kind==='large')await fs.writeFile(projectFile,' '.repeat(256*1024)+JSON.stringify([one,two]));
+  if(kind==='duplicate')await write(one,two,{...two,remotePath:'/other'});
+  if(kind==='nested')await write({...one,context:'office/shared'},two);
+  if(kind==='overlap')await write({...one,remotePath:'/new'},two);
+  await duringReload(async reading=>{
+    await reading;
+    if(kind==='overlap') {
+      expect(guard).not.toThrow();
+      await write(one,{...two,remotePath:'/changed-office'});
+      void registry.reload(workspace);
+      await write({...one,remotePath:'/new'},two);
+      void registry.reload(workspace);
+    }
+    expect(guard).toThrow();
+    expect(b.canAutomate()).toBe(false);
+    if(kind!=='duplicate')expect(a.canAutomate()).toBe(false);
+  });
+  if(kind==='large')expect(guard).not.toThrow();
+  expect(server.sandbox.connectionCount).toBe(0);
+});
+
+test('T57 concurrent reload rechecks the final document before any new binding can run',async()=>{
+  const [,b]=registry.all;
+  const save=store.save.bind(store),duringCommit=[];
+  jest.spyOn(store,'save').mockImplementation(async()=>{
+    const added=registry.all.find(p=>p.saved.label==='New site');
+    duringCommit.push({old:b.canAutomate(),added:added?.canAutomate()});
+    return save();
+  });
+  await write({...one,remotePath:'/proposed'},two);
+  await duringReload(async reading=>{
+    await reading;
+    expect(b.canAutomate()).toBe(true);
+    // A second external edit lands between the event and the normal read.
+    // No second notification has arrived. An invalid child now owns this path.
+    await write({...one,context:'office/nested',protocol:'invalid'},two,
+      {...two,name:'New site',context:'new',remotePath:'/new'});
+  });
+  expect(duringCommit).toEqual([{old:false,added:false}]);
+  expect(b.canAutomate()).toBe(true);
+  expect(()=>b.config.assertCurrent(path.join(workspace,'office','nested','closed.txt'))).toThrow();
+  expect(server.sandbox.connectionCount).toBe(0);
+});
+
+test('T57 an incomplete preview cannot authorize a transfer, even if the full read succeeds',async()=>{
+  const [,b]=registry.all;
+  await write({...one,remotePath:'/new'},two);
+  const read=jest.spyOn(require('fs-extra'),'readSync').mockReturnValueOnce(0);
+  await duringReload(async reading=>{
+    await reading;
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(b.canAutomate()).toBe(false);
+  });
+  expect(b.canAutomate()).toBe(true);
+  expect(server.sandbox.connectionCount).toBe(0);
+});
+
+test('T57 one Local project takes only the original asynchronous read path',async()=>{
+  await write(one);
+  await registry.reload(workspace);
+  const [a]=registry.all;
+  const preview=jest.spyOn(require('../../src/modules/config'),'previewConfigEntries');
+  await write({...one,remotePath:'/other'});
+  await duringReload(async reading=>{
+    await reading;
+    expect(a.canAutomate()).toBe(false);
+  });
+  expect(preview).not.toHaveBeenCalled();
+  expect(a.retired).toBe(true);
+  expect(server.sandbox.connectionCount).toBe(0);
+});
+
+test.each(['save','watcher'])('T57 concurrent reload allows the independent %s event exactly once before completion',async event=>{
+  const host=require('../../src/host');
+  const monitor=require('../../src/modules/fileActivityMonitor').default;
+  const watcher=jest.requireActual('../../src/modules/fileWatcher');
+  const service={...two,uploadOnSave:true,useTempFile:false,conflictCheck:false,
+    watcher:{files:'**/*.txt',autoUpload:true,autoDelete:false,autoRename:false}};
+  await write(one,service);
+  await registry.reload(workspace);
+  const [a,b]=registry.all;
+  const local=(site,name)=>ui.Uri.file(path.join(site.service.baseDir,name+'.txt'));
+  const jobs=jest.spyOn(b,'run');
+  const changed=jest.spyOn(a,'run');
+  const skip=()=>({dispose(){}});
+  let save;
+  Object.assign(host,{getWorkspaceFolders:()=>[{uri:ui.Uri.file(workspace)}],
+    onDidOpenTextDocument:skip,onWillSaveTextDocument:skip,onWillRenameFiles:skip,onDidRenameFiles:skip,
+    onDidSaveTextDocument:fn=>{save=fn;return skip();}});
+  const sites=[a,b];
+  for(const p of sites) {
+    await server.sandbox.mkdir(p.config.remotePath);
+    await fs.writeFile(local(p,'first').fsPath,p.saved.label);
+    await fs.writeFile(local(p,'blocked').fsPath,'later');
+    watcher.default.create(p.service.baseDir,service.watcher,undefined,p.service);
+  }
+  monitor.init();
+  const send=async(p,name)=>{
+    const uri=local(p,name);
+    if(event==='save')save({uri});
+    else {
+      ui.watchers.find(item=>item.pattern.parent===p.service.baseDir).changed(uri);
+      await watcher._flushWatcherQueues();
+    }
+  };
+  try {
+    await write({...one,remotePath:'/new-shop'},service);
+    await duringReload(async reading=>{
+      await reading;
+      await send(a,'first');
+      await send(b,'first');
+      for(let i=0;i<200 && !jobs.mock.results.length;i++)await delay(5);
+      expect(jobs).toHaveBeenCalledTimes(1);
+      await jobs.mock.results[0].value;
+      expect(changed).not.toHaveBeenCalled();
+      expect((await server.sandbox.read('/office/first.txt')).toString()).toBe('Office');
+      await b.disconnect();
+      await send(b,'blocked');
+    });
+    expect(registry.all[1]===b).toBe(true);
+    expect(b.blocked).toBe(true);
+    expect(jobs).toHaveBeenCalledTimes(1);
+    expect(server.sandbox.operations.filter(op=>op.operation==='STOR').map(op=>op.target)).toEqual(['/office/first.txt']);
+    expect(server.sandbox.connectionCount).toBe(1);
+  } finally {
+    monitor.destory();
+    for(const p of sites)watcher.default.dispose(p.service.baseDir);
   }
 });
 

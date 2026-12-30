@@ -107,6 +107,10 @@ test('T11 confirm remote bytes, disconnect before client delivery, no response o
     expect(stale.result).toBeUndefined();
     expect(stale.files).toBeUndefined();
     expect(f.p.journal.entries()[0].status).toBe('completed');
+    await f.p.journal.clearCompleted();
+    const stored=new Journal(f.p.folder.root,f.p.connectionId);
+    await stored.load();
+    expect(stored.entries()).toMatchObject([{requestId,interrupted:true,status:'completed',items:[{state:'confirmed'}]}]);
     await f.connect();
     const repeated=await sdk.upload(file,{requestId});
     expect(repeated.error.code).toBe('verification_required');

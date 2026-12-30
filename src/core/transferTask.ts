@@ -98,6 +98,36 @@ export interface TransferWarning {
   message: string;
 }
 
+// A downloaded stream is still private staging data. Only the final Local
+// filesystem operation changes the user's destination. Identify it by the
+// same remote path as the plan, without persisting an absolute local path.
+export async function commitLocalChange(remotePath: string, check: () => void, change: () => Promise<void>,
+  options: {sha256?:string; preflight?:()=>Promise<void>} = {}) {
+  const active = currentTrace();
+  const trace = active && active.entry.source !== 'AI' && /^(download|sync)/.test(active.entry.action) ? active : undefined;
+  check();
+  if (trace) await trace.mark(remotePath,'sending',options.sha256);
+  let started = false;
+  try {
+    if (options.preflight) await options.preflight();
+    check();
+    started = true;
+    await change();
+  } catch (error) {
+    if (trace) {
+      if (!started || ['EACCES','EPERM','ENOENT','EEXIST','ENOTDIR','ENOTEMPTY','EISDIR','ENOTSUP','EROFS',
+        'ENOSPC','EXDEV','EBUSY','target_exists'].includes(error?.code)) {
+        await trace.mark(remotePath,'refused');
+      } else {
+        await trace.mark(remotePath,'unknown');
+        throw codeError('outcome_unknown','The local destination may have changed. Check it before retrying.');
+      }
+    }
+    throw error;
+  }
+  if (trace) await trace.mark(remotePath,'confirmed',options.sha256);
+}
+
 export default class TransferTask implements Task {
   readonly fileType: FileType;
   private readonly _srcFsPath: string;
@@ -473,38 +503,33 @@ export default class TransferTask implements Task {
       }
       await close();
       if (download) {
-        await this._target(() => commitDownload(target, output, async () => {
-          check();
-          const planned = option.syncDestination;
-          if (planned) {
-            // The target may have changed during another file's review,
-            // while streaming, or while the watcher verified the staged bytes.
-            const verify = async () => {
-              const actual = await requireSafeLocalPath(option.localBasePath!, target, {type:'file', allowMissingLeaf:true});
-              check();
-              planned.check(actual);
-            };
+        const planned = option.syncDestination;
+        const preflight = planned ? async () => {
+          // Recheck after review, streaming, watcher verification and the durable intent.
+          const verify = async () => {
+            const actual = await requireSafeLocalPath(option.localBasePath!, target, {type:'file', allowMissingLeaf:true});
+            check();
+            planned.check(actual);
+          };
+          await verify();
+          if (planned.sha256) {
+            if (await hashStream(await fs.get(target)) !== planned.sha256) {
+              throw codeError('conflict', 'The local sync destination changed. Review it before syncing again.');
+            }
             await verify();
-            if (planned.sha256) {
-              if (await hashStream(await fs.get(target)) !== planned.sha256) {
-                throw codeError('conflict', 'The local sync destination changed. Review it before syncing again.');
-              }
-              await verify();
-            }
-            if (planned.createOnly) {
-              // A same-directory link claims a missing name without ever
-              // replacing a file that appeared after the final check.
-              try { await link(output, target); }
-              catch (error) {
-                if (error.code === 'EEXIST') throw codeError('target_exists','A local file appeared. Review it before syncing again.');
-                throw error;
-              }
-              await fs.unlink(output).catch(() => this._warn('File downloaded. Check the temporary file in its folder.'));
-              return;
-            }
           }
-          await fs.renameAtomic(output, target);
-        }));
+        } : undefined;
+        await this._target(() => commitDownload(target, output, () => commitLocalChange(source,check,async () => {
+          if (!planned?.createOnly) return fs.renameAtomic(output, target);
+          // A same-directory link claims a missing name without ever
+          // replacing a file that appeared after the final check.
+          try { await link(output, target); }
+          catch (error) {
+            if (error.code === 'EEXIST') throw codeError('target_exists','A local file appeared. Review it before syncing again.');
+            throw error;
+          }
+          await fs.unlink(output).catch(() => this._warn('File downloaded. Check the temporary file in its folder.'));
+        }, {preflight,sha256:this._sha256})));
       } else if (staged) {
         if (this._sha256 && await hashStream(await fs.get(output)) !== this._sha256) {
           throw new Error('The staged file could not be verified. The original was not replaced.');

@@ -17,7 +17,7 @@ export interface OperationContext {
   beforeSend(): Promise<void>;
   /** Persist only safe server acknowledgements, even if delivery is later revoked. */
   recordDatabaseOutcome?(receipt: ToolData): void;
-  confirmed(): Promise<void>;
+  confirmed(exitCode?:number): Promise<void>;
   refused(): Promise<void>;
   output(stdout: string, stderr: string, truncated: boolean): void;
   verifyFile(path: string, ref: {expectedRevision?: string; uploadOperationId?: string}): Promise<string>;

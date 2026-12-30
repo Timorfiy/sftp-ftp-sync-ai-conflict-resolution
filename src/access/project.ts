@@ -9,6 +9,7 @@ import { getHostInfo, resolveSsh } from './configuration';
 import { activeScope, checkLocal, inScope, requireTrust, trusted } from './guards';
 import { defaultPolicy, FolderStore, Policy, SavedConnection, targetKey } from './state';
 import { codeError } from './storage';
+import { reserveDiagnostic } from './locks';
 import { currentTrace, Journal, Source, Trace, withTrace } from './trace';
 import { Transport } from './transport';
 
@@ -373,6 +374,13 @@ export class Project implements ServiceAccess {
   }
 
   async diagnostic<T>(family: Family, task: (fs: import('../core/fs').RemoteFileSystem) => Promise<T>) {
+    const release = reserveDiagnostic(this);
+    if (!release) throw codeError('busy','Wait for an active diagnostic or cancel it before starting another test.');
+    try { return await this.track(this.testTransport(family,task)); }
+    finally { release(); }
+  }
+
+  private async testTransport<T>(family: Family, task: (fs: import('../core/fs').RemoteFileSystem) => Promise<T>) {
     const config = this.config;
     const generation = this.generation;
     this.assertLive(generation);
@@ -380,7 +388,13 @@ export class Project implements ServiceAccess {
     const key = family === 'ssh' ? this.sshKey : this.targetId;
     const existing = this.transports.get(key);
     if (existing?.starting) throw codeError('busy', 'Wait for sign-in to finish.');
-    if (existing?.live) return task(await existing.reuse(guard));
+    if (existing?.live) {
+      const connection = await existing.reuse(guard);
+      guard();
+      const result = await task(connection);
+      guard();
+      return result;
+    }
     const option = family === 'ssh' || this.sameSsh(config) ? resolveSsh(config) : getHostInfo(config);
     if (!option) throw codeError('ssh_unavailable', 'Configure SSH before testing this service.');
     const legacy = !this.isRemote && key === this.targetId && this.host.legacyCredential(this, config);
@@ -586,9 +600,7 @@ export class Project implements ServiceAccess {
       return withTrace(trace, async () => {
         try {
           if (parts && (action==='upload file' || action==='download file')) await trace.plan([{path:file}]);
-          else if (action.startsWith('download')) await trace.start();
           const result = await fn();
-          if (action.startsWith('download')) await trace.mark(file, 'confirmed');
           if (!parts) await trace.finish('completed');
           return result;
         } catch (error) {

@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import type { Project } from '../access/project';
 import type { Database } from '../access/state';
 import { SerialWrites } from '../access/storage';
+import { reserveDiagnostic } from '../access/locks';
 import { OperationContext, OperationError, ToolData } from '../mcp/operationContext';
 import { Control, DriverFault, MysqlSession, validateTransport } from './driver';
 import { approvalDetails, request, Request, verifyReader } from './request';
@@ -21,6 +22,7 @@ interface Transaction {
   policy:Database['policy'];
   session:MysqlSession;
   queue:SerialWrites;
+  operations:Set<string>;
   timer?:NodeJS.Timeout;
 }
 
@@ -179,6 +181,8 @@ export class MysqlAdapter {
   async test(p:Project, db:Database):Promise<void> {
     if (!p.sshConnected) throw new OperationError('session_required','Connect SSH before testing this database.','blocked');
     validateTransport(db);
+    const release = reserveDiagnostic(p);
+    if (!release) throw new OperationError('busy','Wait for an active diagnostic before testing this database.','blocked');
     const deadline = new AbortController();
     const timer = setTimeout(()=>deadline.abort(),15_000);
     const guard = p.guard();
@@ -195,13 +199,13 @@ export class MysqlAdapter {
     } catch (error) {
       if (error instanceof OperationError) throw error;
       throw new OperationError('db_test_failed','The database did not confirm the test query.');
-    } finally {clearTimeout(timer);session?.close();}
+    } finally {clearTimeout(timer);session?.close();release();}
   }
 
   private hold(p:Project,db:Database,job:OperationContext,session:MysqlSession):Transaction {
     const tx: Transaction = {
       id:randomUUID(), owner:job.owner, project:p, generation:p.generation, identity:databaseSecret(p,db),
-      access:p.sessionId, policy:db.policy, session, queue:new SerialWrites(),
+      access:p.sessionId, policy:db.policy, session, queue:new SerialWrites(), operations:new Set(),
     };
     const cleanup = session.onClose!;
     const ownerSignal = job.ownerSignal;
@@ -216,10 +220,22 @@ export class MysqlAdapter {
       this.transactions.delete(tx.id);
       ownerSignal.removeEventListener('abort',lostOwner);
       cleanup();
-      release();
+      // The channel may close during the COMMIT acknowledgement. Let that
+      // statement settle before deciding whether earlier work needs review.
+      if (tx.operations.size && p.journal) {
+        void tx.queue.run(()=>this.closeReceipts(tx,false)).then(release,release);
+      } else release();
     };
     ownerSignal.addEventListener('abort',lostOwner,{once:true});
     return tx;
+  }
+
+  private async closeReceipts(tx: Transaction, confirmedEnd: boolean) {
+    const operations = tx.operations;
+    tx.operations = new Set();
+    if (operations.size && tx.project.journal) {
+      await tx.project.journal.closeTransaction(operations,confirmedEnd);
+    }
   }
 
   private active(tx:Transaction, state:ToolData) {
@@ -363,6 +379,7 @@ export class MysqlAdapter {
             {transactionState:'rolledBack',rolledBack:true} :
             {...uncertain,transactionChange:'endedAfterError'};
           record(job,state);
+          if (state.transactionState==='rolledBack') await this.closeReceipts(tx,true);
           throw serverError(error,state);
         }
 
@@ -373,6 +390,9 @@ export class MysqlAdapter {
         let state = outcome(req);
         record(job,state,result.affectedRows);
         await job.confirmed();
+        if (tx && !(status & inTransaction)) {
+          await this.closeReceipts(tx,state.transactionState==='committed' || state.transactionState==='rolledBack');
+        }
         if (job.ownerSignal.aborted) throw revoked();
         if (before) {
           const observed = await observedRequest(req,session,control,before);
@@ -383,6 +403,9 @@ export class MysqlAdapter {
           }
         }
         if (!(status & inTransaction)) return result.finish(state);
+        if (tx && state.transactionChange) {
+          await this.closeReceipts(tx,state.previousTransactionState==='committed' || state.previousTransactionState==='rolledBack');
+        }
         if (!session.live) {
           // Acknowledged COMMIT AND CHAIN can lose the *new* transaction.
           const closed = {...state,transactionState:'unknown',verifyPreviousChanges:true};
@@ -392,6 +415,7 @@ export class MysqlAdapter {
             'unknown',closed);
         }
         const lease = tx || this.hold(p,db,job,session);
+        lease.operations.add(job.operationId);
         retained = true;
         return result.finish(this.active(lease,state));
       } finally {prepared.close();}

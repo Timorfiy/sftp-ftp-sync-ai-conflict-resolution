@@ -11,6 +11,25 @@ const suite=process.env.SFTP_SYNC_TEST_LAB?describe:describe.skip;
 jest.setTimeout(30000);
 
 suite('T44 lock scope on one OpenSSH endpoint',()=>{
+  test.each(['delete_files','rename_files','move_files'])('T17 exact POSIX source names in one Local %s batch',tool=>run(async f=>{
+    const owner=await f.add('Primary');
+    const client=await f.client();
+    const names=['File.txt','file.txt','e\u0301.txt','é.txt'];
+    for (const name of names)await f.seed(owner,name,Buffer.from('server '+name));
+    const files=names.map((from,i)=>({from,to:(tool==='move_files'?'moved/':'')+'item-'+i+'.txt'}));
+    const args=tool==='delete_files'?{paths:names}:{files};
+    const preview=await client.change(tool,owner.initial,{...args,dryRun:true});
+    expect(preview.files.map(item=>item.status)).toEqual(names.map(()=>'ready'));
+    expect(owner.writes).toHaveLength(0);
+    const changed=await client.change(tool,owner.initial,args);
+    expect(changed.ok).toBe(true);
+    expect(changed.files.map(item=>item.path||item.from)).toEqual(names);
+    for(const {from,to} of files){
+      await expect(f.data(from)).rejects.toMatchObject({code:2});
+      if(tool!=='delete_files')expect(String(await f.data(to))).toBe('server '+from);
+    }
+  }));
+
   test.each(['Save','Watcher'])('T42 L7 sibling %s events create one shared missing directory',origin=>run(async f=>{
     const owner=await f.add('Primary','DEV',{save:true});
     const first=await owner.text('together/one.txt','first');

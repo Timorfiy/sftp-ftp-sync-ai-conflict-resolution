@@ -8,6 +8,8 @@ Each object describes one connection. `context` selects its local directory with
 
 `defaultProfile` names a key in that connection’s `profiles` object. Omit it to start with the base configuration. A saved selection in the editor takes priority on later visits. A missing selected profile needs a decision. Profile names are case-sensitive. Changing a profile cannot change Local into Remote.
 
+While the editor reloads a file with several Local connections, saves and watchers can continue for unchanged, independent folders. The extension checks this only for configurations up to 256 KiB. If it cannot establish a unique, unchanged match, automatic transfers pause during the reload. Check the affected files before resuming work.
+
 The example uses a different path for the shell. Files still use SFTP. The developer can change the shell directory without changing the SSH identity.
 
 ```json

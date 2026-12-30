@@ -740,7 +740,8 @@ export async function snapshotBackup(fs: FileSystem, name: string, sha256: strin
 
 export async function releaseReviewedBackup(
   config: ServiceConfig, remotePath: string, backupId: string, context?: BackupContext,
-  state?: Entry['items'][number]['state'], operationId?: string
+  state?: Entry['items'][number]['state'], operationId?: string,
+  releaseDecision?: {started?:boolean; begin():Promise<void>}
 ): Promise<void> {
   config.assertCurrent?.();
   assertChild(config.remotePath, remotePath);
@@ -765,16 +766,18 @@ export async function releaseReviewedBackup(
       // The receipt can outlive its hold. A repeated review must never
       // apply today's retention limit or release a later operation's pin.
       if (!copy.protected || (operationId && copy.holdOwner && operationId !== copy.holdOwner)) {
-        if (known) return;
+        if (known || releaseDecision?.started) return;
         throw backupUnavailable();
       }
+      if (!releaseDecision?.started) await releaseDecision?.begin();
+      config.assertCurrent?.();
       await finishCopy(ctx, history, backupId, unchanged ? 'unchanged' : 'reviewed',
         copy.sourceHold ? backupId : copy.restoreId);
       return;
     } finally { release(); }
   }
   // The intent may predate a pin or survive normal pruning of the ID.
-  if (!known) throw backupUnavailable();
+  if (!known && !releaseDecision?.started) throw backupUnavailable();
 }
 
 /**

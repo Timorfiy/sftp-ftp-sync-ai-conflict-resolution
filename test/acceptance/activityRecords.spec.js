@@ -1,0 +1,191 @@
+'use strict';
+// A separate real private directory per case. Read the actual flushed files
+// in a new Journal and ensure no plan or open resource can be resumed.
+const fs=require('node:fs/promises');
+const path=require('node:path');
+const os=require('node:os');
+const {randomUUID}=require('node:crypto');
+const {Journal,Trace,needsReview}=require('../../src/access/trace');
+const {RedactionScope}=require('../../src/security/redaction');
+const {digest,readPrivate}=require('../../src/access/storage');
+const {progressSummary}=require('../../src/commands/commandSetProfile');
+jest.mock('vscode',()=>({workspace:{isTrusted:true}}));
+jest.setTimeout(90000);
+
+let root,journal,target,dir;
+const file=i=>'/public/images/file-'+String(i).padStart(6,'0')+'.jpg';
+const rows=n=>Array.from({length:n},(_,i)=>({path:file(i)}));
+const start=()=>new Trace(journal,target,'User','upload folder',()=>{});
+const open=async()=>{
+  const existing=new Journal(root,target.connectionId);
+  await existing.load();
+  return existing;
+};
+const pathFor=trace=>path.join(dir,trace.entry.operationId+'.record');
+beforeEach(async()=>{
+  root=await fs.mkdtemp(path.join(os.tmpdir(),'activity-records-'));
+  target={connectionId:randomUUID(),targetId:digest(randomUUID()),profile:'DEV',environment:'DEV'};
+  dir=path.join(root,'activity',target.connectionId);
+  journal=new Journal(root,target.connectionId);
+});
+afterEach(async()=>{
+  jest.restoreAllMocks();
+  await fs.rm(root,{recursive:true,force:true});
+});
+
+test('T56 redacted names remain separate and keep their original receipts after credentials change',async()=>{
+  const trace=start();
+  const scope=new RedactionScope();
+  const a=randomUUID(),b=randomUUID();
+  const paths=[a,b].map(x=>'/public/'+x+'.txt');
+  const backupId=randomUUID();
+  try{
+    scope.register(a);
+    scope.register(b);
+    await trace.plan(paths.map(path=>({path})));
+    await trace.holdBackup(paths[0],backupId);
+  }finally{scope.dispose();}
+  trace.backupFinished(paths[0],backupId);
+  await trace.mark(paths[0],'confirmed');
+  await trace.mark(paths[1],'sending');
+  const raw=await fs.readFile(pathFor(trace),'utf8');
+  expect(raw).not.toContain(a);
+  expect(raw).not.toContain(b);
+  const [restored]=(await open()).entries();
+  expect(restored.items).toEqual([
+    {path:'/public/[REDACTED].txt',state:'confirmed',backupId,backupPending:false},
+    {path:'/public/[REDACTED].txt',state:'unknown'},
+  ]);
+});
+
+test.each([1,32,64,65,257])('T56 plan with %i items keeps exact confirmed, uncertain and remaining states',async count=>{
+  const trace=start();
+  await trace.plan(rows(count));
+  await trace.plan(rows(count));
+  const n=Math.min(35,count-1);
+  for(let i=0;i<n;++i){
+    await trace.mark(file(i),'sending');
+    await trace.mark(file(i),'confirmed',digest(file(i)));
+  }
+  await trace.mark(file(n),'sending');
+  const current=journal.entries();
+  expect(current).toHaveLength(1);
+  expect(current[0].items).toHaveLength(count);
+  if(count>64){
+    expect(progressSummary(current)).toContain(n+' confirmed');
+    expect(progressSummary(current)).toContain((count-n-1)+' remaining');
+    expect((await fs.readdir(dir)).filter(n=>n.endsWith('.items'))).toHaveLength(Math.ceil(count/32));
+  }
+  const restart=await open();
+  await restart.clearCompleted();
+  const [entry]=restart.entries();
+  expect(entry).toMatchObject({operationId:trace.entry.operationId,status:'unknown',interrupted:true});
+  expect(entry.items).toHaveLength(count);
+  for(const [index,row] of entry.items.entries()){
+    expect(row.path).toBe(file(index));
+    expect(row.state).toBe(index<n?'confirmed':index===n?'unknown':'not_sent');
+    if(index<n)expect(row.sha256).toBe(digest(file(index)));
+  }
+  expect(await fs.readdir(dir)).toEqual([path.basename(pathFor(trace))]);
+  const final=await open();
+  expect(final.entries()).toEqual([entry]);
+  await final.review(entry.operationId);
+  await final.clearCompleted();
+  expect(await fs.readdir(dir)).toEqual([]);
+});
+
+test('T56 an interrupted header update cannot authorize an appended row',async()=>{
+  const trace=start();
+  await trace.plan(rows(95));
+  await trace.mark(file(94),'confirmed');
+  const rename=fs.rename;
+  const deny=jest.spyOn(fs,'rename').mockImplementation(async(from,to)=>{
+    if(to===pathFor(trace))throw Object.assign(new Error('Synthetic full disk'),{code:'ENOSPC'});
+    return rename(from,to);
+  });
+  await expect(trace.plan([{path:file(95)}])).rejects.toMatchObject({code:'ENOSPC'});
+  deny.mockRestore();
+  const original=await open();
+  const [entry]=original.entries();
+  expect(entry.items).toHaveLength(95);
+  expect(entry.items.at(-1)).toMatchObject({path:file(94),state:'confirmed'});
+  expect(entry.status).toBe('partial');
+});
+
+test('T56 before a failed send no file is marked sent, after a failed acknowledgement verification remains mandatory',async()=>{
+  const trace=start();
+  await trace.plan(rows(100));
+  const name=pathFor(trace)+'.32.items';
+  const deny=()=>{
+    const rename=fs.rename;
+    return jest.spyOn(fs,'rename').mockImplementation(async(from,to)=>{
+      if(to===name)throw Object.assign(new Error('Full'),{code:'ENOSPC'});
+      return rename(from,to);
+    });
+  };
+  let fail=deny();
+  await expect(trace.mark(file(47),'sending')).rejects.toMatchObject({code:'state_unavailable'});
+  fail.mockRestore();
+  expect((await readPrivate(name)).items[15].state).toBe('not_sent');
+  await trace.mark(file(48),'sending');
+  fail=deny();
+  await trace.mark(file(48),'confirmed');
+  fail.mockRestore();
+  expect(trace.entry.items[48].state).toBe('confirmed');
+  expect(trace.entry.warning).toBe('activity_write_failed');
+  const [entry]=(await open()).entries();
+  expect(entry.items[47].state).toBe('not_sent');
+  expect(entry.items[48].state).toBe('unknown');
+  expect(needsReview(entry)).toBe(true);
+});
+
+test.each(['missing','wrong operation','wrong index','damaged'])('T56 %s Activity page cannot be mistaken for an empty batch',async fault=>{
+  const a=start(),b=start();
+  await a.plan(rows(70));
+  await b.plan(rows(70));
+  const part=pathFor(a)+'.32.items';
+  if(fault==='missing')await fs.unlink(part);
+  if(fault==='wrong operation')await fs.copyFile(pathFor(b)+'.32.items',part);
+  if(fault==='wrong index')await fs.copyFile(pathFor(a)+'.0.items',part);
+  if(fault==='damaged')await fs.writeFile(part,'malformed');
+  await expect(open()).rejects.toMatchObject({code:'state_invalid'});
+  expect((await fs.stat(pathFor(a))).size).toBeGreaterThan(0);
+});
+
+test('T56 oversized completed batches remain reviewable and clean up their own pages',async()=>{
+  const trace=start();
+  const paths=Array.from({length:1100},(_,i)=>({path:'/'+String(i)+'/'+'x'.repeat(3970)}));
+  await trace.plan(paths);
+  await trace.mark(paths[1].path,'confirmed');
+  await trace.finish('cancelled');
+  const first=await open();
+  expect(first.entries()[0]).toMatchObject({status:'partial',operationId:trace.entry.operationId});
+  expect(first.entries()[0].items).toEqual(trace.entry.items);
+  expect((await fs.readdir(dir)).filter(n=>n.endsWith('.items'))).toHaveLength(Math.ceil(paths.length/32));
+  await first.clearCompleted();
+  expect(await fs.readdir(dir)).toEqual([]);
+});
+
+test('T38 T56 page replacement bounds actual bytes while preserving every 256-file checkpoint',async()=>{
+  const trace=start();
+  const rename=fs.rename;
+  let bytes=0,saves=0;
+  const count=256;
+  jest.spyOn(fs,'rename').mockImplementation(async(from,to)=>{
+    if(path.dirname(to)===dir){bytes+=(await fs.stat(from)).size;saves++;}
+    return rename(from,to);
+  });
+  const began=performance.now();
+  await trace.plan(rows(count));
+  for(let i=0;i<count;i++){
+    await trace.mark(file(i),'sending');
+    await trace.mark(file(i),'confirmed',digest(file(i)));
+  }
+  await trace.finish('completed');
+  const elapsedMs=Math.round(performance.now()-began);
+  expect(trace.entry.warning).toBeUndefined();
+  expect(saves).toBe(2*count+Math.ceil(count/32)+2);
+  expect(bytes).toBeLessThan(16000*count);
+  expect((await open()).entries()[0].items.every(item=>item.state==='confirmed')).toBe(true);
+  console.log(JSON.stringify({checkpointFiles:count,saves,bytes,elapsedMs}));
+});

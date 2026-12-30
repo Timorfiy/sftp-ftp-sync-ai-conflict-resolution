@@ -3,7 +3,8 @@ import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { redactText } from '../security/redaction';
-import { codeError, readPrivate, SerialWrites, writePrivate } from './storage';
+import { codeError, SerialWrites } from './storage';
+import { ActivityRecords } from './activityRecords';
 
 export type Source = 'User' | 'AI' | 'Save' | 'Watcher' | 'Open' | 'System';
 type Step = 'not_sent' | 'sending' | 'confirmed' | 'refused' | 'unknown' | 'conflict' | 'skipped' | 'unchanged';
@@ -16,6 +17,7 @@ interface Mutation {
   sha256?: string;
   backupId?: string;
   backupPending?: boolean;
+  releaseStarted?: true;
 }
 export interface TraceTarget {
   connectionId: string;
@@ -39,6 +41,7 @@ export interface Entry extends TraceTarget {
   databaseId?: string;
   transactionAction?: 'begin' | 'commit' | 'rollback';
   transactionState?: 'none' | 'active' | 'committed' | 'rolledBack' | 'unknown';
+  transactionOpen?: true;
   transactionChange?: 'implicitCommit' | 'ended' | 'endedAfterError' | 'restarted' | 'boundaryRechecked' | 'chained';
   previousTransactionState?: 'committed' | 'rolledBack' | 'unknown';
   verified?: false;
@@ -61,6 +64,7 @@ const idPattern = /^[a-f\d-]{36}$/i;
 /** One replaceable record per operation. Disjoint transfers do not rewrite each other's history. */
 export class Journal {
   private data = new Map<string, Entry>();
+  private records = new ActivityRecords();
   private writes = new SerialWrites();
   private loaded?: Promise<void>;
   private readonly directory: string;
@@ -83,10 +87,16 @@ export class Journal {
     for (const name of names) {
       if (!/^[\da-f-]{36}\.record$/i.test(name)) continue;
       const id = name.slice(0, -7);
-      const entry = await readPrivate(this.file(id)) as Entry;
+      const entry = await this.records.read(this.file(id));
       if (!entry || entry.connectionId !== this.connectionId || entry.operationId !== id ||
         !Array.isArray(entry.items) || !Number.isFinite(entry.time)) {
         throw codeError('state_invalid', 'Activity could not be verified. Inspect private storage before sending changes.');
+      }
+      const activeTransaction = entry.transactionOpen;
+      if (activeTransaction) {
+        delete entry.transactionOpen;
+        entry.verifyPreviousChanges = true;
+        entry.warning ??= 'transaction_interrupted';
       }
       if (entry.status === 'pending') {
         for (const item of entry.items) {
@@ -94,9 +104,10 @@ export class Journal {
           if (item.backupId && item.backupPending === undefined) item.backupPending = true;
         }
         const confirmed = entry.items.filter(item => item.state === 'confirmed').length;
-        const missingOutcome = confirmed > 0 && (entry.action.startsWith('ssh_') ||
+        const missingOutcome = confirmed > 0 && ((entry.action.startsWith('ssh_') && entry.exitCode === undefined) ||
           (entry.action.startsWith('db_') && !entry.transactionState));
         entry.status = missingOutcome || entry.items.some(item => item.state === 'unknown') ? 'unknown'
+          : entry.exitCode !== undefined && entry.exitCode !== 0 ? 'failed'
           : entry.items.some(item => item.state === 'conflict') ? 'conflict'
             : confirmed > 0 ? (confirmed === entry.items.length ? 'completed' : 'partial') : 'cancelled';
         // Even a confirmed last step can lose the response before the group
@@ -105,9 +116,13 @@ export class Journal {
         if (entry.transactionState === 'active' || entry.transactionState === 'unknown') entry.verifyPreviousChanges = true;
         entry.ended = Date.now();
         delete entry.phase;
-        await writePrivate(this.file(id), entry);
-      }
+        await this.records.write(this.file(id), entry);
+      } else if (activeTransaction) await this.records.write(this.file(id),entry);
       this.data.set(id, entry);
+    }
+    for (const name of names) {
+      const part = /^([\da-f-]{36})\.record\.(0|[1-9]\d{0,8})\.items$/i.exec(name);
+      if (part) await this.records.cleanUnused(this.file(part[1]), Number(part[2]));
     }
     await this.prune(100);
   }
@@ -115,18 +130,19 @@ export class Journal {
     return [...this.data.values()].sort((a, b) => b.time - a.time);
   }
   private async prune(keep: number) {
-    for (const entry of this.entries().filter(e => !needsReview(e)).slice(keep)) {
+    for (const entry of this.entries().filter(e => !e.transactionOpen && !needsReview(e)).slice(keep)) {
       await fs.promises.unlink(this.file(entry.operationId)).catch(error => {
         if (error.code !== 'ENOENT') throw error;
       });
+      await this.records.removePages(this.file(entry.operationId));
       this.data.delete(entry.operationId);
     }
   }
-  async save(entry: Entry): Promise<void> {
+  async save(entry: Entry, index?: number): Promise<void> {
     await this.load();
     return this.writes.run(async () => {
       if (entry.connectionId !== this.connectionId) throw codeError('state_invalid', 'Wrong Activity destination.');
-      await writePrivate(this.file(entry.operationId), entry);
+      await this.records.write(this.file(entry.operationId), entry, index);
       this.data.set(entry.operationId, entry);
       if (entry.ended && this.data.size > 100) await this.prune(100);
       this.changed(entry);
@@ -139,14 +155,46 @@ export class Journal {
   }
   async review(id: string): Promise<void> {
     const entry = this.data.get(id);
-    if (!entry || !entry.ended || entry.status === 'pending') return;
+    if (!entry || !entry.ended || entry.status === 'pending' || entry.transactionOpen) return;
     await this.save({ ...entry, reviewed: true });
+  }
+  /** Called after verifying one specific protected copy, before releasing it.
+   * A failure of the final review write must allow a safe, scoped retry. */
+  async beginRelease(id:string,backupId:string) {
+    const entry = this.data.get(id);
+    if (!entry?.ended || entry.reviewed || !entry.items.some(item=>item.backupId===backupId)) {
+      throw codeError('state_invalid','Review the current Activity record before releasing a copy.');
+    }
+    await this.save({...entry,items:entry.items.map(item=>item.backupId===backupId ? {...item,releaseStarted:true} : item)});
+  }
+  /** IDs are Activity operation IDs only. Never persist a live transaction handle. */
+  async closeTransaction(operations: Iterable<string>, verifiedEnd: boolean) {
+    await this.writes.run(async()=>{
+      for (const id of operations) {
+        const entry = this.data.get(id);
+        if (!entry?.transactionOpen) continue;
+        delete entry.transactionOpen;
+        if (!verifiedEnd) {
+          entry.verifyPreviousChanges = true;
+          entry.warning ??= 'transaction_interrupted';
+        }
+        try { await this.records.write(this.file(id),entry); }
+        catch {
+          // A still-open marker on disk will require review on startup.
+          entry.warning = 'activity_write_failed';
+          entry.verifyPreviousChanges = true;
+        }
+        this.changed(entry);
+      }
+      if (this.data.size > 100) await this.prune(100).catch(()=>undefined);
+    });
   }
   flush() { return this.writes.flush(); }
 }
 
 export class Trace {
   readonly entry: Entry;
+  private indices = new Map<string, number>();
   private writes = new SerialWrites();
   private started = false;
   constructor(private journal: Journal, target: TraceTarget, source: Source, action: string,
@@ -158,8 +206,19 @@ export class Trace {
     this.entry = {
       connectionId: target.connectionId, targetId: target.targetId, profile: target.profile && safePath(target.profile),
       environment: target.environment, operationId: ids.operationId || randomUUID(), requestId: ids.requestId,
-      time: Date.now(), action, source, status: 'pending', items: paths.map(file => ({ path: safePath(file), state: 'not_sent' })),
+      time: Date.now(), action, source, status: 'pending', items: [],
     };
+    for (const file of paths) this.itemIndex(file);
+  }
+  private itemIndex(file:string, destination?:string) {
+    // Display paths can be identical after redaction or truncation. Keep the
+    // exact lookup key only in this operation, never in the durable entry.
+    const existing = this.indices.get(file);
+    if (existing !== undefined) return existing;
+    const index = this.entry.items.length;
+    this.entry.items.push({path:safePath(file),state:'not_sent',...(destination?{destination:safePath(destination)}:{})});
+    this.indices.set(file,index);
+    return index;
   }
   async start() {
     this.guard();
@@ -173,13 +232,10 @@ export class Trace {
   async plan(paths: {path:string;destination?:string}[]) {
     this.guard();
     await this.writes.run(async()=>{
-      for (const {path,destination} of paths) {
-        const name = safePath(path);
-        if (!this.entry.items.some(item=>item.path===name)) {
-          this.entry.items.push({path:name,state:'not_sent',...(destination?{destination:safePath(destination)}:{})});
-        }
-      }
-      await this.journal.save(this.entry);
+      const previous = this.entry.items.length;
+      for (const {path,destination} of paths) this.itemIndex(path,destination);
+      const added = this.entry.items.length - previous;
+      if (added || !this.started) await this.journal.save(this.entry,added===1?previous:undefined);
       this.started=true;
     });
     this.guard();
@@ -195,19 +251,17 @@ export class Trace {
    * conveys nothing about whether the destination has been changed. */
   async holdBackup(file: string, backupId: string): Promise<void> {
     this.guard();
-    const name = safePath(file);
     await this.writes.run(async () => {
-      const row = this.entry.items.find(item => item.path === name);
-      if (!idPattern.test(backupId) || this.entry.ended || row?.backupPending) {
+      const index = this.itemIndex(file);
+      const item = this.entry.items[index];
+      if (!idPattern.test(backupId) || this.entry.ended || item.backupPending) {
         throw codeError('state_unavailable', 'Check the backup and its operation in Activity before proceeding.');
       }
-      const item: Mutation = row || {path:name,state:'not_sent'};
-      if (!row) this.entry.items.push(item);
       const previous = {...item};
       item.backupId = backupId;
       item.backupPending = true;
       try {
-        await this.journal.save(this.entry);
+        await this.journal.save(this.entry,index);
         this.started = true;
       } catch {
         item.backupId = previous.backupId;
@@ -218,9 +272,9 @@ export class Trace {
     this.guard();
   }
   backupFinished(file: string, backupId: string, notRegistered = false): void {
-    const name = safePath(file);
-    const item = this.entry.items.find(step => step.path === name && step.backupId === backupId);
-    if (!item) return;
+    const index = this.indices.get(file);
+    const item = index !== undefined && this.entry.items[index];
+    if (!item || item.backupId !== backupId) return;
     if (notRegistered) {
       delete item.backupId;
       delete item.backupPending;
@@ -228,16 +282,15 @@ export class Trace {
   }
   async mark(file: string, state: Step, sha256?: string, backupId?: string) {
     if (state === 'sending') this.guard();
-    const name = safePath(file);
     await this.writes.run(async () => {
-      const row = this.entry.items.find(item => item.path === name);
-      const item: Mutation = row || { path: name, state: 'not_sent' };
-      if (!row) this.entry.items.push(item);
+      const index = this.itemIndex(file);
+      const item = this.entry.items[index];
       item.state = state;
+      if (state==='confirmed' && this.entry.transactionState==='active') this.entry.transactionOpen = true;
       if (sha256 && /^[\da-f]{64}$/i.test(sha256)) item.sha256 = sha256;
       if (backupId && idPattern.test(backupId)) item.backupId = backupId;
       try {
-        await this.journal.save(this.entry);
+        await this.journal.save(this.entry,index);
         this.started = true;
       } catch (error) {
         if (state === 'sending') {
@@ -258,6 +311,10 @@ export class Trace {
       if (!this.started || this.entry.ended) return;
       const { items } = this.entry;
       for (const item of items) if (item.state === 'sending') item.state = 'unknown';
+      if (outcome === 'completed' && this.entry.source !== 'AI') {
+        if (items.some(item=>item.state==='conflict')) outcome = 'conflict';
+        else if (items.some(item=>item.state==='not_sent')) outcome = 'cancelled';
+      }
       this.entry.status = items.some(item => item.state === 'unknown') ? 'unknown'
         : (outcome === 'failed' || outcome === 'cancelled') && items.length > 1 &&
           items.some(item => item.state === 'confirmed') ? 'partial' : outcome;

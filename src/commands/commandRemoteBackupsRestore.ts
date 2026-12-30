@@ -83,9 +83,9 @@ export default checkCommand({
       const ctx = await backupContext(service, config, true);
       const { remoteFs } = ctx;
       const { sha256 } = await checkedBackupSource(ctx, item);
-      const targetHash = async () => {
+      const targetHash = async (reserveMissing?: (path: string) => void) => {
         guard();
-        const stat = await inspectPath(remoteFs, name, FileType.File, guard);
+        const stat = await inspectPath(remoteFs, name, FileType.File, guard, reserveMissing);
         if (!stat) return;
         if (item.deleted) throw new Error('A new file now occupies this name. It will not be overwritten.');
         return hashStream(await remoteFs.get(name));
@@ -108,13 +108,13 @@ export default checkCommand({
       const release = reservePaths(config, [name]);
       try {
         const selected = await checkedBackupSource(ctx, item);
-        if (selected.sha256 !== sha256 || await targetHash() !== before) {
+        if (selected.sha256 !== sha256 || await targetHash(release.include) !== before) {
           throw new Error('The backup or destination changed. Review both versions again.');
         }
         const snapshot = await snapshotBackup(selected.fs, item.backupPath, sha256, guard);
         try {
           const parent = posix.dirname(name);
-          if (!before && !await inspectPath(remoteFs, parent, FileType.Directory, guard)) {
+          if (!before && !await inspectPath(remoteFs, parent, FileType.Directory, guard, release.include)) {
             await changeRemote(parent, guard, () => remoteFs.ensureDir(parent));
           }
           const protection = copyRequired ? await prepareBackup(ctx, name, {

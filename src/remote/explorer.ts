@@ -5,12 +5,12 @@ import { UResource } from '../core';
 import type { ProjectControls } from '../access/controls';
 import { projectDescription, rootMenu, treeCaption } from '../access/presentation';
 import { Project } from '../access/project';
-import { ask, confirm, Dismissed } from '../access/choices';
+import { ask, Dismissed } from '../access/choices';
 import { requireTrust, validRelative } from '../access/guards';
 import { codeError } from '../access/storage';
 import { redactedErrorMessage } from '../security/redaction';
 import { RemoteDocuments } from './documents';
-import { removeRemoteFile, renameRemoteFile } from './fileActions';
+import { moveRemoteFiles, removeRemoteFile, renameRemoteFile } from './fileActions';
 import { RemoteTransfers } from './transfers';
 import { closeDirectoryCursor, remoteFiles } from './files';
 import { textEncoding } from './text';
@@ -210,26 +210,11 @@ export class RemoteView {
       await this.transfers.upload(project,dir,uris);
       return;
     }
-    const files = sources.map(item=>this.node(project,item));
-    if (files.some(node=>node?.kind !== 'file')) throw new Error('Only files from this live connection can be moved.');
-    const guard = project.guard();
-    try {
-      await confirm(project.label + ' · Move ' + files.length + ' files?', 'Move', 'Destination · ' + dir);
-      guard();
-      await project.run(project.config,'move',dir,async()=>{
-        for (const file of files) {
-          const from = file!.path, to = posix.join(dir,posix.basename(from));
-          const check = () => { guard(); this.documents.assertClean(project,from); this.documents.assertClean(project,to); };
-          check();
-          const service = remoteFiles(project,{owner:'user',signal:project.signal,check,encoding:file=>textEncoding(project,file)});
-          const stat = await service.stat(from,true);
-          if (!stat?.revision) throw new Error('Read the source again before moving.');
-          await service.move(from,to,stat.revision);
-          await this.documents.changed(project,from);
-          await this.documents.changed(project,to);
-        }
-      });
-      this.ui.projects.changed(project,'state');
-    } catch (error) { if (!(error instanceof Dismissed)) throw error; }
+    const files = sources.map(item=>{
+      const node = this.node(project,item);
+      if (node?.kind !== 'file') throw new Error('Only files from this live connection can be moved.');
+      return node.path;
+    });
+    await moveRemoteFiles(project,this.documents,files,dir);
   }
 }

@@ -8,6 +8,21 @@ type Group = Trace | AbortSignal;
 const claims = new Set<{ endpoint: string; names: string[]; parents: string[]; group?: Group }>();
 const normalized = (name:string) => path.posix.resolve('/', name).replace(/\/?$/, '/');
 const preparations = new WeakMap<Group, SerialWrites>();
+const diagnosticCounts = new WeakMap<object,number>();
+export const diagnosticLimit = 2;
+
+/** Manual connection tests and MCP diagnostics share one per-project cap.
+ * Continuations, cancellation and open personal channels do not consume it. */
+export function reserveDiagnostic(project:object) {
+  const active = diagnosticCounts.get(project) || 0;
+  if (active >= diagnosticLimit) return;
+  diagnosticCounts.set(project,active+1);
+  return () => {
+    const remaining = (diagnosticCounts.get(project) || 1)-1;
+    if (remaining) diagnosticCounts.set(project,remaining);
+    else diagnosticCounts.delete(project);
+  };
+}
 
 function directoryGroup() {
   const trace = currentTrace();

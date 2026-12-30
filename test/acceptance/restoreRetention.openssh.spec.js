@@ -69,6 +69,41 @@ async function move(f,from,to) {
 }
 
 suite.each(['local','remote'])('T24 T56 Local overwrite with %s backups',location=>{
+  test('T44 R16 restoring siblings into a missing subtree reserves the first absent parent',()=>
+    using({mode:'Local',stage:false,location},async f=>{
+      const base='removed',inside=base+'/folder';
+      const fileA=inside+'/first.txt',fileB=inside+'/second.txt';
+      await f.fx.sftp.mkdir(f.absolute(base));
+      await f.fx.sftp.mkdir(f.absolute(inside));
+      for (const [file,body] of [[fileA,A],[fileB,B]]){
+        await f.put(file,body);
+        await f.manual(file);
+      }
+      const [copyA]=await f.items(fileA,true),[copyB]=await f.items(fileB,true);
+      await f.fx.sftp.rmdir(f.absolute(inside),false);
+      await f.fx.sftp.rmdir(f.absolute(base),false);
+      const server=await f.current(),ensure=server.ensureDir.bind(server);
+      let start,release,attempts=0;
+      const waiting=new Promise(resolve=>{start=resolve;});
+      const proceed=new Promise(resolve=>{release=resolve;});
+      jest.spyOn(server,'ensureDir').mockImplementation(async target=>{
+        if(target===f.absolute(inside)&&++attempts===1){start();await proceed;}
+        return ensure(target);
+      });
+      const owner=f.restore(copyA);
+      let refused;
+      try{
+        await Promise.race([waiting,owner.then(()=>{throw Error('Missing fixture barrier');})]);
+        refused=await f.restore(copyB).then(()=>false,error=>error.code);
+      }finally{release();await owner;}
+      expect({refused,attempts}).toEqual({refused:'path_busy',attempts:1});
+      expect(await f.bytes(fileA)).toEqual(A);
+      expect(await f.copyBytes(copyB)).toEqual(B);
+      await f.restore(copyB);
+      expect(await f.bytes(fileB)).toEqual(B);
+      expect(attempts).toBe(1);
+    }));
+
   test('R13 unavailable backup receipt is a warning, with no phantom ID or duplicate upload',()=>
     using({mode:'Local',stage:false,location},async f=>{
       const file='optional.txt';
@@ -90,6 +125,40 @@ suite.each(['local','remote'])('T24 T56 Local overwrite with %s backups',locatio
 
 suite.each(pairs)('T24 T56 %s with %s backups',(mode,location)=>{
   const fixture=(options,work)=>using({mode,location,versions:1,...options},work);
+
+  test.each(['decision','final'])('R17 retry a review after storage fails on its %s write',phase=>
+    fixture({},async f=>{
+      const file='review-retry.txt',name=f.absolute(file);
+      await f.put(file,A);
+      await f.manual(file);
+      const [copy]=await f.items(file,true);
+      const trace=new Trace(f.p.journal,f.p.traceTarget(),'User','restore',f.p.guard());
+      await withTrace(trace,async()=>{
+        await protectRestoreSource(f.context(),name,copy.id,copy.sha256);
+        await trace.mark(name,'sending',copy.sha256,copy.id);
+      });
+      const receipt=await restart(f,true);
+      expect(receipt.status).toBe('unknown');
+      const save=f.p.journal.save.bind(f.p.journal);
+      const denied=jest.spyOn(f.p.journal,'save').mockImplementation(async row=>{
+        if(phase==='final'?row.reviewed:row.items.some(item=>item.releaseStarted)){
+          throw Object.assign(new Error('Synthetic full disk'),{code:'ENOSPC'});
+        }
+        await save(row);
+      });
+      try {await expect(review(f,receipt)).rejects.toMatchObject({code:'ENOSPC'});}
+      finally {denied.mockRestore();}
+      const waiting=await restart(f,true);
+      expect(needsReview(waiting)).toBe(true);
+      expect(!!waiting.items[0].releaseStarted).toBe(phase==='final');
+      expect((await f.versionsFor(file))[0].protected).toBe(phase==='decision');
+      await f.p.journal.clearCompleted();
+      await review(f,waiting);
+      const done=await restart(f,true);
+      expect(done).toMatchObject({reviewed:true,status:'unknown',operationId:receipt.operationId});
+      expect(await f.copyBytes(copy)).toEqual(A);
+      expect((await f.versionsFor(file))[0].protected).toBe(false);
+    }));
 
   test.each(['source','rollback'].flatMap(kind=>['not_sent','refused','confirmed'].map(state=>[kind,state])))
     ('R10 crash with a protected %s at %s retains the exact outcome and an actionable review', (kind,state)=>

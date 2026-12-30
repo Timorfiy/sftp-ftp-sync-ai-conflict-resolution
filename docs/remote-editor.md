@@ -51,6 +51,8 @@ For example, you edit `templates/header.php` while a colleague modifies the same
 
 After a confirmed deletion, rename or move, the extension removes the clean cached copy at the old path. It preserves any edits made during the operation. Check **Unpublished Changes** and the open editor before closing a tab. For a move, open the new path and compare versions before applying those edits.
 
+When dragging existing files to another Remote folder, check both paths for every file before you confirm. The extension verifies the versions again during the move. If one file changed or a destination became occupied, review the confirmed and remaining items in **Activity History**. Earlier moves may already be live.
+
 New typing during a save stays in the editor. Only the submitted revision can become published. An agent cannot replace a dirty editor buffer, a locally saved unpublished version or an unresolved conflict through the file tools. An independent shell session or another computer can still change server files.
 
 ## Source encoding and line endings

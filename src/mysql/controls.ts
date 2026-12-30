@@ -113,6 +113,7 @@ function choosePolicy(title: string) {
 }
 
 const failures: Record<string, string> = {
+  busy: 'Wait for or cancel an active diagnostic before testing this database.',
   db_transport_unavailable: 'This adapter needs TCP forwarding. For a Unix socket, use the server CLI separately if available.',
   db_tls_required: 'Enable verified TLS for the database connection beyond the SSH host.',
   db_tls_name_required: 'Use the database DNS name matching its certificate for verified TLS.',

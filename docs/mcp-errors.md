@@ -46,7 +46,8 @@ A code may appear as an operation error, an item status, a capability reason or 
 | `message_too_large`, `edit_too_large` | Reduce the serialized request, scope or edit. Never truncate a command, SQL statement or replacement to force it through. |
 | `secret_input`, `protected_content` | Use editor credential prompts. A protected value cannot be sent in a tool argument or returned as ordinary text. |
 | `operation_failed`, `outcome_unknown`, `verification_required` | Inspect the exact request and current effect. Verify independently before considering new work. |
-| `delivery_interrupted` | Check [Activity History](recovery.md#activity-history) for the recorded database acknowledgement. Verify the affected data in an independent session before marking delivery reviewed. |
+| `delivery_interrupted` | Check [Activity History](recovery.md#activity-history) for the acknowledged items. Verify the affected files, command effects or database rows before marking delivery reviewed. |
+| `transaction_interrupted` | The connection closed between statements without a confirmed transaction outcome. Verify prior changes in a new authorized session. |
 
 ## Files and recovery
 
@@ -107,7 +108,8 @@ Local file items and conflicts can explain a decision in `reason`. A stale confl
 | `unsafe_integer`, `db_parameters_unsupported`, `db_prepare_failed`, `db_syntax` | Pass exact large values as strings and use supported placeholders in a single statement. Check preparation before execution. |
 | `local_infile_disabled` | The driver will not open local files requested by a database server. Use a separate approved data workflow. |
 | `db_query_rejected`, `db_deadlock`, `db_lock_timeout` | Inspect the server error category and transactionState. Only an explicitly active transaction can continue. |
-| `db_session_limit`, `transaction_unavailable` | Finish or close idle transactions. An old ID cannot revive a lost connection. |
+| `db_session_limit` | Finish an open transaction or wait for an available database session. |
+| `transaction_unavailable` | The old ID cannot resume this transaction. Verify earlier effects in an independent session before starting new work. |
 | `db_connection_lost`, `db_timeout`, `db_outcome_unknown`, `db_result_incomplete`, `commit_unknown` | No automatic replay. Verify effects through a fresh authorized session. Closing a stream is not confirmed rollback. |
 | `db_packet_limit`, `db_metadata_limit` | The input packet or metadata exceeded limits. Confirm the outcome and select smaller columns or ranges. |
 | `result_limit`, `row_limit`, `field_limit`, `column_limit`, `binary_limit` | The result contains omitted values or rows. Check truncated and cursor. Narrow subsequent reads without rerunning a mutation. |

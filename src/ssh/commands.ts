@@ -111,7 +111,7 @@ export async function executeSsh(project: Project, input: ToolData, ctx: Operati
     ctx.fail(stopped === 'timeout' ? 'command_timeout' : 'command_unknown',
       'The command may still be running. Verify its effects before retrying.','unknown',{...status,truncated:true});
   }
-  await ctx.confirmed();
+  await ctx.confirmed(exitCode);
   if (protectedProgram && exitCode === 125 && action && !ctx.signal.aborted &&
       await inspectAction(ssh,action,ctx) !== policy.actionPins?.[action.id]) {
     ctx.check();

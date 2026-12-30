@@ -2,8 +2,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { randomUUID } from 'crypto';
-import { getConfigPath, loadConfigEntries } from '../modules/config';
-import { createFileService, disposeFileService, migrateLoadedServiceCredentials, setInvalidContexts } from '../modules/serviceManager';
+import { getConfigPath, loadConfigEntries, previewConfigEntries } from '../modules/config';
+import { createFileService, disposeFileService, getBasePath, migrateLoadedServiceCredentials, setInvalidContexts } from '../modules/serviceManager';
 import { setConfigurationReload } from '../modules/fileActivityMonitor';
 import { localPathContains, localPathKey, registerLocalPathRoot } from '../helper/localPaths';
 import { setContextValue } from '../host';
@@ -90,12 +90,45 @@ interface Folder {
   release?: () => Promise<void>;
   releasePath: () => void;
   ready: boolean;
-  localReloads?: number;
+  reloading?: { count: number; unchanged: Set<Project> };
   watchers: vscode.Disposable[];
   queue: SerialWrites;
   services: Map<string, { project: Project; signature: string }>;
   configurations: any[];
   failed?: string;
+}
+
+/** A changed child can take ownership from a parent, and a removed child
+ * must not fall through to its parent while routing is being rebuilt. */
+function unchangedLocals(folder: Folder, loaded?: ReturnType<typeof previewConfigEntries>): Set<Project> {
+  const keep = new Set<Project>();
+  const pending = folder.reloading;
+  if (!folder.ready || (pending && !pending.unchanged.size)) return keep;
+  const locals = [...folder.services.values()].filter(({project}) => !project.isRemote && !project.retired);
+  if (locals.length < 2 || locals.some(({project}) => !project.saved.localKey || !project.service.baseDir)) return keep;
+  const workspace = folder.store.workspace;
+  const next = loaded ?? previewConfigEntries(workspace);
+  if (!next || next.errors.some(error => !error.context)) return keep;
+  const previous = new Map(locals.map(item => [item.project.saved.localKey, item]));
+  const changed = new Set(next.errors.map(error => getBasePath(error.context!, workspace)));
+  for (const raw of next.configs) {
+    const prior = previous.get(localIdentity(raw));
+    if (prior && !keep.has(prior.project) && prior.signature === digest(JSON.stringify(raw))) {
+      keep.add(prior.project);
+    } else changed.add(getBasePath(raw.context, workspace));
+  }
+  for (const {project} of locals) if (!keep.has(project)) changed.add(project.service.baseDir);
+  for (const root of changed) {
+    if (!localPathContains(workspace, root)) return new Set();
+    for (const project of keep) {
+      const base = project.service.baseDir;
+      if (localPathContains(base, root) || localPathContains(root, base)) keep.delete(project);
+    }
+  }
+  // Never expand access in response to a queued notification or a later
+  // read. All snapshots must agree on the same live Project object.
+  if (pending) for (const project of keep) if (!pending.unchanged.has(project)) keep.delete(project);
+  return keep;
 }
 
 export class Projects implements ProjectHost {
@@ -128,7 +161,8 @@ export class Projects implements ProjectHost {
 
   canUse(project: Project) {
     const folder = this.folders.get(localPathKey(project.service.workspace));
-    return !this.disposed && !!folder?.ready && !!folder.release && (!folder.localReloads || project.isRemote) &&
+    return !this.disposed && !!folder?.ready && !!folder.release &&
+      (!folder.reloading || project.isRemote || folder.reloading.unchanged.has(project)) &&
       folder.services.get(project.connectionId)?.project === project;
   }
   legacyCredential(project: Project, config: ServiceConfig): boolean {
@@ -246,7 +280,9 @@ export class Projects implements ProjectHost {
           [...service.dependencies].some(file=>localPathKey(file)===localPathKey(dependency));
         if (affected) project.dispose();
       }
-    } else folder.localReloads = (folder.localReloads || 0) + 1;
+    } else {
+      folder.reloading = { count: (folder.reloading?.count || 0) + 1, unchanged: unchangedLocals(folder) };
+    }
     app.fsCache.clear();
     return folder.queue.run(async () => {
       try {
@@ -266,7 +302,7 @@ export class Projects implements ProjectHost {
         setInvalidContexts(workspace, ['.']);
         void vscode.window.showErrorMessage('SFTP · Local services paused. Fix the project configuration or private storage.');
       } finally {
-        if (!dependency) folder.localReloads = (folder.localReloads || 1) - 1;
+        if (!dependency && folder.reloading && --folder.reloading.count === 0) folder.reloading = undefined;
         this.refresh();
         this.listeners.fire({event:'roots'});
       }
@@ -290,6 +326,9 @@ export class Projects implements ProjectHost {
     const workspace = store.workspace;
     const loaded = await loadConfigEntries(workspace);
     if (this.disposed || !this.folders.has(localPathKey(workspace))) return;
+    // An external writer may have changed the document again since the
+    // notification. Narrow access before rebuilding routes or saving state.
+    if (folder.reloading) folder.reloading.unchanged = unchangedLocals(folder, loaded);
     const {configs, errors} = loaded;
     folder.configurations = configs;
     const before = JSON.stringify(state);

@@ -296,6 +296,30 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
     });
   },25000);
 
+  test('T38 two slots are shared by manual, database and MCP diagnostics on one project',async()=>{
+    await ready();
+    const connection=p.sshClient;
+    const entered=[];
+    let resume;
+    const gate=new Promise(resolve=>{resume=resolve;});
+    const task=async transport=>{entered.push(transport);await gate;return 'complete';};
+    const checks=[p.diagnostic('ssh',task),p.diagnostic('ssh',task)];
+    try{
+      for(let i=0;i<100 && entered.length<2;i++)await new Promise(resolve=>setTimeout(resolve,10));
+      expect(entered).toHaveLength(2);
+      expect(p.pendingCount).toBe(2);
+      await expect(p.diagnostic('ssh',task)).rejects.toMatchObject({code:'busy'});
+      await expect(adapter.test(p,db)).rejects.toMatchObject({code:'busy'});
+      expect((await query(one,'SELECT 42')).error.code).toBe('busy');
+      expect(entered).toHaveLength(2);
+      expect(p.sshClient===connection).toBe(true);
+    }finally{resume();await Promise.all(checks);}
+    await expect(p.diagnostic('ssh',async()=>{throw new Error('test failure');})).rejects.toThrow('test failure');
+    expect(p.pendingCount).toBe(0);
+    await adapter.test(p,db);
+    expect((await query(one,'SELECT 42')).ok).toBe(true);
+  },15000);
+
   test('T29 dropped refusal before acceptance has no operation, channel or approval',async()=>{
     await ready();
     const requestId=randomUUID();
@@ -486,6 +510,59 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
       expect(await fromApplication()).toBe(1);
     });
   },25000);
+
+  test.each(['client','channel','revoke','switch','commit','rollback'])(
+    'T34 T56 %s between statements keeps acknowledged work until a known outcome or review',async phase=>{
+    await receiptTable(async (table,read)=>{
+      const current=intercept({ssh:p.sshClient});
+      const requestId=randomUUID();
+      const lookup=journal=>journal.entries().find(row=>row.requestId===requestId);
+      const normal=['commit','rollback'].includes(phase);
+      let step;
+      try {
+        const {transactionId}=(await transaction(one,'begin')).result;
+        step=await query(one,'UPDATE '+table+' SET n=n+1',{transactionId,requestId});
+        expect(step.result).toMatchObject({transactionState:'active',affectedRows:1});
+        expect((await query(one,'SELECT n FROM '+table,{transactionId})).ok).toBe(true);
+        await p.journal.clearCompleted();
+        expect(lookup(p.journal)).toMatchObject({transactionOpen:true,status:'completed',affectedRows:1});
+        const folder=path.join(root,'snapshot');
+        await fs.cp(path.join(bridge.store.root,'activity'),path.join(folder,'activity'),{recursive:true});
+        const reboot=new Journal(folder,p.connectionId);
+        await reboot.load();await reboot.clearCompleted();
+        expect(lookup(reboot)).toMatchObject({operationId:step.operationId,transactionState:'active',
+          verifyPreviousChanges:true,warning:'transaction_interrupted'});
+        expect(JSON.stringify(reboot.entries()).includes(transactionId)).toBe(false);
+        if(phase==='client')await one.close();
+        if(phase==='channel')current.stream.close();
+        if(phase==='revoke')await p.revoke();
+        if(phase==='switch'){
+          p.service.reloadWatcher=jest.fn();
+          await p.switchProfile('PROD',false);
+        }
+        if(normal)expect((await transaction(one,phase,transactionId)).ok).toBe(true);
+        await Promise.allSettled([...p.pending]);
+        expect(adapter.activeTransactions(p)).toBe(0);
+        expect(lookup(p.journal).transactionOpen).toBeUndefined();
+        if(!normal)expect(lookup(p.journal).verifyPreviousChanges).toBe(true);
+        await p.journal.clearCompleted();
+        if(normal)expect(lookup(p.journal)).toBeUndefined();
+        else{
+          const reopened=new Journal(bridge.store.root,p.connectionId);
+          await reopened.load();
+          expect(lookup(reopened)).toMatchObject({operationId:step.operationId,affectedRows:1,verifyPreviousChanges:true});
+          await reopened.review(step.operationId);
+          await reopened.clearCompleted();
+          expect(lookup(reopened)).toBeUndefined();
+        }
+      }finally{
+        current.restore();
+        if(phase==='switch'){await p.switchProfile(null,false);await ready();}
+        if(phase==='revoke'){await p.grant();context={...base,sessionId:p.sessionId};}
+      }
+      expect(await read()).toBe(phase==='commit'?1:0);
+    });
+  },30000);
 
   test('T14 T34 an interactive transaction can only be used by its initiating exchange',async()=>{
     await ready();
