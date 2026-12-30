@@ -38,7 +38,15 @@ For each batch of 1–100 saved paths, pass the workspace bucket, connection ID,
 
 Check `terminal`, `uploaded`, `total` and each reported item. A compact result can omit successful items. A skipped item has not been published. A warning about a failed ordinary backup or follow-up hook can accompany a confirmed upload. Do not resubmit it just because the warning is present. For unfinished work call `uploads_wait` or `files_wait` with the original operation ID.
 
-A transfer acknowledgement identifies the bytes handled by the upload. In Local, `remote_stat` is unavailable and the remote side in a conflict record remains the **captured pre-merge version**. For an independent check select the saved file and choose **SFTP: Diff Active File with Remote** in the editor, or ask the owner to download a separate comparison copy with the extension and compare its bytes. Do not overwrite your working file to check it. An agent without a separate authorized read path must report transfer confirmation only. It does not prove a separate program is serving the new page. Check the actual site in DEV, compare the remote bytes or use an authorized, version-bound check. For a PHP file confirm **Project Settings → Map Shell Directory**, then run `ssh_exec` with `action` set to `php.lint` and `parameters` containing the path **relative to the service** and `uploadOperationId` from this successful upload. A later upload of the same path cannot prove the earlier version.
+## Verify a Local upload
+
+The acknowledgement confirms the transfer. In a Local conflict, `remote.sha256` still describes the **captured pre-merge version**. The `remote_read` and `remote_stat` tools require a Remote connection.
+
+- To compare the current files, open the saved Local file and choose **SFTP: Diff Active File with Remote**. For a byte comparison, use the extension to download a separate copy. Keep the working file intact.
+- To check PHP syntax, confirm **Project Settings → Map Shell Directory**. Call `ssh_exec` with `action` set to `php.lint`. In `parameters`, include the path **relative to the service** and the `uploadOperationId` of this successful upload. A later upload cannot prove the earlier version.
+- To check what visitors see, open the affected page on the DEV site. A successful transfer alone cannot confirm the application's response.
+
+An agent without an independent authorized check must report transfer confirmation only.
 
 ## Resolve a Local conflict
 
@@ -48,7 +56,7 @@ A missing baseline, unavailable timestamp or remote change can pause an upload. 
 2. Read `conflicts_diff` and use `conflicts_read` on both `local` and `remote`. Continue at the exact `nextOffset` until the page is complete. Compare the captured remote text to the saved local candidate. Never reconstruct a file from a shortened diff or a redaction.
 3. Agree on the merged text. Use **one** branch. To replace the saved local candidate, call `conflicts_submit_local` with the complete UTF-8 text, current `expectedRevision` and `expectedLocalSha256`. If a person or agent has already saved the exact merged file, read it again and call `conflicts_acknowledge_local` with its current hash and revision. Preserve a Windows-1251 source encoding. Neither branch publishes by itself.
 4. Take the latest returned integer revision. Call `conflicts_resolve` with `action` set to `upload` or `cancel`. Every change has a distinct request UUID. Use the revision **returned by that resolution** as `expectedRevision` for `conflicts_wait`. Never increment it yourself.
-5. If `stale` is true, refresh and review again. Only `uploaded` confirms the conflict upload. Then wait for the **original upload operation**, check the batch and compare the server file. An unavailable snapshot, lost exchange or ambiguous version requires a fresh comparison.
+5. If `stale` is true, refresh and review again. Only `uploaded` confirms the conflict upload. Then wait for the **original upload operation**, check the batch and [compare the current server file](#verify-a-local-upload). An unavailable snapshot, lost exchange or ambiguous version requires a fresh comparison.
 
 ## Move a file and retire the old path
 

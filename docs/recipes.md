@@ -96,7 +96,13 @@ On a host without a usable private staging directory, the first replacement shou
 
 ## Text and binary files
 
-Choose Windows-1251 as the connection's default encoding and override individual UTF-8 files with **Choose Remote File Encoding**. For one DEV page containing the unique text `Старый заголовок`, ask the agent to read the file, check `encoding`, prepare `remote_patch` with that exact fragment and `newText` set to `Новый заголовок`, preview and then submit a fresh request with the same expected revision. Read the published bytes and recheck the encoding, original line endings and unmodified text. A character such as an emoji cannot be represented in Windows-1251. Keep the input, replace the character deliberately and compare again.
+Choose Windows-1251 as the connection's default encoding and override individual UTF-8 files with **Choose Remote File Encoding**. Try this on a DEV page containing the unique text `Старый заголовок`.
+
+1. Give the agent [read and write access](project-access.md#profile-and-destination) to the page's folder. Even a preview needs write access. After a permission change, refresh capabilities and read the page again.
+2. Check `encoding` and preview `remote_patch` with that exact fragment and `newText` set to `Новый заголовок`. Use a fresh request ID for the actual change and keep the same expected revision.
+3. Read the published file again. Check the encoding, original line endings and unmodified text. For an exact byte check, call `remote_stat` with `hash` set to `true` and compare the SHA-256 with the expected Windows-1251 bytes, including any final newline.
+
+Windows-1251 cannot represent an emoji. Keep the input, replace the character deliberately and compare again.
 
 Use [manual byte transfers](manual-transfers.md) for a PDF. Replace the selected remote file from disk, drag a pair of images onto the target directory and review name collisions. Skip existing matches if you only want additions. Download the file to an unused path and compare the bytes. Do not send binary data through a text patch.
 

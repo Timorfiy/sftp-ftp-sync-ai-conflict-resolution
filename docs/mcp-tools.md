@@ -88,7 +88,7 @@ Optional or conditional — none.
 {"ok":true,"workspaces":[{"bucket":"DEMO_BUCKET","name":"Demo","root":"/work/demo","connections":[{"connectionId":"SHOP","name":"Shop","profile":"DEV","environment":"DEV","fileMode":"local"},{"connectionId":"CATALOG","name":"Catalog","profile":null,"environment":"PROD","fileMode":"remote"}]}]}
 ```
 
-Match the requested root and connection. If ambiguous_workspace appears, choose one window. Never continue on a different root. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
+Match the requested root and connection. Copy the selected workspaces[].bucket value into the workspace argument of get_capabilities. If ambiguous_workspace appears, choose one window. Never continue on a different root. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
 
 ## get_capabilities
 
@@ -148,7 +148,7 @@ Optional or conditional — **timeoutSeconds** integer 1–60 (default 30).
 {"ok":true,"workspace":"DEMO_BUCKET","terminal":true,"total":1,"uploaded":1,"files":[],"operationId":"10000000-0000-4000-8000-000000000101","requestId":"10000000-0000-4000-8000-000000000001"}
 ```
 
-Compare uploaded with total and read every reported file. A compact success omits successful paths. A missing result requires checking the actual server. Waiting again does not repeat the operation. Use only a current cursor where supported.
+Compare uploaded with total and read every reported file. A compact success omits successful paths. For independent verification of a Local file, ask the owner to use SFTP: Diff Active File with Remote. The remote_read and remote_stat tools require Remote. Waiting again does not repeat the operation. Use only a current cursor where supported.
 
 ## files_wait
 
@@ -228,7 +228,7 @@ Optional or conditional — none.
 {"ok":true,"conflictId":"CONFLICT_ID","revision":1,"path":"index.php","status":"pending","local":{"sha256":"05b552f541a239e80d727ba7e79aa52b2f68333aa06c46aa86c7030617a28670"},"remote":{"sha256":"fc2fab1b2c512ac391c1559d7a8474d062ae586cb600ce820154ec8527d40ad7"}}
 ```
 
-Check capture state and the latest integer revision in Local. A missing or inaccessible conflict returns not_found. Metadata-only access hides file hashes. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
+Check capture state and the latest integer revision in Local. The remote.sha256 value identifies the captured server file, even after a merge. A missing or inaccessible conflict returns not_found. Metadata-only access hides file hashes. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
 
 ## conflicts_read
 
@@ -648,7 +648,7 @@ Optional or conditional — none.
 {"ok":true,"databases":[{"databaseId":"DATA","alias":"Inventory","policy":"askEveryTime","state":"readyToTest"}]}
 ```
 
-Select an authorized alias only. The owner chooses login and TLS settings. An empty list means no authorized database alias is available. readyToTest indicates that a connection attempt is possible. It does not confirm a successful login and can remain unchanged after a successful query. Verify a connection with Test Database in the editor or check the result of an authorized query. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
+Select an authorized alias only. The owner chooses login and TLS settings. An empty list means no authorized database alias is available. readyToTest indicates that a connection attempt is possible. It can remain unchanged after a successful query, and get_capabilities can still report forwarding as unknown. Use Test Database in the editor to verify a connection. For the actual SQL outcome, check db_query or db_wait. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
 
 ## db_transaction
 
@@ -708,7 +708,7 @@ Optional or conditional — **timeoutSeconds** integer 1–60 (default 30), **cu
 {"ok":true,"status":"completed","terminal":true,"operationId":"10000000-0000-4000-8000-000000000112","requestId":"10000000-0000-4000-8000-000000000012","result":{"transactionState":"active","transactionId":"10000000-0000-4000-8000-000000000601","resultSet":0,"rows":[[1,"alpha"]],"rowCount":1,"truncated":false}}
 ```
 
-For more rows include the latest cursor and original operationId. Consume in order without replaying SQL. Discard a cursor after use. Once the operation is terminal a cursor can still lead to more result sets. Check cursor_expired, transactionState and truncated. Waiting again does not repeat the operation. Use only a current cursor where supported.
+Keep the original authenticated exchange. Chats sharing that exchange can access the same retained result. A separate process cannot retrieve it with just the ID. For more rows include the latest cursor and original operationId. Consume in order without replaying SQL. Discard a cursor after use. Once the operation is terminal a cursor can still lead to more result sets. Check cursor_expired, transactionState and truncated. Waiting again does not repeat the operation. Use only a current cursor where supported.
 
 ## db_cancel
 
