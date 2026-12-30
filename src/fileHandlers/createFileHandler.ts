@@ -11,6 +11,8 @@ import { toRemotePath } from '../helper/paths';
 import { localPathKey } from '../helper/localPaths';
 import * as path from 'path';
 import { reservePaths } from '../access/locks';
+import { LocalRoot } from '../access/choices';
+import { codeError } from '../access/storage';
 import { requireSafeLocalPath } from '../helper/safeLocalPath';
 import { localPathContains } from '../helper/localPaths';
 
@@ -60,7 +62,14 @@ interface FileHandlerOption<T> {
   transformOption?: FileHandlerContextMethod<T>;
 }
 
-export function handleCtxFromUri(uri: Uri): FileHandlerContext {
+function resolveTarget(uri: Uri | LocalRoot) {
+  if (uri instanceof LocalRoot) {
+    uri.check();
+    return {uri:Uri.file(uri.service.baseDir),fileService:uri.service};
+  }
+  if (uri.scheme && uri.scheme !== 'file' && !UResource.isRemote(uri)) {
+    throw codeError('wrong_connection','Choose a file in a Local project or its Remote Explorer tree.');
+  }
   const fileService = getFileService(uri);
   if (!fileService) {
     if (uri.toString(true) === REMOTE_TO_LOCAL_COMMAND_URI) {
@@ -69,6 +78,11 @@ export function handleCtxFromUri(uri: Uri): FileHandlerContext {
       throw new Error(`Config Not Found. (${uri.toString(true)})`);
     }
   }
+  return {uri,fileService};
+}
+
+export function handleCtxFromUri(target: Uri | LocalRoot): FileHandlerContext {
+  const {uri,fileService} = resolveTarget(target);
   return boundFileContext(uri, fileService, fileService.getConfig());
 }
 
@@ -93,16 +107,8 @@ export function boundFileContext(uri: Uri, fileService: FileService, config: Ser
   };
 }
 
-export function allHandleCtxFromUri(uri: Uri): Array<FileHandlerContext> {
-  const fileService = getFileService(uri);
-  if (!fileService) {
-    if (uri.toString(true) === REMOTE_TO_LOCAL_COMMAND_URI) {
-      throw '';
-    } else {
-      throw new Error(`Config Not Found. (${uri.toString(true)})`);
-    }
-  }
-
+export function allHandleCtxFromUri(target: Uri | LocalRoot): Array<FileHandlerContext> {
+  const {uri,fileService} = resolveTarget(target);
   return fileService.getAvailableProfiles().map(profile =>
     boundFileContext(uri, fileService, fileService.getConfig(profile), profile));
 }
@@ -113,6 +119,7 @@ export default function createFileHandler<T>(
   async function fileHandle(ctx: Uri | FileHandlerContext, option?: T) {
     const handleCtx = ctx instanceof Uri ? handleCtxFromUri(ctx) : { ...ctx };
     const { target, fileService, config } = handleCtx;
+    const fileSession = fileService?.id;
     if (fileService?.access) {
       if (fileService.access.isRemote) throw new Error('Use Remote file commands for this connection.');
       config.assertCurrent?.(target.localFsPath);
@@ -181,6 +188,9 @@ export default function createFileHandler<T>(
       finally { release(); }
     };
     if (fileService?.access) {
+      if (fileSession !== fileService.id) {
+        throw codeError('session_revoked','The file connection changed. Select the destination again.');
+      }
       config.assertCurrent?.(target.localFsPath);
       await fileService.access.run(config, handlerOption.name, target.remoteFsPath, dispatch);
     } else await dispatch();

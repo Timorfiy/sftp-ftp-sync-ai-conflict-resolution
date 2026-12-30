@@ -10,6 +10,7 @@ interface IFileLookUp<T> {
 
 interface IFilePickerOption {
   type?: FileType;
+  openSingleRoot?: boolean;
 }
 
 interface FileListChildItem extends FileListItem {
@@ -23,6 +24,7 @@ interface FileListItem {
   index?: number;
 
   description: string;
+  detail?: string;
 
   getFs: (folder: string) => Promise<FileSystem>;
   filter?: (item: {fsPath: string}) => boolean;
@@ -66,6 +68,7 @@ async function showFiles<T extends FileListChildItem>(
       value: file,
       label: file.name,
       description: file.description,
+      detail: file.parentFsPath === ROOT ? file.detail : undefined,
     }))
     .sort((l, r) => {
       if (l.value.type === r.value.type) {
@@ -78,8 +81,8 @@ async function showFiles<T extends FileListChildItem>(
       }
     });
 
-  const result = await vscode.window.showQuickPick(items, {
-    placeHolder: 'Select a target...',
+  const result = !parent && option.openSingleRoot && items.length===1 ? items[0] : await vscode.window.showQuickPick(items, {
+    placeHolder: 'Select a target...',matchOnDescription:true,matchOnDetail:true,
   });
 
   if (result === undefined) {

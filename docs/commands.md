@@ -60,6 +60,11 @@ See [Local publication](configuration.md), [Remote editing](remote-editor.md), [
 
 ## Transfer
 
+Project commands apply to Local connections. With one eligible Local connection,
+the command uses it directly. With several, check the profile, environment,
+server and folder in the picker. Remote connections have their own file commands.
+If the profile or file connection changes during selection, open the list again.
+
 | Command | Where | Effect | ID suffix |
 |---|---|---|---|
 | **Upload File** | Explorer, Editor, Tree | Publish selected Local files to their mapped destinations. | `upload.file` |

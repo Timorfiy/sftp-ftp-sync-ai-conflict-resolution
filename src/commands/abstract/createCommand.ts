@@ -3,6 +3,7 @@ import logger from '../../logger';
 import { reportError } from '../../helper';
 import { handleCtxFromUri, allHandleCtxFromUri, FileHandlerContext } from '../../fileHandlers';
 import Command from './command';
+import type { LocalRoot } from '../../access/choices';
 
 interface BaseCommandOption {
   id: string;
@@ -13,9 +14,10 @@ interface CommandOption extends BaseCommandOption {
   handleCommand: (this: Command, ...args: any[]) => unknown | Promise<unknown>;
 }
 
+type FileTarget = undefined | Uri | Uri[] | LocalRoot;
 interface FileCommandOption extends BaseCommandOption {
   handleFile: (ctx: FileHandlerContext) => Promise<unknown>;
-  getFileTarget: (...args: any[]) => undefined | Uri | Uri[] | Promise<undefined | Uri | Uri[]>;
+  getFileTarget: (...args: any[]) => FileTarget | Promise<FileTarget>;
 }
 
 function checkType<T>() {
@@ -54,7 +56,7 @@ export function createFileCommand(commandOption: FileCommandOption & { name: str
         return;
       }
 
-      const targetList: Uri[] = Array.isArray(target) ? target : [target];
+      const targetList: (Uri | LocalRoot)[] = Array.isArray(target) ? target : [target];
       const pendingTasks = targetList.map(async uri => {
         try {
           await commandOption.handleFile(handleCtxFromUri(uri));
@@ -83,7 +85,7 @@ export function createFileMultiCommand(commandOption: FileCommandOption & { name
         return;
       }
 
-      const targetList: Uri[] = Array.isArray(target) ? target : [target];
+      const targetList: (Uri | LocalRoot)[] = Array.isArray(target) ? target : [target];
       const pendingTasks = targetList.map(async uri => {
         try {
           // A failed destination must not finish the invocation while another

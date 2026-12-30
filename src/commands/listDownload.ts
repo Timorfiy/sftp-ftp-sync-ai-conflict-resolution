@@ -2,11 +2,12 @@ import { Uri } from 'vscode';
 import { posix } from 'path';
 import { codeError } from '../access/storage';
 import { FileService, FileType, ServiceConfig } from '../core';
+import { LocalRoot } from '../access/choices';
 import { downloadFile, downloadFolder } from '../fileHandlers';
 import { boundFileContext } from '../fileHandlers/createFileHandler';
 import { listFiles, toLocalPath, toRemotePath } from '../helper';
 import { showTextDocument } from '../host';
-import { getAllFileService } from '../modules/serviceManager';
+import { localRoots } from './shared';
 
 function selectedPath(service:FileService,config:ServiceConfig,remote:string) {
   const local = toLocalPath(remote,config.remotePath,service.baseDir);
@@ -17,37 +18,43 @@ function selectedPath(service:FileService,config:ServiceConfig,remote:string) {
   return local;
 }
 
-export function listSource(service:FileService,config:ServiceConfig) {
+export function listSource(root:LocalRoot,config:ServiceConfig) {
   return async (folder:string) => {
-    selectedPath(service,config,folder);
-    return service.getRemoteFileSystem(config);
+    root.check();
+    selectedPath(root.service,config,folder);
+    return root.service.getRemoteFileSystem(config);
   };
 }
 
 // Keep the service and generation that produced the picker row. Resolving a
 // local URI again after a profile change could silently address another site.
-export async function downloadSelected(fileService:FileService, config:ServiceConfig,
+export async function downloadSelected(root:LocalRoot, config:ServiceConfig,
   selected:{fsPath:string;type:FileType}, includeIgnored=false) {
+  root.check();
+  const fileService = root.service;
   const uri = Uri.file(selectedPath(fileService,config,selected.fsPath));
   const ctx = boundFileContext(uri,fileService,config);
   const options = {selectedType:selected.type,...(includeIgnored ? {ignore:null} : {})};
   if (selected.type===FileType.Directory) return downloadFolder(ctx,options);
   await downloadFile(ctx,options);
+  root.check();
   config.assertCurrent?.(uri.fsPath);
   try { await showTextDocument(uri); }
   catch { /* The download is complete even if the editor cannot display it. */ }
 }
 
 export async function listAndDownload(includeIgnored:boolean) {
-  const roots = getAllFileService().filter(s=>!s.access?.isRemote)
-    .map(fileService=>({fileService,config:fileService.getConfig()}));
-  const selected = await listFiles(roots.map(({fileService,config},index)=>({
-    index, name:config.name || config.remotePath, description:config.host,
-    fsPath:config.remotePath, type:FileType.Directory,
-    filter:includeIgnored || !config.ignore ? undefined : (item:{fsPath:string})=>!config.ignore!(item.fsPath),
-    getFs:listSource(fileService,config),
-  })));
+  const roots = localRoots().map(root=>({root,config:root.service.getConfig()}));
+  if (!roots.length) return;
+  const selected = await listFiles(roots.map(({root,config},index)=>{
+    const {label,description,detail}=root.describe(config);
+    return {
+      index, name:label, description, detail, fsPath:config.remotePath, type:FileType.Directory,
+      filter:includeIgnored || !config.ignore ? undefined : (item:{fsPath:string})=>!config.ignore!(item.fsPath),
+      getFs:listSource(root,config),
+    };
+  }),{openSingleRoot:true});
   if (!selected) return;
-  const {fileService,config}=roots[selected.index];
-  await downloadSelected(fileService,config,selected,includeIgnored);
+  const {root,config}=roots[selected.index];
+  await downloadSelected(root,config,selected,includeIgnored);
 }

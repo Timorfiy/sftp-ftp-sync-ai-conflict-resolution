@@ -30,7 +30,7 @@ describe.each(commands)('T41 T44 Local %s',(name,command)=>{
       await f.box.seed('/site/folder/chosen.txt','folder content');
       host.getActiveTextEditor=()=>({document:{uri}});
       host.showTextDocument=jest.fn();
-      const choices=name==='Active Folder'?['folder/','.']:['Network fixture','folder/','.'];
+      const choices=['folder/','.'];
       jest.spyOn(ui.window,'showQuickPick').mockImplementation(async rows=>select(rows,choices.shift()));
       await command.handleCommand();
       expect(choices).toHaveLength(0);
@@ -40,7 +40,7 @@ describe.each(commands)('T41 T44 Local %s',(name,command)=>{
     });
   });
 
-  test.each(['stable','saved','switch','switch back','type changed'])('%s while a file is selected',async phase=>{
+  test.each(['stable','saved','switch','switch back','file session lost','type changed'])('%s while a file is selected',async phase=>{
     await scenario({profiles:{PROD:{remotePath:'/prod'}}},async f=>{
       const file='selected.txt',target='/site/'+file;
       const uri=await f.write(file,'local original');
@@ -70,6 +70,8 @@ describe.each(commands)('T41 T44 Local %s',(name,command)=>{
           await f.p.switchProfile('PROD',false);
           if(phase==='switch back')await f.p.switchProfile(null,false);
         }
+        // A separate SSH session may keep the project generation alive.
+        if(phase==='file session lost')f.service.renewTreeIdentity();
         return select(rows,file);
       });
       const request=command.handleCommand();
@@ -78,7 +80,7 @@ describe.each(commands)('T41 T44 Local %s',(name,command)=>{
       else if(phase==='type changed')await expect(request).rejects.toMatchObject({code:'source_changed'});
       else await expect(request).rejects.toMatchObject({code:'session_revoked'});
       expect(picked).toBe(true);
-      expect(checked).toBe(!phase.startsWith('switch'));
+      expect(checked).toBe(!phase.startsWith('switch')&&phase!=='file session lost');
       expect(await fs.readFile(f.file(file),'utf8')).toBe(
         phase==='stable'?'site selection':phase==='saved'?'independent save':'local original');
       expect(f.count('RETR')).toBe(phase==='stable'?1:0);
@@ -100,6 +102,14 @@ test('T43 browsing back to the same remote path on a different service keeps the
     const choices=[0,'..',1,file];
     jest.spyOn(ui.window,'showQuickPick').mockImplementation(async rows=>{
       const choice=choices.shift();
+      if(typeof choice==='number'){
+        expect(new Set(rows.map(row=>row.description)).size).toBe(2);
+        for(const row of rows){
+          const owner=[a,b][row.value.index];
+          expect(row.description).toContain('127.0.0.1:'+owner.server.port);
+          expect(row.detail).toContain(owner.service.workspace);
+        }
+      }
       return typeof choice==='number'?rows.find(row=>row.value.index===choice):select(rows,choice);
     });
     await commands[0][1].handleCommand();

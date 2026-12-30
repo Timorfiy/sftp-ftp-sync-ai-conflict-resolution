@@ -3,37 +3,21 @@ import { Uri, window } from 'vscode';
 import { getAllFileService } from '../modules/serviceManager';
 import { ExplorerItem } from '../modules/remoteExplorer';
 import { getActiveTextEditor } from '../host';
-import { simplifyPath } from '../helper';
+import { LocalRoot } from '../access/choices';
 
-export function selectContext(): Promise<Uri | undefined> {
-  return new Promise((resolve, reject) => {
-    const sercives = getAllFileService();
-    const projectsList = sercives
-      .map(service => ({
-        value: service.baseDir,
-        label: service.name || simplifyPath(service.baseDir),
-        description: '',
-        detail: service.baseDir,
-      }))
-      .sort((l, r) => l.label.localeCompare(r.label));
+export function localRoots() {
+  return getAllFileService().filter(service=>!service.access?.isRemote).map(service=>new LocalRoot(service));
+}
 
-    // if (projectsList.length === 1) {
-    // return resolve(projectsList[0].value);
-    // }
-
-    window
-      .showQuickPick(projectsList, {
-        placeHolder: 'Select a folder...',
-      })
-      .then(selection => {
-        if (selection) {
-          return resolve(Uri.file(selection.value));
-        }
-
-        // cancel selection
-        resolve(undefined);
-      }, reject);
+export async function selectContext(): Promise<LocalRoot | undefined> {
+  const roots = localRoots();
+  if (roots.length <= 1) return roots[0];
+  const rows = roots.map((root, index)=>({index,...root.describe()}))
+    .sort((a,b)=>a.label.localeCompare(b.label));
+  const selected = await window.showQuickPick(rows,{
+    placeHolder:'Select a folder...',matchOnDescription:true,matchOnDetail:true,
   });
+  return selected && roots[selected.index];
 }
 
 export function applySelector<T>(...selectors: ((...args: any[]) => T | Promise<T>)[]) {
@@ -64,7 +48,8 @@ export function getActiveDocumentUri() {
     return;
   }
 
-  return active.document.uri;
+  const uri = active.document.uri;
+  return uri.scheme === 'file' ? uri : undefined;
 }
 
 export function getActiveFolder() {
@@ -100,7 +85,7 @@ export function uriFromExplorerContextOrEditorContext(item, items): undefined | 
 }
 
 // selected folder, active editor folder, or project context
-export function selectFolderFallbackToConfigContext(item, items): Promise<undefined | Uri | Uri[]> {
+export function selectFolderFallbackToConfigContext(item, items): Promise<undefined | Uri | Uri[] | LocalRoot> {
   // from explorer or editor context
   if (item) {
     if (item instanceof Uri) {
@@ -123,5 +108,7 @@ export function selectFolderFallbackToConfigContext(item, items): Promise<undefi
     return Promise.resolve(activeFolder);
   }
 
+  // A virtual document is not a request to synchronize a neighbouring Local root.
+  if (getActiveTextEditor()?.document) return Promise.resolve(undefined);
   return selectContext();
 }

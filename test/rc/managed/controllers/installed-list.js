@@ -56,10 +56,19 @@ async function run(cell){
     record.transfers=boxes.map(server=>server.sandbox.operations
       .filter(o=>['RETR','STOR','DELE'].includes(o.operation)).map(o=>o.operation+' '+o.target));
     assert.deepEqual(record.transfers,[['RETR /site/same.txt'],['RETR /site/same.txt','RETR /site/active.txt']]);
+    // The active editor belongs to South. The explicit project choice wins.
+    const project=await start(cell,'upload.project');
+    await choose(cell,'Catalogue North');
+    await cell.done(project);
+    record.projectUploads=boxes.map(server=>server.sandbox.operations
+      .filter(o=>o.operation==='STOR').map(o=>o.target).sort());
+    assert.deepEqual(record.projectUploads,[['/site/North.txt','/site/active.txt','/site/same.txt'],[]]);
+    assert.equal(String(await boxes[0].sandbox.read('/site/active.txt')),'original');
+    assert.equal(String(await boxes[1].sandbox.read('/site/active.txt')),'South active.txt');
     await cell.command('sftpSyncAI.emergencyDisconnect');
     await waitFor(()=>boxes.every(server=>!server.activeConnections),'close picker transports');
     record.completed=new Date().toISOString();
-    await report('Three downloads with verified bytes on the selected sites');
+    await report('Three downloads and a project selection with verified bytes on the selected sites');
   }finally{await Promise.all(boxes.map(server=>server.close()));}
 }
 void execute(run);

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import type { Project } from './project';
+import type { FileService } from '../core';
 import { codeError } from './storage';
 import { requireTrust } from './guards';
 
@@ -35,11 +36,43 @@ export function checkChoice(project: Project) {
     }
   };
 }
-export function endpoint(project: Project, ssh = false) {
-  const config = ssh ? project.sshOptions : project.config;
-  if (!config) return 'SSH not configured';
+
+/** A Local project selected in a picker may share its folder with another
+ * service. Keep the actual service and the lifetime of its file connection. */
+export class LocalRoot {
+  readonly check: () => void;
+  constructor(readonly service: FileService) {
+    const revision = service.id;
+    const check = service.access && checkChoice(service.access as Project);
+    this.check = () => {
+      if (service.id !== revision || service.access?.isRemote) {
+        throw codeError('session_revoked','The file connection changed. Select the destination again.');
+      }
+      check?.();
+    };
+  }
+  describe(config = this.service.getConfig()) {
+    const service = this.service;
+    const project = service.access as Project | undefined;
+    const profile = service.profile || 'Base';
+    const environment = project?.environment;
+    return {
+      label: service.name || config.name || config.remotePath,
+      description: [profile,environment===profile ? undefined : environment,routeLabel(config)].filter(Boolean).join(' · '),
+      detail: [service.workspace, service.workspace===service.baseDir ? undefined : service.baseDir,
+        config.remotePath].filter(Boolean).join(' · '),
+    };
+  }
+}
+
+function routeLabel(config: Project['config'] | NonNullable<Project['sshOptions']>) {
   const route = [config, ...(Array.isArray(config.hop) ? config.hop : config.hop ? [config.hop] : [])];
   return route.map(h => h.username + '@' + h.host + ':' + (h.port ?? 22)).join(' → ');
+}
+
+export function endpoint(project: Project, ssh = false) {
+  const config = ssh ? project.sshOptions : project.config;
+  return config ? routeLabel(config) : 'SSH not configured';
 }
 export function absoluteServerPath(value: string) {
   return value.startsWith('/') && !value.includes('\\') && !value.split('/').some(s => s === '..' || s === '.');

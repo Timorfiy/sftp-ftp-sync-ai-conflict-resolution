@@ -1,5 +1,6 @@
 import app from '../app';
 import { window } from 'vscode';
+import { LocalRoot } from '../access/choices';
 import { COMMAND_RENAME_REMOTE } from '../constants';
 import { upath } from '../core';
 import { handleCtxFromUri, renameRemote } from '../fileHandlers';
@@ -25,6 +26,7 @@ export default checkCommand({
 
     const uri = Array.isArray(target) ? target[0] : target;
     const ctx = handleCtxFromUri(uri);
+    const selection = new LocalRoot(ctx.fileService);
     const oldRemotePath = ctx.target.remoteFsPath;
     const parent = upath.dirname(oldRemotePath);
     const oldName = upath.basename(oldRemotePath);
@@ -60,6 +62,7 @@ export default checkCommand({
       return;
     }
 
+    selection.check();
     const newRemotePath = upath.join(parent, newName.trim());
     if (newRemotePath === oldRemotePath) {
       return;

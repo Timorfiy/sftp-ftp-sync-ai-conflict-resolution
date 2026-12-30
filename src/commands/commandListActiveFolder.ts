@@ -1,6 +1,7 @@
 import * as path from 'path';
 import { COMMAND_LIST_ACTIVEFOLDER } from '../constants';
 import { FileType } from '../core';
+import { LocalRoot } from '../access/choices';
 import { downloadSelected, listSource } from './listDownload';
 import { checkCommand } from './abstract/createCommand';
 import { getActiveFolder } from './shared';
@@ -18,7 +19,8 @@ export default checkCommand({
 
     const ctx = handleCtxFromUri(folderUri);
     const config = ctx.config;
-    const getFs = listSource(ctx.fileService, config);
+    const root = new LocalRoot(ctx.fileService);
+    const getFs = listSource(root, config);
     const remotefs = await getFs(ctx.target.remoteFsPath);
     const fileEntry = await remotefs.list(ctx.target.remoteFsPath);
     const filter = config.ignore ? file => !config.ignore!(file.fsPath) : undefined;
@@ -36,6 +38,6 @@ export default checkCommand({
       return;
     }
 
-    await downloadSelected(ctx.fileService, config, selected);
+    await downloadSelected(root, config, selected);
   },
 });
