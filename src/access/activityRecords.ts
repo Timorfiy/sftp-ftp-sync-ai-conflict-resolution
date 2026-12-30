@@ -1,11 +1,14 @@
 import * as fs from 'fs';
-import { codeError, readPrivate, writePrivate } from './storage';
+import * as path from 'path';
+import { codeError, privateWriteInProgress, readPrivate, writePrivate } from './storage';
 import type { Entry } from './trace';
 
 // Keep small operations in the original single-file format. Large pending
 // batches update just the affected page. All files use the same checked,
 // atomically replaced private envelope. No append log or replay of commands.
 const pageSize = 32;
+const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
+const temporary = new RegExp(`^(${uuid})\\.record(?:\\.(0|[1-9]\\d{0,8})\\.items)?\\.${uuid}\\.tmp$`);
 const pageFile = (file:string, offset:number) => file + '.' + offset + '.items';
 interface Page {
   operationId: string;
@@ -70,6 +73,22 @@ export class ActivityRecords {
       });
     }
     this.lengths.delete(file);
+  }
+
+  // Only release a verified staging file. Never promote it to a receipt,
+  // remove a live writer's file or infer ownership from a .tmp suffix alone.
+  async cleanTemporary(file:string, connectionId:string, entries:ReadonlyMap<string,Entry>) {
+    const match = temporary.exec(path.basename(file));
+    if (!match || privateWriteInProgress(file)) return;
+    try {
+      const copy = await readPrivate(file) as Partial<Entry & Page> | undefined;
+      if (!copy || copy.operationId !== match[1] || !Array.isArray(copy.items)) return;
+      if (match[2] === undefined) {
+        if (copy.connectionId !== connectionId) return;
+      } else if (copy.offset !== Number(match[2]) || copy.offset % pageSize ||
+          entries.get(copy.operationId)?.connectionId !== connectionId) return;
+      await fs.promises.unlink(file);
+    } catch { /* Leave unrecognized or busy copies alone. They never authorize an operation. */ }
   }
 
   // A crash before publishing a first page count or after compaction can

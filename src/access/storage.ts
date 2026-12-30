@@ -58,6 +58,13 @@ async function replacePrivate(temp: string, file: string) {
   }
 }
 
+// A configuration reload may open a new Journal while the previous project
+// is still flushing its final receipt in this extension host.
+const privateWrites = new Set<string>();
+export function privateWriteInProgress(temp: string): boolean {
+  return privateWrites.has(temp);
+}
+
 /** A checked envelope detects truncated/corrupt state. It is not a trust boundary against the OS user. */
 export async function writePrivate(file: string, value: unknown, maxBytes = 4 * 1024 * 1024): Promise<void> {
   const data = JSON.stringify(value);
@@ -66,17 +73,20 @@ export async function writePrivate(file: string, value: unknown, maxBytes = 4 * 
   }
   await privateDirectory(path.dirname(file));
   const temp = file + '.' + randomUUID() + '.tmp';
-  const handle = await fs.promises.open(temp, 'wx', 0o600);
+  let created = false;
+  privateWrites.add(temp);
   try {
+    const handle = await fs.promises.open(temp, 'wx', 0o600);
+    created = true;
     try {
       await handle.writeFile(digest(data) + '\n' + data, 'utf8');
       await handle.sync();
     } finally { await handle.close(); }
     await replacePrivate(temp, file);
   } catch (error) {
-    await fs.promises.unlink(temp).catch(() => undefined);
+    if (created) await fs.promises.unlink(temp).catch(() => undefined);
     throw error;
-  }
+  } finally { privateWrites.delete(temp); }
 }
 
 export class SerialWrites {

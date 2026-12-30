@@ -123,6 +123,7 @@ export class Journal {
     for (const name of names) {
       const part = /^([\da-f-]{36})\.record\.(0|[1-9]\d{0,8})\.items$/i.exec(name);
       if (part) await this.records.cleanUnused(this.file(part[1]), Number(part[2]));
+      if (name.endsWith('.tmp')) await this.records.cleanTemporary(path.join(this.directory,name),this.connectionId,this.data);
     }
     await this.prune(100);
   }

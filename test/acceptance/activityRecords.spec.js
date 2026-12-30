@@ -7,7 +7,7 @@ const os=require('node:os');
 const {randomUUID}=require('node:crypto');
 const {Journal,Trace,needsReview}=require('../../src/access/trace');
 const {RedactionScope}=require('../../src/security/redaction');
-const {digest,readPrivate}=require('../../src/access/storage');
+const {digest,readPrivate,writePrivate}=require('../../src/access/storage');
 const {progressSummary}=require('../../src/commands/commandSetProfile');
 jest.mock('vscode',()=>({workspace:{isTrusted:true}}));
 jest.setTimeout(90000);
@@ -162,6 +162,56 @@ test.each(['EPERM','EBUSY','EACCES','ENOSPC'])('T56 persistent local %s leaves t
   expect(attempts).toHaveBeenCalledTimes(process.platform==='win32'&&['EBUSY','EPERM'].includes(code)?5:1);
   expect(await fs.readFile(name)).toEqual(original);
   expect(await fs.readdir(dir)).toEqual([path.basename(name)]);
+});
+
+test('T25 T56 a blocked temporary receipt is discarded on reload, never used to authorize a send',async()=>{
+  const trace=start();
+  await trace.plan(rows(1));
+  const original=await fs.readFile(pathFor(trace));
+  const busy=Object.assign(new Error('Synthetic open handle'),{code:'EBUSY'});
+  const replace=jest.spyOn(fs,'rename').mockRejectedValue(busy);
+  const remove=jest.spyOn(fs,'unlink').mockRejectedValue(busy);
+  await expect(trace.mark(file(0),'sending')).rejects.toMatchObject({code:'state_unavailable'});
+  const staging=replace.mock.calls[0][0];
+  expect(remove).toHaveBeenCalledWith(staging);
+  expect(await fs.readFile(pathFor(trace))).toEqual(original);
+  expect((await readPrivate(staging)).items[0].state).toBe('sending');
+  replace.mockRestore();
+  const recovered=await open();
+  expect(recovered.entries()[0]).toMatchObject({status:'cancelled',items:[{state:'not_sent'}]});
+  expect(remove).toHaveBeenCalledTimes(2);
+  remove.mockRestore();
+  await recovered.clearCompleted();
+  await open();
+  await expect(fs.stat(staging)).rejects.toMatchObject({code:'ENOENT'});
+});
+
+test('T25 T56 reload leaves a live writer, mismatched destinations and unrelated files alone',async()=>{
+  const trace=start();
+  await trace.plan(rows(1));
+  await trace.mark(file(0),'confirmed');
+  await trace.finish('completed');
+  const fileName=pathFor(trace);
+  const other=fileName+'.'+randomUUID()+'.tmp';
+  const unrelated=fileName+'.unknown.tmp';
+  const damaged=fileName+'.'+randomUUID()+'.tmp';
+  const page=fileName+'.32.items.'+randomUUID()+'.tmp';
+  const mismatched=fileName+'.64.items.'+randomUUID()+'.tmp';
+  const data={operationId:trace.entry.operationId,items:trace.entry.items,offset:32};
+  await writePrivate(other,{...trace.entry,connectionId:randomUUID()});
+  await writePrivate(unrelated,trace.entry);
+  await fs.writeFile(damaged,'incomplete');
+  await writePrivate(page,data);
+  await writePrivate(mismatched,data);
+  const rename=fs.rename;
+  jest.spyOn(fs,'rename').mockImplementationOnce(async(from,to)=>{
+    await open();
+    expect(await fs.readFile(from)).toEqual(await fs.readFile(fileName));
+    return rename(from,to);
+  });
+  await writePrivate(fileName,trace.entry);
+  await expect(fs.stat(page)).rejects.toMatchObject({code:'ENOENT'});
+  for(const name of [fileName,other,unrelated,damaged,mismatched])await fs.access(name);
 });
 
 test('T56 before a failed send no file is marked sent, after a failed acknowledgement verification remains mandatory',async()=>{
