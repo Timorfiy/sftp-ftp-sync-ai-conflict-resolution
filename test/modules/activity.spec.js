@@ -1,5 +1,5 @@
 const path = require('path');
-const { ActivityStore, activityStore, activityCounts, groupIsActive, groupAttentionCount,
+const { ActivityStore, activityStore, activityCounts, activityResultMessage, groupIsActive, groupAttentionCount,
   withActivityInvocation, withActivityOperation, currentActivity, recordActivityAction,
   settleActivityChildren, relativeActivityPath } = require('../../src/modules/activity');
 const { TransferOperation, TransferBatchFailure } = require('../../src/core/transferOperation');
@@ -80,6 +80,8 @@ describe('Activity operation model', () => {
     })).rejects.toThrow('cancelled');
     const group = [...activityStore.groups.values()][0];
     expect(group.cancelRequested).toBe(true); expect(activityCounts(group).uploaded).toBe(1);
+    expect(activityResultMessage(group)).toContain('Uploaded 1 file · Stop requested');
+    expect(activityResultMessage(group)).not.toMatch(/remaining work cancelled/i);
     expect(group.items.size).toBe(1); expect(group.endedAt).toBeDefined();
   });
   test('background display grouping uses a quiet interval without delaying work', () => {

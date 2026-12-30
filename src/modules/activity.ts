@@ -127,7 +127,8 @@ export function activityResultMessage(group: ActivityGroup): string {
         : counts.actions ? `Completed ${counts.actions} ${counts.actions===1?'action':'actions'}` : group.cancelRequested ? 'Transfer cancelled' : counts.issues ? 'Transfer could not be completed' : 'No files to transfer';
   const changes = [...group.items.values()].filter(item => (item.kind === 'rename' || item.kind === 'delete') && item.status === 'completed');
   if (changes.length && counts.total) result += `; ${changes.length} rename/delete actions completed`;
-  if (group.cancelRequested || counts.cancelled) result += '; remaining work cancelled or not started';
+  if (counts.cancelled) result += ' · Remaining work cancelled or not started';
+  else if (group.cancelRequested && (counts.total || counts.actions)) result += ' · Stop requested';
   if (counts.issues) result += `; ${counts.issues} ${counts.issues === 1 ? 'issue needs' : 'issues need'} attention`;
   if (group.issues.length) result += `. ${group.issues[0].summary}`;
   return redactText(`${result}${suffix}.`);

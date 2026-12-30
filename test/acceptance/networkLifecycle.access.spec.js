@@ -60,6 +60,81 @@ test.each(['sending','confirmed','finish'])('T11 journal rename denied at %s pre
   });
 });
 
+test.each(['before','confirmed','middle','unconfirmed','refused'])('T29 T56 Local cancellation at %s keeps actual transfer outcomes',async phase=>{
+  await scenario({mode:phase==='refused'?'sftp':'ftp'},async f=>{
+    const sdk=await f.sdk(),remote=await f.connect();
+    const files=phase==='middle'?['first.txt','current.txt','future.txt']:['current.txt'];
+    for(const file of files)await f.write(file);
+    if(phase==='refused')f.box.denyWrite('/site/current.txt');
+    const requestId=randomUUID(),key=f.current(),request={...key,requestId,paths:files};
+    let release,paused=false;
+    const gate=new Promise(resolve=>{release=resolve;});
+    const save=f.p.journal.save.bind(f.p.journal);
+    f.p.journal.save=async(entry,index)=>{
+      await save(entry,index);
+      const step=entry.items[index];
+      const state=phase==='before'?'sending':phase==='refused'?'refused':'confirmed';
+      if(!paused&&phase!=='unconfirmed'&&step?.path==='/site/current.txt'&&step.state===state){
+        paused=true;
+        await gate;
+      }
+    };
+    if(phase==='unconfirmed'){
+      const put=remote.put.bind(remote);
+      jest.spyOn(remote,'put').mockImplementationOnce(async(input,name,options)=>{
+        // Deliver only a prefix on the actual loopback transfer, then lose
+        // the acknowledgement at the transport adapter boundary.
+        await put(require('node:stream').Readable.from([Buffer.from('curr')]),name,options);
+        paused=true;
+        await gate;
+        throw Object.assign(new Error('Lost reply'),{code:'ETIMEDOUT'});
+      });
+    }
+    const pending=sdk.call('upload_files',request);
+    let operationId;
+    try{
+      await until(()=>paused,'selected transfer checkpoint');
+      operationId=f.p.journal.entries().find(row=>row.requestId===requestId).operationId;
+      const stop=await sdk.call('files_cancel',{...key,operationId});
+      expect(stop.operationId).toBe(operationId);
+    }finally{release();}
+    const receipt=await pending;
+    const final=await sdk.call('uploads_wait',{...key,operationId});
+    const duplicate=await sdk.call('upload_files',request);
+    expect(receipt.operationId).toBe(operationId);
+    expect(duplicate).toEqual(final);
+    expect(final.terminal).toBe(true);
+    await f.p.journal.flush();
+    const journal=new Journal(f.p.folder.root,f.p.connectionId);
+    await journal.load();
+    const entry=journal.entries().find(row=>row.requestId===requestId);
+    const uploaded=phase==='middle'?2:phase==='confirmed'?1:0;
+    expect(final.uploaded).toBe(uploaded);
+    expect(f.count('STOR')).toBe(phase==='unconfirmed'?1:uploaded);
+    for(const file of files.slice(0,uploaded))expect(String(await f.box.read('/site/'+file))).toBe(file);
+    if(phase==='unconfirmed'){
+      expect(String(await f.box.read('/site/current.txt'))).toBe('curr');
+      expect(final.files).toMatchObject([{status:'failed',message:expect.stringMatching(/not confirmed.*verify/i)}]);
+      expect(entry).toMatchObject({status:'unknown',items:[{state:'unknown'}]});
+    }else if(phase==='refused'){
+      expect(f.count('OPEN_WRITE')).toBe(1);
+      expect(await f.box.exists('/site/current.txt')).toBe(false);
+      expect(final.files).toMatchObject([{status:'failed'}]);
+      expect(entry).toMatchObject({status:'failed',items:[{state:'refused'}]});
+    }else if(phase==='confirmed'){
+      expect(final.files.every(item=>item.status==='uploaded')).toBe(true);
+      expect(entry).toMatchObject({status:'completed',items:[{state:'confirmed'}]});
+    }else{
+      expect(await f.box.exists('/site/'+files.at(-1))).toBe(false);
+      expect(final.files.find(item=>item.path===files.at(-1)).status).toBe('cancelled');
+      expect(entry.status).toBe(phase==='middle'?'partial':'cancelled');
+      expect(entry.cancelledItems).toBe(1);
+    }
+    observe.actions.push({case:'cancel-'+phase,stores:f.count('STOR','OPEN_WRITE'),uploaded:final.uploaded,
+      sameOutcome:true,status:entry.status,states:entry.items.map(step=>step.state)});
+  });
+});
+
 test('T11 disconnect during approval prevents a late decision from creating a file',async()=>{
   await scenario({mode:'sftp',remote:true},async f=>{
     f.p.policy.askChanges=true;

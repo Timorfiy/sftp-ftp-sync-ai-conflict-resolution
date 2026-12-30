@@ -177,7 +177,8 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
       const count = activityCounts(group);
       return { id: node.id, label: redactText(`${group.label} · ${[...group.connections.values()].map(connection => connection.label).join(', ')} · ${new Date(group.startedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`),
         description: `${count.total ? `${count.completed}/${count.total} files` : `${count.actions}/${group.items.size} actions`}${count.issues ? ` · ${count.issues} issues` : ''}`,
-        iconPath: new vscode.ThemeIcon(count.conflicts || count.issues ? 'warning' : groupIsActive(group) ? 'sync~spin' : group.cancelRequested ? 'close' : 'check'),
+        iconPath: new vscode.ThemeIcon(count.conflicts || count.issues ? 'warning' : groupIsActive(group) ? 'sync~spin'
+          : count.cancelled || (group.cancelRequested && !count.completed && !count.actions) ? 'close' : 'check'),
         contextValue: groupIsActive(group) ? 'activeOperation' : 'activityOperation',
         collapsibleState: groupIsActive(group) || count.issues ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed };
     }

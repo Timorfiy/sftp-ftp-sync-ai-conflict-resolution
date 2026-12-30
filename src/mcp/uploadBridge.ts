@@ -7,6 +7,7 @@ import { fileRight, protectedPath } from '../access/guards';
 import { digest } from '../access/storage';
 import { localPathContains, localPathKey } from '../helper/localPaths';
 import { requireSafeLocalPath } from '../helper/safeLocalPath';
+import { serverRefused } from '../core/fs/guardedPath';
 import { getFileService } from '../modules/serviceManager';
 import { redactedErrorMessage } from '../security/redaction';
 import { SafeLocalPathError } from '../helper/safeLocalPath';
@@ -211,7 +212,10 @@ export async function runLocal(plan:Plan, job:Job, runner:UploadRunner=runMcpUpl
             if (step?.sha256 && p === project) job.rememberUpload(target.sitePath,step.sha256);
           } else ++errors;
         } catch (error) {
-          item.status = job.signal.aborted ? 'cancelled' : 'failed';
+          // A stopped wait cannot turn a refusal or a possible partial
+          // write into a promise that nothing happened on the server.
+          const stopped = job.signal.aborted && error?.code !== 'outcome_unknown' && !serverRefused(error);
+          item.status = stopped ? 'cancelled' : 'failed';
           item.message = message(error);
           ++errors;
         }

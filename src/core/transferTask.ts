@@ -138,7 +138,7 @@ export default class TransferTask implements Task {
   private readonly _TransferOption: TransferOption;
   private _handle: Readable;
   private _sha256?: string;
-  private _cancelled: boolean;
+  private _state: 'active' | 'cancelled' | 'settled' = 'active';
   private readonly _warnings: TransferWarning[] = [];
 
   constructor(
@@ -180,7 +180,7 @@ export default class TransferTask implements Task {
   }
 
   async run() {
-    if (this._cancelled) {
+    if (this.isCancelled()) {
       return;
     }
     if (isConflictStatePath(this.localFsPath)) {
@@ -218,11 +218,15 @@ export default class TransferTask implements Task {
           logger.warn(`Unsupported file type (type = ${this.fileType}). File ${src}`);
       }
 
+      // A late stop can arrive while saving the receipt. A completed
+      // transfer still counts, even when the remaining queue is cancelled.
+      this._state = 'settled';
       if (this._TransferOption.onTransferSuccess) {
         try { await this._TransferOption.onTransferSuccess(this._sha256); }
         catch { this._warn('The transfer completed. Refresh Activity and verify its recorded state.'); }
       }
     } catch (error) {
+      if (error?.code === 'outcome_unknown' || serverRefused(error)) this._state = 'settled';
       if (this._TransferOption.onTransferError) {
         try { await this._TransferOption.onTransferError(error); }
         catch { logger.warn('The failure could not be recorded in conflict history.'); }
@@ -232,16 +236,15 @@ export default class TransferTask implements Task {
   }
 
   cancel() {
-    if (!this._cancelled) {
-      this._cancelled = true;
-    }
+    if (this._state !== 'active') return;
+    this._state = 'cancelled';
     if (this._handle && !this._handle.destroyed && !this._handle.readableEnded) {
       FileSystem.abortReadableStream(this._handle);
     }
   }
 
   isCancelled(): boolean {
-    return this._cancelled;
+    return this._state === 'cancelled';
   }
 
   getWarnings(): readonly TransferWarning[] {
@@ -299,7 +302,7 @@ export default class TransferTask implements Task {
       } catch (error) {
         const canRetry =
           this._transferDirection === TransferDirection.REMOTE_TO_LOCAL &&
-          !this._cancelled &&
+          !this.isCancelled() &&
           !this._TransferOption.serviceConfig?.requireManualConnection &&
           retryCount < REMOTE_DOWNLOAD_RETRY_LIMIT &&
           isTransientTransferError(error) &&
@@ -349,7 +352,7 @@ export default class TransferTask implements Task {
     const uploadMode = download ? undefined : activeScope()?.uploadMode;
     const localPath = option.restore?.localPath || this.localFsPath;
     const check = () => {
-      if (this._cancelled) throw codeError(ERROR_MSG_STREAM_INTERRUPT, 'Transfer cancelled.');
+      if (this.isCancelled()) throw codeError(ERROR_MSG_STREAM_INTERRUPT, 'Transfer cancelled.');
       config?.assertCurrent?.(localPath);
     };
     check();

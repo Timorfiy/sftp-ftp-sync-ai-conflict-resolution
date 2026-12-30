@@ -292,7 +292,8 @@ export class Job implements OperationContext {
     const cancelledBatch = this.legacy && Array.isArray(value.files) &&
       value.files.some((file:ToolData)=>file.status==='cancelled') &&
       value.files.every((file:ToolData)=>['cancelled','uploaded','deleted','moved','renamed'].includes(file.status));
-    const stoppedBeforeSend = this.signal.aborted && failed && !this.sent && !this.trace.entry.transactionState &&
+    const failedFile = Array.isArray(result.files) && result.files.some((file:ToolData)=>file.status==='failed');
+    const stoppedBeforeSend = this.signal.aborted && failed && !failedFile && !this.sent && !this.trace.entry.transactionState &&
       this.trace.entry.items.every(item=>['not_sent','skipped','conflict','refused'].includes(item.state));
     // Delivery and the confirmed server effects have independent outcomes.
     const acknowledged = this.trace.entry.items.some(item=>item.state==='confirmed');

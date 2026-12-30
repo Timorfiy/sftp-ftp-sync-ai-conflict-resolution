@@ -54,6 +54,7 @@ export const runMcpUpload: UploadRunner = async (workspace, file, update, signal
       if (error) warnings.push(redactedErrorMessage(error));
       return { status: 'uploaded', ...(warnings.length ? { warnings: warnings.map(text => text.slice(0, 800)).slice(0, 100) } : {}) };
     }
+    if (item?.status === 'failed' && error) throw error;
     if (item?.status === 'cancelled' || scope.group?.cancelRequested || signal.aborted) return { status: 'cancelled' };
     if (error) throw error;
     return { status: 'failed', message: 'The transfer did not report a completed upload.' };
