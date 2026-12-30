@@ -146,6 +146,39 @@ test.each(['header','between checkpoints','final write refused'])('T56 T57 reloa
   expect(server.sandbox.connectionCount).toBe(0);
 });
 
+test.each(['missing','invalid'])('T56 a temporarily %s configuration retains the pending receipt until delivery',async reason=>{
+  const [old,neighbour]=registry.all;
+  const trace=new Trace(old.journal,old.traceTarget(),'AI','upload_files',()=>{},{requestId:randomUUID()});
+  const file='/shop/owned.txt';
+  await trace.plan([{path:file}]);
+  await trace.mark(file,'sending');
+  let resume;
+  const reply=old.track(new Promise(resolve=>{resume=resolve;}).then(async()=>{
+    await trace.mark(file,'confirmed');
+    await trace.finish('completed');
+  }));
+  try{
+    if(reason==='missing')await write(two);
+    else await write({...one,host:''},two);
+    await registry.reload(workspace);
+    expect(old.retired).toBe(true);
+    expect(registry.all.map(p=>p.connectionId)).toEqual([neighbour.connectionId]);
+    await write(one,two);
+    await registry.reload(workspace);
+  }finally{resume();await reply;}
+  const [current,other]=registry.all;
+  expect(current).not.toBe(old);
+  expect(current.connectionId).toBe(old.connectionId);
+  expect(other).toBe(neighbour);
+  expect(current.connected).toBe(false);
+  expect(current.journal.entries()[0]).toMatchObject({status:'completed',items:[{state:'confirmed'}]});
+  await current.journal.review(trace.entry.operationId);
+  const disk=new Journal(store.root,current.connectionId);
+  await disk.load();
+  expect(disk.entries()[0]).toEqual(current.journal.entries()[0]);
+  expect(server.sandbox.connectionCount).toBe(0);
+});
+
 test.each(['changed','invalid','reordered'])('T57 concurrent reload of a %s sibling keeps the accepted operation live',async kind=>{
   const [a,b]=registry.all;
   await b.changePolicy({...b.policy,connectionMode:'manual',aiAccess:'manual'});

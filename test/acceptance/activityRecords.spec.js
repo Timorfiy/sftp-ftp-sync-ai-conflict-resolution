@@ -128,6 +128,28 @@ test.each(['none','empty','confirmed'])('T56 a reload during page publication pr
   expect(reopened.entries()[0].status).toBe(entry.status);
 });
 
+test('T56 the last settling transfer releases the live journal for a fresh disk read',async()=>{
+  const trace=start();
+  await trace.plan(rows(1));
+  await trace.mark(file(0),'sending');
+  let success,failure;
+  const completed=new Promise(resolve=>{success=resolve;});
+  const rejected=new Promise((_,reject)=>{failure=reject;});
+  journal.retainUntilSettled(new Set([completed,rejected]));
+  success();
+  await completed;
+  const active=await open();
+  expect(active.entries()[0]).toBe(trace.entry);
+  expect(active.entries()[0].status).toBe('pending');
+  await trace.mark(file(0),'confirmed');
+  await trace.finish('completed');
+  failure(new Error('Other transfer stopped'));
+  await rejected.catch(()=>{});
+  const next=await open();
+  expect(next.entries()[0]).not.toBe(trace.entry);
+  expect(next.entries()[0]).toEqual(trace.entry);
+});
+
 test('T56 an interrupted header update cannot authorize an appended row',async()=>{
   const trace=start();
   await trace.plan(rows(95));

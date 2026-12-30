@@ -543,6 +543,7 @@ export class Project implements ServiceAccess {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.journal.retainUntilSettled(this.pending);
     this.endGeneration('closed');
   }
 

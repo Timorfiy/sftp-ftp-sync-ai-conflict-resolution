@@ -65,7 +65,7 @@ const idPattern = /^[a-f\d-]{36}$/i;
 export class Journal {
   // A reload can coincide with any part of a paged write. Its pages and
   // header are one operation, including the time between individual renames.
-  private static readonly active = new Map<string, {journal: Journal}>();
+  private static readonly active = new Map<string, {journal: Journal; users: number}>();
   private data = new Map<string, Entry>();
   private records = new ActivityRecords();
   private writes = new SerialWrites();
@@ -93,16 +93,28 @@ export class Journal {
     } else this.loaded = this.withDisk(() => this.read());
     return this.loaded;
   }
-  private withDisk(work: () => Promise<void>): Promise<void> {
-    const active = Journal.active.get(this.directory);
-    if (active && active.journal.writes !== this.writes) {
-      return Promise.reject(codeError('state_unavailable','Activity is being updated. Reopen this project.'));
-    }
-    const lease = {journal:this};
+  private retain() {
+    const lease = Journal.active.get(this.directory) || {journal:this, users:0};
+    if (lease.journal.writes !== this.writes) return;
+    ++lease.users;
     Journal.active.set(this.directory,lease);
-    return this.writes.run(work).finally(() => {
-      if (Journal.active.get(this.directory) === lease) Journal.active.delete(this.directory);
-    });
+    return () => { if (--lease.users === 0) Journal.active.delete(this.directory); };
+  }
+  // A row may temporarily disappear from the configuration while an already
+  // dispatched transfer is waiting for its reply. Keep the receipt live until
+  // those tasks finish, without retaining their results or delaying reload.
+  retainUntilSettled(tasks: ReadonlySet<Promise<unknown>>) {
+    if (!tasks.size || !this.loaded) return;
+    const release = this.retain();
+    if (!release) return;
+    let remaining = tasks.size;
+    const settled = () => { if (--remaining === 0) release(); };
+    for (const task of tasks) task.then(settled, settled);
+  }
+  private withDisk(work: () => Promise<void>): Promise<void> {
+    const release = this.retain();
+    if (!release) return Promise.reject(codeError('state_unavailable','Activity is being updated. Reopen this project.'));
+    return this.writes.run(work).finally(release);
   }
   private async read() {
     let names: string[];
