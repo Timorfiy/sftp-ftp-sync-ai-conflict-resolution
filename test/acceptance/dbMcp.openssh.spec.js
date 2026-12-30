@@ -27,6 +27,7 @@ const {reserveCursor}=require('../../src/access/cursors');
 const {Journal}=require('../../src/access/trace');
 const {objectName}=require('./mysqlFixture');
 const {intercept}=require('./mysqlReceipt.fixture');
+const {loseFirstReply}=require('../fixtures/mcpResponseLoss');
 const FileService=require('../../src/core/fileService').default;
 
 const suite=process.env.SFTP_SYNC_TEST_LAB ? describe : describe.skip;
@@ -43,8 +44,8 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
     const client=new Client({name:'database-qa',version:'1'});
     clients.add(client);
     await client.connect(transport);
-    async function call(name,input={}){
-      const response=await client.callTool({name,arguments:input});
+    async function call(name,input={},options){
+      const response=await client.callTool({name,arguments:input},undefined,options);
       const data=response.structuredContent;
       const text=require('../fixtures/mcpText').textReply(response.content);
       expect(text.ok).toBe(data.ok);
@@ -53,6 +54,7 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
       expect(response.isError===true).toBe(data.ok===false&&data.terminal!==false);
       return data;
     }
+    call.lose=(name,input)=>loseFirstReply(transport,options=>call(name,input,options));
     call.close=async()=>{await client.close();clients.delete(client);};
     return call;
   }
@@ -189,6 +191,68 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
     });
   },30000);
 
+  test.each(['commit','rollback'])('T34 T56 declining %s keeps the earlier change available for verification',async action=>{
+    await receiptTable(async (table,read)=>{
+      db.policy='askEveryTime';
+      const decisions=[];
+      askApproval.mockImplementation(()=>new Promise((resolve,reject)=>decisions.push({resolve,reject})));
+      const decide=async (reply,accept=true)=>{
+        expect(reply.status).toBe('awaitingApproval');
+        const prompt=decisions.shift();
+        if(accept)prompt.resolve();
+        else prompt.reject(new OperationError('approval_rejected','Refused.','denied'));
+        return control(one,reply.operationId);
+      };
+      try {
+        const {transactionId}=(await decide(await transaction(one,'begin'))).result;
+        const change=await decide(await query(one,'UPDATE '+table+' SET n=n+1',{transactionId}));
+        expect(change.result.affectedRows).toBe(1);
+        const requestId=randomUUID();
+        const response=await decide(await transaction(one,action,transactionId,{requestId}),false);
+        expect(response).toMatchObject({ok:false,status:'denied',result:{transactionState:'unknown',rollbackConfirmed:false}});
+        expect(adapter.activeTransactions(p)).toBe(0);
+        expect(askApproval).toHaveBeenCalledTimes(3);
+        const entry=await reopened(requestId);
+        expect(entry).toMatchObject({operationId:response.operationId,status:'denied',transactionAction:action,
+          transactionState:'unknown',verifyPreviousChanges:true});
+        expect(JSON.stringify(entry).includes(transactionId)).toBe(false);
+        expect((await transaction(one,action,transactionId,{requestId})).operationId).toBe(entry.operationId);
+        expect(askApproval).toHaveBeenCalledTimes(3);
+      } finally {db.policy='fullAccess';}
+      expect(await read()).toBe(0);
+    });
+  },30000);
+
+  test('T35 T56 an interrupted group preserves a confirmed COMMIT across restart and Clear Completed',async()=>{
+    await receiptTable(async (table,read)=>{
+      const {transactionId}=(await transaction(one,'begin')).result;
+      const requestId=randomUUID();
+      expect((await query(one,'UPDATE '+table+' SET n=n+1',{transactionId})).result.affectedRows).toBe(1);
+      const target=path.join(root,'interrupted','activity',p.connectionId);
+      await fs.mkdir(target,{recursive:true});
+      const save=p.journal.save.bind(p.journal);
+      const spy=jest.spyOn(p.journal,'save').mockImplementation(async row=>{
+        await save(row);
+        if(row.requestId!==requestId || row.status!=='pending' || row.items[0]?.state!=='confirmed')return;
+        const file=row.operationId+'.record';
+        await fs.copyFile(path.join(bridge.store.root,'activity',p.connectionId,file),path.join(target,file));
+      });
+      let response;
+      try {response=await transaction(one,'commit',transactionId,{requestId});}
+      finally {spy.mockRestore();}
+      expect(response.result.transactionState).toBe('committed');
+      const restart=new Journal(path.join(root,'interrupted'),p.connectionId);
+      await restart.load();
+      await restart.clearCompleted();
+      expect(restart.entries()).toMatchObject([{requestId,operationId:response.operationId,transactionAction:'commit',
+        status:'completed',transactionState:'committed',verified:false,interrupted:true}]);
+      await restart.review(response.operationId);
+      await restart.clearCompleted();
+      expect(restart.entries()).toHaveLength(0);
+      expect(await read()).toBe(1);
+    });
+  },30000);
+
   test('T36 T56 rejected DDL retains the need to verify earlier work across restart and cleanup',async()=>{
     await receiptTable(async (table,read)=>{
       const {transactionId}=(await transaction(one,'begin')).result;
@@ -231,6 +295,65 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
       expect(await read()).toBe(1);
     });
   },25000);
+
+  test('T29 dropped refusal before acceptance has no operation, channel or approval',async()=>{
+    await ready();
+    const requestId=randomUUID();
+    const forward=jest.spyOn(p.sshClient,'forward');
+    const input={...context,databaseId:disabled.databaseId,requestId,sql:'SELECT 42'};
+    expect(await one.lose('db_query',input)).toMatchObject({terminal:true,code:'db_disabled',operationId:undefined});
+    expect(forward).not.toHaveBeenCalled();
+    expect(askApproval).not.toHaveBeenCalled();
+    expect(p.journal.entries().find(row=>row.requestId===requestId)).toBeUndefined();
+    expect((await query(one,'SELECT 42')).ok).toBe(true);
+    expect(forward).toHaveBeenCalledTimes(1);
+  },15000);
+
+  test('T29 client loses the approval receipt, one decision and one update survive an SDK timeout',async()=>{
+    await receiptTable(async (table,read)=>{
+      db.policy='askEveryTime';
+      let allow;
+      askApproval.mockImplementation(()=>new Promise(resolve=>{allow=resolve;}));
+      const requestId=randomUUID();
+      const input={...context,databaseId:db.databaseId,requestId,sql:'UPDATE '+table+' SET n=n+1'};
+      const execute=jest.spyOn(adapter,'execute');
+      try {
+        const lost=await one.lose('db_query',input);
+        expect(lost).toMatchObject({status:'awaitingApproval',terminal:false,operationId:expect.any(String)});
+        const reply=await one('db_query',{...input,timeoutSeconds:4});
+        expect(reply).toMatchObject({operationId:lost.operationId,status:'awaitingApproval',terminal:false});
+        expect(askApproval).toHaveBeenCalledTimes(1);
+        expect(execute).toHaveBeenCalledTimes(1);
+        allow();
+        const result=await control(one,reply.operationId);
+        expect(result).toMatchObject({ok:true,status:'completed',result:{affectedRows:1}});
+        expect(execute).toHaveBeenCalledTimes(1);
+        expect(p.journal.entries().filter(row=>row.requestId===requestId)).toHaveLength(1);
+      } finally {allow?.();db.policy='fullAccess';execute.mockRestore();}
+      expect(await read()).toBe(1);
+    });
+  },22000);
+
+  test('T29 real SDK timeout and internal timedOut are distinct and never restart an active statement',async()=>{
+    await receiptTable(async (table,read)=>{
+      const requestId=randomUUID();
+      const input={...context,databaseId:db.databaseId,requestId,sql:'UPDATE '+table+' SET n=n+1 WHERE SLEEP(2.5)=0'};
+      const execute=jest.spyOn(adapter,'execute');
+      try {
+        await expect(one('db_query',{...input,timeoutSeconds:6},{timeout:350})).rejects.toMatchObject({code:-32001});
+        const [short,late]=await Promise.all([one('db_query',{...input,timeoutSeconds:1}),
+          one('db_query',{...input,timeoutSeconds:7})]);
+        expect(short).toMatchObject({ok:false,terminal:false,timedOut:true,requestId});
+        expect(late).toMatchObject({ok:true,terminal:true,operationId:short.operationId,result:{affectedRows:1}});
+        expect((await control(one,short.operationId)).ok).toBe(true);
+        expect((await two('db_query',input)).error.code).toBe('not_owned');
+        expect((await one('db_query',{...input,sql:'SELECT 3'})).error.code).toBe('request_mismatch');
+        expect(execute).toHaveBeenCalledTimes(1);
+        expect(p.journal.entries().filter(row=>row.requestId===requestId)).toHaveLength(1);
+      } finally {execute.mockRestore();}
+      expect(await read()).toBe(1);
+    });
+  },20000);
 
   test('T31 T32 T39 no auto-login, no SFTP, no CLI or tunnel, separate alias and database permissions',async()=>{
     expect((await query(one,'SELECT 42')).error.code).toBe('session_required');
@@ -287,6 +410,82 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
     expect((await query(one,'SET @ssa_client = 701')).ok).toBe(true);
     for(const client of [one,two])expect((await query(client,'SELECT @ssa_client')).result.rows).toEqual([[null]]);
   },20000);
+
+  test.each(['standalone','commit','rollback','error'])(
+    'T14 T34 two clients receive clean sessions and no inherited locks after %s',async phase=>{
+    await ready();
+    const lock=objectName('lock');
+    const temp='disposable.'+objectName('private');
+    const queryState='SELECT DATABASE(),@@autocommit,@ssa_test,IS_FREE_LOCK(?),IS_USED_LOCK(?),CURRENT_ROLE()';
+    const assertClean=async client=>{
+      const state=await query(client,queryState,{values:[lock,lock]});
+      expect(state.result.transactionState).toBe('none');
+      const [schema,autocommit,variable,free,holder,role]=state.result.rows[0];
+      expect([schema,Number(autocommit),variable,Number(free),holder,role]).toEqual(['synclab',1,null,1,null,'NONE']);
+      expect((await query(client,'SELECT * FROM '+temp)).result.mysqlCode).toBe('ER_NO_SUCH_TABLE');
+    };
+    const outside=phase==='standalone';
+    const tx=outside?{}:{transactionId:(await transaction(one,'begin')).result.transactionId};
+    const run=(sql,extra)=>query(one,sql,{...tx,...extra});
+    for (const sql of ['USE disposable','SET @ssa_test=42','SET autocommit=0','CREATE TEMPORARY TABLE '+temp+' (n INT)']){
+      expect((await run(sql)).ok).toBe(true);
+    }
+    const held=await run('SELECT GET_LOCK(?, 0)',{values:[lock]});
+    expect(Number(held.result.rows[0][0])).toBe(1);
+    if(!outside){
+      expect(Number((await query(two,'SELECT IS_FREE_LOCK(?)',{values:[lock]})).result.rows[0][0])).toBe(0);
+      if(phase==='error'){
+        const rejected=await run('SELECT missing_column FROM '+temp);
+        expect(rejected).toMatchObject({ok:false,result:{transactionState:'active',transactionId:tx.transactionId}});
+        await one.close();
+        one=await connect();
+      }else expect((await transaction(one,phase,tx.transactionId)).ok).toBe(true);
+    }
+    // Closing a channel can reach the database after the owner has gone.
+    for(let i=0;i<20;i++){
+      const state=await query(two,'SELECT IS_FREE_LOCK(?)',{values:[lock]});
+      if(Number(state.result.rows[0][0])===1)break;
+      await new Promise(resolve=>setTimeout(resolve,30));
+    }
+    await Promise.all([assertClean(one),assertClean(two)]);
+    expect(askApproval).not.toHaveBeenCalled();
+  },30000);
+
+  test('T34 both MCP clients start with the configured default role after a session role change',async()=>{
+    db=binding('Roles','mixed');
+    p.policy.databases=[db];
+    await ready();
+    const role=async(client,extra)=>(await query(client,'SELECT CURRENT_ROLE()',extra)).result.rows[0][0];
+    const initial=await role(two);
+    expect(initial).toContain('readrole');
+    expect((await query(one,"SET ROLE 'writerole'")).ok).toBe(true);
+    expect(await Promise.all([role(one),role(two)])).toEqual([initial,initial]);
+    const {transactionId}=(await transaction(one,'begin')).result;
+    expect((await query(one,"SET ROLE 'writerole'",{transactionId})).ok).toBe(true);
+    expect(await role(one,{transactionId})).toContain('writerole');
+    expect(await role(two)).toBe(initial);
+    expect((await transaction(one,'rollback',transactionId)).ok).toBe(true);
+    expect(await Promise.all([role(one),role(two)])).toEqual([initial,initial]);
+  },25000);
+
+  test('T55 a confirmed SQL change does not refresh the independent application cache',async()=>{
+    await receiptTable(async (table,read)=>{
+      const cache=new Map();
+      const fromApplication=async()=>{
+        if(!cache.has(table))cache.set(table,await read());
+        return cache.get(table);
+      };
+      expect(await fromApplication()).toBe(0);
+      const {transactionId}=(await transaction(one,'begin')).result;
+      expect((await query(one,'UPDATE '+table+' SET n=n+1',{transactionId})).result.affectedRows).toBe(1);
+      const done=await transaction(one,'commit',transactionId);
+      expect(done.result).toMatchObject({committed:true,verified:false});
+      expect(await read()).toBe(1);
+      expect(await fromApplication()).toBe(0);
+      cache.delete(table);
+      expect(await fromApplication()).toBe(1);
+    });
+  },25000);
 
   test('T14 T34 an interactive transaction can only be used by its initiating exchange',async()=>{
     await ready();
@@ -409,4 +608,38 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
     expect(send).toHaveBeenCalledTimes(3);
     expect(p.sshConnected).toBe(true);
   },20000);
+
+  test('T29 T54 the combined 32 MiB retained result budget evicts data but keeps execution receipts',async()=>{
+    await ready();
+    const execute=jest.spyOn(adapter,'execute');
+    const {resultBytes}=require('../../src/mcp/operations').budgets;
+    expect(resultBytes).toBe(32*1024*1024);
+    const controls=bridge.host.operations;
+    const sql="WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<44) "+
+      "SELECT n,REPEAT('x',44000) AS payload FROM seq ORDER BY n";
+    const results=[];
+    let peak=0;
+    for(let i=0;i<20;i++){
+      const requestId=randomUUID();
+      const {ok,operationId,result}=await query(one,sql,{requestId});
+      expect(ok).toBe(true);
+      expect(result.cursor).toBeTruthy();
+      expect(result.rows[0][1].length).toBe(44000);
+      results.push({requestId,operationId,cursor:result.cursor});
+      peak=Math.max(peak,controls.total);
+      expect(controls.total).toBeLessThanOrEqual(resultBytes);
+    }
+    expect(peak).toBeGreaterThan(30*1024*1024);
+    const first=results[0],last=results.at(-1);
+    expect((await control(one,first.operationId,{cursor:first.cursor})).error.code).toBe('result_expired');
+    expect((await query(one,sql,{requestId:first.requestId})).error.code).toBe('result_expired');
+    const remaining=await control(one,last.operationId,{cursor:last.cursor});
+    expect(Number(remaining.result.rows[0][0])).toBe(2);
+    expect(execute).toHaveBeenCalledTimes(20);
+    expect(controls.receipts.size).toBe(20);
+    console.log(JSON.stringify({retainedSqlBytes:peak,queries:20,kept:controls.jobs.size,receipts:controls.receipts.size}));
+    await p.revoke();
+    expect(controls.total).toBe(0);
+    expect(controls.jobs.size).toBe(0);
+  },60000);
 });

@@ -22,6 +22,10 @@ The scripts generate disposable keys, a CA, passwords, a limited Linux login
 and distinct MySQL accounts. The default `reader` has direct SELECT only.
 `mixed` has an activatable write role. `callable` has access to a definer
 procedure. Use `disposable` for DDL and `synclab` for transactional tests.
+A separate TLS-only `cli_reader` is available only through the server fixture's
+private CLI option file. It is not an adapter credential. The test executable
+`/opt/ssa-audit` records a single line per invocation in a private UUID file
+without retaining arguments. Recreate an older lab before running these tests.
 A lab certificate lasts four days. Do not copy fixture credentials into
 reports or install them in a regular editor profile.
 

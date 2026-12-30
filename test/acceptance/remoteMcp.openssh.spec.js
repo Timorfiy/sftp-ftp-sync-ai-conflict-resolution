@@ -47,7 +47,8 @@ suite('Managed Remote MCP via the universal entry point and OpenSSH',()=>{
   beforeEach(async()=>{
     clients=[];
     fx=await connectedFixture(require('vscode'));
-    const lab=loadLab(), config={...lab.ssh(),protocol:'sftp',remotePath:fx.publicDir,backup:{
+    const lab=loadLab(), config={...lab.ssh(),protocol:'sftp',remotePath:fx.publicDir,
+      profiles:{Other:{remotePath:fx.publicDir+'/alternate'}},backup:{
       enabled:true,location:'local',versions:2,onDelete:true,folder:'backups',
     }};
     const service=new FileService(fx.source,fx.source,config);
@@ -117,9 +118,72 @@ suite('Managed Remote MCP via the universal entry point and OpenSSH',()=>{
     expect(copies).toHaveLength(1);
     expect(copies[0].sha256).toBe(digest(encodeText(original,encoding,bom)));
     expect((await mutate('remote_patch',edit)).error.code).toBe('stale_revision');
+    const replace=await mutate('remote_write',{path:name,mode:'replace',content:original,expectedRevision:change.result.revision});
+    expect(replace).toMatchObject({ok:true,result:{status:'updated',backupCreated:true,replacement:'safe'}});
+    expect(await bytes(name)).toEqual(encodeText(original,encoding,bom));
+    const newFile='новый файл.txt';
+    const created=await mutate('remote_write',{path:newFile,mode:'create',content:original});
+    expect(created).toMatchObject({ok:true,result:{status:'created',encoding}});
+    expect(await bytes(newFile)).toEqual(encodeText(original,encoding,false));
     p.saved.encodings[encodingKey(p,name)]=encoding==='utf-8'?'windows-1251':'utf-8';
     expect((await call('remote_read',{path:name,expectedRevision:id,offset:first.result.nextOffset})).error.code).toBe('stale_revision');
   },35000);
+
+  test.each(['utf-8','windows-1251'])('T19 only the %s decoding changes between two pages',async encoding=>{
+    const name='reading.txt';
+    const other=encoding==='utf-8'?'windows-1251':'utf-8';
+    const original=encodeText('Данные\r\nРаздел 2',encoding,false);
+    p.saved.encoding=encoding;
+    await seed(name,original);
+    const first=await call('remote_read',{path:name,maxBytes:2});
+    // The response limit is UTF-8 bytes. The next offset is in the
+    // original file, where this Cyrillic character may be a single byte.
+    expect(first.result.content).toBe('Д');
+    expect(first.result.nextOffset).toBe(encoding==='utf-8'?2:1);
+    const next={path:name,offset:first.result.nextOffset,expectedRevision:first.result.revision};
+    const change=encodingKey(p,name);
+    const invoke=jest.spyOn(p.sshClient.sftp,'invoke');
+    try {
+      p.saved.encodings[change]=other;
+      const refused=await call('remote_read',next);
+      expect(refused).toMatchObject({ok:false,error:{code:'stale_revision'}});
+      expect(refused.result?.content).toBeUndefined();
+      expect(invoke).not.toHaveBeenCalled();
+    } finally {delete p.saved.encodings[change];invoke.mockRestore();}
+    expect(await bytes(name)).toEqual(original);
+  },25000);
+
+  test('T19 T41 switching roots between pages invalidates both directory and text continuations',async()=>{
+    const name='sample.txt';
+    await seed(name,Buffer.from('Original root data'));
+    await seed('alternate/'+name,Buffer.from('Other root content'));
+    const first=await call('remote_read',{path:name,maxBytes:2});
+    const listing=await call('remote_list',{path:'.',limit:1});
+    expect(listing.result.cursor).toBeTruthy();
+    const pages=[
+      ['remote_read',{path:name,offset:first.result.nextOffset,expectedRevision:first.result.revision}],
+      ['remote_list',{path:'.',limit:1,cursor:listing.result.cursor}],
+    ];
+    p.service.reloadWatcher=jest.fn();
+    await p.switchProfile('Other',false);
+    expect(p.config.remotePath).toBe(fx.publicDir+'/alternate');
+    p.policy.aiAccess='onConnect';
+    p.policy.files=[{path:'.',actions:[...fileActions]}];
+    for(const [tool,input] of pages)expect((await call(tool,input)).ok).toBe(false);
+    expect(p.filesConnected).toBe(false);
+    await p.explicit('files');
+    const previous=context;
+    context={...base,sessionId:(await one('get_capabilities',base)).sessionId};
+    expect(context.sessionId).not.toBe(previous.sessionId);
+    for(const [tool,input] of pages){
+      expect((await one(tool,{...previous,...input})).ok).toBe(false);
+      const denied=await call(tool,input);
+      expect(denied.ok).toBe(false);
+      expect(denied.result?.entries).toBeUndefined();
+      expect(denied.result?.content).toBeUndefined();
+    }
+    expect((await call('remote_read',{path:name})).result.content).toBe('Other root content');
+  },30000);
 
   test('T19 Remote conflicts pin text pages to one authorized saved version and exchange',async()=>{
     const file='conflict.txt';
@@ -215,25 +279,32 @@ suite('Managed Remote MCP via the universal entry point and OpenSSH',()=>{
     expect(bin.result.revision).toBeTruthy();
     expect((await mutate('remote_write',{path:'blob.dat',mode:'replace',content:'no',expectedRevision:bin.result.revision})).error.code)
       .toBe('binary_unsupported');
-    await seed('empty.txt',Buffer.alloc(0));
+    const empty=await mutate('remote_write',{path:'empty.txt',mode:'create',content:''});
+    expect(empty).toMatchObject({ok:true,result:{status:'created'}});
+    expect(await bytes('empty.txt')).toHaveLength(0);
     expect((await call('remote_read',{path:'empty.txt'})).result).toMatchObject({content:'',eof:true,size:0});
     await seed('text.txt',Buffer.from('aaaba'));
     const read=await call('remote_read',{path:'text.txt'});
     const bad=await mutate('remote_patch',{path:'text.txt',expectedRevision:read.result.revision,edits:[{oldText:'aa',newText:'b'}]});
     expect(bad.error.code).toBe('ambiguous_edit');
     expect((await bytes('text.txt')).toString()).toBe('aaaba');
+    const cleared=await mutate('remote_write',{path:'text.txt',mode:'replace',content:'',expectedRevision:read.result.revision});
+    expect(cleared).toMatchObject({ok:true,result:{status:'updated',backupCreated:true}});
+    expect(await bytes('text.txt')).toHaveLength(0);
     const {RedactionScope}=require('../../src/security/redaction');
     const scope=new RedactionScope();
     try {
       const secret=randomUUID();
       scope.register(secret);
-      await seed('blocked.txt',Buffer.from('a'.repeat(65529)+secret+'end'));
+      const original=Buffer.from('a'.repeat(65529)+secret+'end');
+      await seed('blocked.txt',original);
       const denied=await call('remote_read',{path:'blocked.txt',maxBytes:65536});
       expect(denied.error.code).toBe('protected_content');
       expect(JSON.stringify(denied).includes(secret.slice(0,6))).toBe(false);
       const search=await call('remote_search',{path:'.',query:'end'});
       expect(search.result.matches).toHaveLength(0);
       expect(search.result.partial).toBe(true);
+      expect(digest(await bytes('blocked.txt'))).toBe(digest(original));
     } finally {scope.dispose();}
   },25000);
 

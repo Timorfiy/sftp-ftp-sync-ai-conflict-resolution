@@ -171,17 +171,24 @@ suite('Real OpenSSH lab, managed SSH', () => {
   }, 20000);
 
   test('T50 a busy descriptor cannot be evicted, an idle channel can be released without a new login', async () => {
-    const ssh = await connect('single');
-    const [first,again] = await Promise.all([ssh.ensureSftp(),ssh.ensureSftp()]);
-    expect(first).toBe(again);
-    const fd = await call(first,'open',lab.cwd+'/index.php','r');
-    expect(ssh.releaseIdleSftp()).toBe(false);
-    await expect(ssh.exec('pwd')).rejects.toMatchObject({code:'ssh_channel_unavailable'});
-    expect((await call(first,'fstat',fd)).size).toBeGreaterThan(0);
-    await call(first,'close',fd);
-    expect(await run(ssh,'pwd')).toBe(0);
-    expect(ssh.hasSftp).toBe(false);
-    expect(await ssh.ensureSftp()).not.toBe(first);
+    const connects=jest.spyOn(require('ssh2').Client.prototype,'connect');
+    try {
+      const ssh = await connect('single');
+      const firstSocket=ssh._client._sock;
+      const [first,again] = await Promise.all([ssh.ensureSftp(),ssh.ensureSftp()]);
+      expect(first).toBe(again);
+      const fd = await call(first,'open',lab.cwd+'/index.php','r');
+      expect(ssh.releaseIdleSftp()).toBe(false);
+      await expect(ssh.exec('pwd')).rejects.toMatchObject({code:'ssh_channel_unavailable',
+        message:expect.stringMatching(/MaxSessions.*SFTP.*Close an unused channel/)});
+      expect((await call(first,'fstat',fd)).size).toBeGreaterThan(0);
+      await call(first,'close',fd);
+      expect(await run(ssh,'pwd')).toBe(0);
+      expect(ssh.hasSftp).toBe(false);
+      expect(await ssh.ensureSftp()).not.toBe(first);
+      expect(ssh._client._sock).toBe(firstSocket);
+      expect(connects).toHaveBeenCalledTimes(1);
+    } finally {connects.mockRestore();}
   });
 
   test.each([[true,222],[1,127],[148,148],[false,230]])('T02 limitOpenFilesOnRemote %s', async (limit,n) => {

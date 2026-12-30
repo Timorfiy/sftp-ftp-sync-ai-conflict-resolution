@@ -25,6 +25,7 @@ export interface FileHandlerContext {
   config: ServiceConfig;
   connectionLabel: string;
   profile?: string | null;
+  reserveParent?: (path: string) => void;
   onUploadConflict?: (conflictId: string, revision: number) => Promise<void>;
 }
 
@@ -40,7 +41,7 @@ export function activityConnection(ctx: FileHandlerContext): ActivityConnection 
   };
 }
 
-export function reserveRemotePaths(ctx: FileHandlerContext, paths: string[], _exclusive: boolean): () => void {
+export function reserveRemotePaths(ctx: FileHandlerContext, paths: string[], _exclusive: boolean) {
   return reservePaths(ctx.config, paths);
 }
 
@@ -121,7 +122,7 @@ export default function createFileHandler<T>(
   handlerOption: FileHandlerOption<T>
 ): (ctx: FileHandlerContext | Uri, option?: Partial<T>) => Promise<void> {
   async function fileHandle(ctx: Uri | FileHandlerContext, option?: T) {
-    const handleCtx = ctx instanceof Uri ? handleCtxFromUri(ctx) : ctx;
+    const handleCtx = ctx instanceof Uri ? handleCtxFromUri(ctx) : { ...ctx };
     const { target, fileService, config } = handleCtx;
     if (fileService?.access) {
       if (fileService.access.isRemote) throw new Error('Use Remote file commands for this connection.');
@@ -183,6 +184,7 @@ export default function createFileHandler<T>(
         else if (newLocalPath) paths.push(toRemotePath(newLocalPath, handleCtx.fileService.baseDir, handleCtx.config.remotePath));
       }
       const release = reserveRemotePaths(handleCtx, paths, false);
+      if (handlerOption.name === 'rename') handleCtx.reserveParent = release.include;
       try { await run(); }
       finally { release(); }
     };

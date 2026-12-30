@@ -68,6 +68,23 @@ suite('Remote files and Backups through extension SFTP and real OpenSSH', () => 
     expect(await text(file)).toBe('same');
   });
 
+  test('T17 an unsupported server spelling never resolves to the adjacent valid name',async()=>{
+    const valid='page.txt',ambiguous='page\ufffd.txt';
+    const before=await fx.create(valid,'permitted');
+    const bad=fx.site+'/'+ambiguous;
+    await fx.sftp.put(Readable.from(['separate']),bad,{flags:'wx'});
+    const page=await fx.files().list('.');
+    expect(page.entries.map(row=>row.name)).toEqual([valid]);
+    const open=jest.spyOn(fx.sftp,'open');
+    await expect(fx.files().read(ambiguous,100)).rejects.toMatchObject({code:'unsafe_path'});
+    await expect(fx.files().write(ambiguous,Buffer.from('replacement'),patch(before.revision)))
+      .rejects.toMatchObject({code:'unsafe_path'});
+    expect(open).not.toHaveBeenCalled();
+    open.mockRestore();
+    expect(await text(valid)).toBe('permitted');
+    expect(String(await fx.sftp.readFile(bad))).toBe('separate');
+  });
+
   test('T09 T18 T39 rejects links and hidden paths before data, including the root and a swapped parent', async () => {
     const outside = fx.privateDir + '/other.txt';
     await fx.sftp.put(Readable.from(['protected']), outside, { flags: 'wx' });

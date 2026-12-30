@@ -274,6 +274,7 @@ export class MysqlAdapter {
       } catch (error) {
         if (!tx) throw error;
         tx.session.close();
+        record(job,{transactionState:'unknown',verifyPreviousChanges:true});
         if (error instanceof OperationError) {
           throw new OperationError(error.code,error.message,error.status,
             {transactionState:'unknown',rollbackConfirmed:false},
@@ -284,7 +285,10 @@ export class MysqlAdapter {
       }
     }
     check();
-    if (tx && !tx.session.live) throw expired();
+    if (tx && !tx.session.live) {
+      record(job,{transactionState:'unknown',verifyPreviousChanges:true});
+      throw expired();
+    }
     clearTimeout(tx?.timer);
     const deadline = new AbortController();
     const timer = setTimeout(()=>deadline.abort(),p.policy.timeoutSeconds*1000);
@@ -297,6 +301,7 @@ export class MysqlAdapter {
     };
     let session = tx?.session;
     let retained = false;
+    let dispatched = false;
     try {
       if (!session) session = await this.open(p,db,control);
       if (db.policy === 'readOnly') await verifyReader(session,control);
@@ -328,6 +333,7 @@ export class MysqlAdapter {
             {transactionState:tx?'unknown':'none'});
         }
         let result;
+        dispatched = true;
         try {result = await prepared.execute();}
         catch (error) {
           const uncertain = {transactionState:'unknown',verifyPreviousChanges:true};
@@ -391,6 +397,9 @@ export class MysqlAdapter {
       } finally {prepared.close();}
     } finally {
       clearTimeout(timer);
+      // Losing an existing transaction while preparing this statement can
+      // invalidate earlier work even when this invocation was never sent.
+      if (tx && !dispatched && !retained) record(job,{transactionState:'unknown',verifyPreviousChanges:true});
       if (!retained) session?.close();
     }
   }

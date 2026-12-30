@@ -26,15 +26,16 @@ export function treeCaption(project: Project) {
     project.profile && project.profile!==project.environment ? compactName(project.profile,14) : undefined].filter(Boolean).join(' · ');
 }
 export function automationSummary(project: Project) {
-  const {watcher,uploadOnSave} = project.config;
+  const {watcher,uploadOnSave,downloadOnOpen} = project.config;
   const upload = !!(watcher?.files && watcher.autoUpload);
   const remove = !!(watcher?.files && watcher.autoDelete);
   const on = (value:unknown) => value ? 'on' : 'off';
   return {
     files: ['Upload on save ' + on(uploadOnSave),'Watcher ' + on(upload || remove),
       'Legacy MCP ' + (project.legacyFiles ? 'active (includes delete and move)' : 'off'),project.saved.encoding].join(' · '),
-    events: ['Watcher upload ' + on(upload),'delete ' + on(remove),'Auto rename ' + on(watcher?.autoRename)].join(' · '),
-    status: !project.canAutomate() ? 'Paused' : upload || remove || uploadOnSave || watcher?.autoRename ? 'Enabled' : 'Off',
+    events: ['Download on open ' + (downloadOnOpen === 'confirm' ? 'confirm' : on(downloadOnOpen)),
+      'Watcher upload ' + on(upload),'delete ' + on(remove),'Auto rename ' + on(watcher?.autoRename)].join(' · '),
+    status: !project.canAutomate() ? 'Paused' : upload || remove || uploadOnSave || downloadOnOpen || watcher?.autoRename ? 'Enabled' : 'Off',
   };
 }
 
@@ -47,7 +48,9 @@ export function outcomeDetails(entry: Entry) {
     entry.previousTransactionState && 'Previous transaction ' + label(entry.previousTransactionState),
     entry.verified === false ? 'Not independently verified' : undefined,
     entry.verifyPreviousChanges && 'Check prior changes',
-    entry.interrupted && (entry.status==='partial' ? 'Interrupted batch' : 'Review delivery'),
+    entry.interrupted && (entry.warning==='delivery_interrupted' ? 'Review delivery'
+      : entry.status==='partial' ? 'Interrupted batch' : 'Interrupted operation'),
+    !entry.reviewed && entry.items.some(item=>item.backupPending) && 'Review backup protection',
     entry.affectedRows !== undefined ? entry.affectedRows + (entry.affectedRows===1?' row affected':' rows affected') : undefined,
     entry.databaseId && 'Database ID ' + entry.databaseId,
     entry.reviewed && 'Reviewed',

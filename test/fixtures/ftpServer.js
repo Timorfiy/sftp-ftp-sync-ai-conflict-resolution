@@ -51,7 +51,9 @@ module.exports = async function startFTPServer({
     sockets.add(socket);
     socket.on('error', () => {});
     socket.once('close', () => sockets.delete(socket));
-    peers.push({ kind, address: socket.remoteAddress, tls: socket.encrypted === true });
+    const peer = { kind, address: socket.remoteAddress, tls: socket.encrypted === true };
+    peers.push(peer);
+    return peer;
   }
 
   async function listen(server, port = 0) {
@@ -71,7 +73,7 @@ module.exports = async function startFTPServer({
 
   function onControl(initial) {
     sandbox.noteConnection();
-    track(initial, 'control');
+    const peer = track(initial, 'control');
     let control = initial;
     let encrypted = secure === 'implicit';
     let buffer = '';
@@ -191,6 +193,7 @@ module.exports = async function startFTPServer({
         } else if (verb === 'PROT') {
           reply(denyProtP ? '534 Private transfers refused' : '200 Protection set');
         } else if (verb === 'USER') {
+          peer.tls = control.encrypted === true && !!control.getProtocol();
           reply(argument === sandbox.credentials.username ? '331 Password required' : '530 Authentication failed');
         } else if (verb === 'PASS') {
           reply(argument === sandbox.credentials.password ? '230 Logged in' : '530 Authentication failed');

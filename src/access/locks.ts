@@ -1,22 +1,51 @@
 import * as path from 'path';
-import { codeError } from './storage';
+import { codeError, SerialWrites } from './storage';
+import { currentTrace, Trace } from './trace';
 
 interface Route { protocol: string; host: string; port?: number; hop?: any }
-const claims = new Set<{ endpoint: string; names: string[] }>();
+const claims = new Set<{ endpoint: string; names: string[]; parents: string[]; group?: Trace }>();
+const normalized = (name:string) => path.posix.resolve('/', name).replace(/\/?$/, '/');
+const preparations = new WeakMap<Trace, SerialWrites>();
+
+function selection() {
+  const trace = currentTrace();
+  return trace?.entry.batchId ? trace : undefined;
+}
+
+/** Siblings selected in one command can share a missing ancestor. Only
+ * their directory changes are ordered. No transfer or dialog waits here. */
+export function withDirectoryStep<T>(work: (shared:boolean) => Promise<T>): Promise<T> {
+  const group = selection();
+  if (!group) return work(false);
+  let queue = preparations.get(group);
+  if (!queue) preparations.set(group,queue = new SerialWrites());
+  return queue.run(() => work(true));
+}
 
 /** One coordinator per extension host. Paths on a POSIX server are case and Unicode sensitive. */
-export function reservePaths(route: Route, paths: readonly string[]): () => void {
+export function reservePaths(route: Route, paths: readonly string[]) {
   const end = Array.isArray(route.hop) ? route.hop[route.hop.length - 1] : route.hop;
   const endpoint = JSON.stringify([route.protocol, String(end?.host || route.host).toLowerCase(),
     end?.port ?? route.port ?? (route.protocol === 'ftp' ? 21 : 22)]);
-  const names = [...new Set(paths.map(p => path.posix.resolve('/', p).replace(/\/?$/, '/')))].sort();
-  for (const active of claims) {
-    if (active.endpoint === endpoint && names.some(key =>
-      active.names.some(other => key.startsWith(other) || other.startsWith(key)))) {
-      throw codeError('path_busy', 'Another transfer is using a requested remote path.');
+  const claim = {endpoint, names:[] as string[], parents:[] as string[], group:selection()};
+  function include(name:string, parent=false) {
+    const key = normalized(name);
+    const covers = (held:string) => key.startsWith(held);
+    if (claim.names.some(covers) || claim.parents.some(covers)) return;
+    const overlaps = (other:string) => covers(other) || other.startsWith(key);
+    for (const active of claims) {
+      if (active === claim || active.endpoint !== endpoint) continue;
+      const sibling = claim.group && active.group === claim.group;
+      if (sibling && parent) continue;
+      if (active.names.some(overlaps) || (!sibling && active.parents.some(overlaps))) {
+        throw codeError('path_busy', 'Another transfer is using a requested remote path.');
+      }
     }
+    (parent ? claim.parents : claim.names).push(key);
   }
-  const claim = { endpoint, names };
+  for (const name of [...paths].sort()) include(name);
   claims.add(claim);
-  return () => { claims.delete(claim); };
+  // Only inspection reveals which ancestor must also be created. Extend
+  // synchronously, without releasing the original source or destination.
+  return Object.assign(() => { claims.delete(claim); }, {include:(name:string)=>include(name,true)});
 }

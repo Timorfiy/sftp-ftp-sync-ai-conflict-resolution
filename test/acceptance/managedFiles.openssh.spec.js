@@ -94,13 +94,15 @@ suite('OpenSSH private staging and verified backup storage', () => {
     await expect(remote.put(Readable.from([replacement]), file, { flags: 'wx' })).rejects.toBeDefined();
     expect(await remote.readFile(file)).toEqual(original);
   });
-  test('T24 T52 rejected atomic rename retains original and does not retry in direct mode', async () => {
+  test('T02 T24 T52 rejected atomic rename retains original and foreign .new without a direct retry', async () => {
     const file = site + '/refused.txt';
     await put(file, original);
+    await put(file + '.new', 'independent bytes');
     try {
       await remote.chmod(site, 0o550);
       await expect(put(file, replacement, { useTempFile: true, openSsh: true })).rejects.toBeDefined();
       expect(await remote.readFile(file)).toEqual(original);
+      expect(await remote.readFile(file + '.new')).toEqual(Buffer.from('independent bytes'));
       expect(await remote.list(stage)).toEqual([]);
     } finally { await remote.chmod(site, 0o750); }
   });

@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
 import type SSHClient from '../core/remote-client/sshClient';
+import { Dismissed } from '../access/choices';
+import { redactText } from '../security/redaction';
 import { closeShell, prepareShell } from './shell';
 import { TerminalOutput } from './terminalOutput';
 
@@ -19,8 +21,8 @@ export async function openTerminal(
       const fallback = 'Open Home Directory';
       if (await vscode.window.showWarningMessage(
         name + ' could not open the requested shell directory. Open a new login shell in the default home directory?',
-        {modal:true}, fallback
-      ) !== fallback) throw new Error('Terminal opening cancelled.');
+        {modal:true,detail:redactText(JSON.stringify(directory))}, fallback
+      ) !== fallback) throw new Dismissed('Terminal opening cancelled.');
       channel = await client.shell(80, 24);
     } else {
       initial = checked.rest;

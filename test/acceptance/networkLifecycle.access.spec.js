@@ -143,6 +143,45 @@ test.each(['ftp','ftps','sftp'])('T13 Automatic %s does not repeat interrupted w
   });
 });
 
+test.each(['ftp','ftps','sftp'].flatMap(mode=>[false,true].map(manual=>[mode,manual])))(
+  'T42 external events during a silent %s loss and after disconnect, Manual=%s',async(mode,manual)=>{
+    await scenario({mode,manual,quiet:true,watch:true,keepalive:150,timeout:850},async f=>{
+      const send=async name=>{await f.write(name);await f.event(name);};
+      await f.connect();
+      f.relay.cut();
+      await send('during.txt');
+      await until(()=>f.metrics.lost.length>0 && !f.p.pendingCount && f.relay.metrics.closedAt>0,'unanswered event released',9000);
+      expect(f.relay.metrics.afterCut).toBeGreaterThan(0);
+      expect(f.count('STOR','OPEN_WRITE')).toBe(0);
+      expect(f.relay.metrics.accepted).toBe(1);
+      f.relay.restore();
+      await send('later.txt');
+      if(manual){
+        await delay(350);
+        expect(f.relay.metrics.accepted).toBe(1);
+        await f.connect();
+        await delay(350);
+        expect(f.count('STOR','OPEN_WRITE')).toBe(0);
+      }else{
+        await until(async()=>await f.box.exists('/site/later.txt')&&!f.p.pendingCount,'automatic event after network recovery');
+        expect(f.count('STOR','OPEN_WRITE')).toBe(1);
+      }
+      const before=f.count('STOR','OPEN_WRITE'),connections=f.relay.metrics.accepted;
+      await f.p.disconnect();
+      await send('blocked.txt');
+      await delay(400);
+      expect(f.relay.metrics.accepted).toBe(connections);
+      await f.connect();
+      await delay(400);
+      expect(f.count('STOR','OPEN_WRITE')).toBe(before);
+      await send('fresh.txt');
+      await until(async()=>await f.box.exists('/site/fresh.txt')&&!f.p.pendingCount,'fresh event after explicit sign-in');
+      expect(f.count('STOR','OPEN_WRITE')).toBe(before+1);
+      for(const name of ['during.txt','blocked.txt'])expect(await f.box.exists('/site/'+name)).toBe(false);
+      observe.actions.push({case:'silent watcher',mode,manual,discarded:2,newTransfers:before+1});
+    });
+  });
+
 async function allTools(f,sdk) {
   const operationId=randomUUID(),conflictId=randomUUID(),databaseId=randomUUID();
   const file='approval.txt',query={path:file};

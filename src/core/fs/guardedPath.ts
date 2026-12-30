@@ -19,7 +19,7 @@ export async function statOrMissing(fs: FileSystem, name: string): Promise<FileS
 
 /** No realpath shortcut: an ancestor link inside the permitted root is still a link. */
 export async function inspectPath(
-  fs: FileSystem, name: string, type?: FileType, guard?: () => void
+  fs: FileSystem, name: string, type?: FileType, guard?: () => void, onMissing?: (path: string) => void
 ): Promise<FileStats | undefined> {
   if (!name || /[\p{Cc}\\]/u.test(name) || name.split('/').includes('..')) {
     throw codeError('unsafe_path', 'Expected an unambiguous server path.');
@@ -31,7 +31,10 @@ export async function inspectPath(
     guard?.();
     current = posix.join(current, parts[i]);
     stat = await statOrMissing(fs, current);
-    if (!stat) return undefined;
+    if (!stat) {
+      onMissing?.(current);
+      return undefined;
+    }
     if (stat.type === FileType.SymbolicLink || stat.type === FileType.Unknown || stat.target ||
         (i + 1 < parts.length && stat.type !== FileType.Directory)) {
       throw codeError('unsafe_path', 'Links, unknown entries and non-directory parents are not supported.');

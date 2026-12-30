@@ -6,6 +6,65 @@ const suite=process.env.SFTP_SYNC_TEST_LAB?describe:describe.skip;
 jest.setTimeout(30000);
 
 suite('T41 switching a real Local project',()=>{
+  test('T49 identical PHP files do not establish a mapping and an old Remote revision cannot pass lint',()=>run(async f=>{
+    const active=await f.add('Remote','DEV',{remote:true});
+    const other=await f.add('Second','SECOND',{remote:true});
+    const client=await f.client();
+    const name='control.php',source='<?php echo 12;\n';
+    await f.seed(active,name,source);
+    await f.seed(other,name,source);
+    expect(await f.data(name)).toEqual(await f.data(name,'SECOND'));
+    const {p,initial}=active;
+    Object.assign(p.policy,{sshCommands:'fullAccess',workingDirectory:other.site,directoryConfirmed:false});
+    const exec=jest.spyOn(p.sshClient,'exec');
+    const first=(await client.call('remote_read',initial,{path:name})).result;
+    const lint=expectedRevision=>client.change('ssh_exec',initial,{action:'php.lint',parameters:{path:name,expectedRevision}});
+    expect((await lint(first.revision)).error.code).toBe('working_directory_unverified');
+    expect(exec).not.toHaveBeenCalled();
+    Object.assign(p.policy,{workingDirectory:active.site,directoryConfirmed:true});
+    expect((await lint(first.revision)).result.syntaxValid).toBe(true);
+    const update=await client.change('remote_write',initial,{path:name,mode:'replace',
+      content:source.replace('12','13'),expectedRevision:first.revision});
+    expect(update.ok).toBe(true);
+    exec.mockClear();
+    expect((await lint(first.revision)).error.code).toBe('stale_revision');
+    expect(exec).not.toHaveBeenCalled();
+    expect((await lint(update.result.revision)).result.syntaxValid).toBe(true);
+    expect(String(await f.data(name,'SECOND'))).toBe(source);
+  }));
+
+  test.each(['stay','finish','cancel'])('S10 %s during a running OpenSSH command',choice=>run(async f=>{
+    const a=await f.add('Primary'),client=await f.client();
+    Object.assign(a.p.policy,{sshCommands:'fullAccess',directoryConfirmed:true,workingDirectory:a.site});
+    const channel=jest.spyOn(a.p.sshClient,'exec');
+    const received=client.change('ssh_exec',a.initial,{command:'sleep 1.8 && pwd',timeoutSeconds:7});
+    await until(()=>channel.mock.calls.length===1,'first command opening');
+    await channel.mock.results[0].value;
+    await f.change(a.p,choice);
+    const outcome=await received;
+    await until(()=>!a.p.busy,'previous command settled');
+    expect(channel).toHaveBeenCalledTimes(1);
+    const [row]=a.p.journal.entries().filter(entry=>entry.action==='ssh_exec');
+    expect(row.profile).toBe('DEV');
+    expect(a.p.profile).toBe(choice==='stay'?'DEV':'PROD');
+    if(choice==='cancel'){
+      expect(outcome).toMatchObject({ok:false,error:{code:'session_revoked'}});
+      expect(row.status).toBe('unknown');
+    }else{
+      expect(outcome).toMatchObject({ok:true,status:'completed',result:{exitCode:0}});
+      expect(row.status).toBe('completed');
+    }
+    if(choice==='stay'){
+      const read=await client.call('ssh_output',a.initial,{operationId:row.operationId,stream:'stdout'});
+      expect(read.result.content.trim()).toBe(a.site);
+    }else{
+      expect(a.p.sshConnected).toBe(false);
+      expect((await client.call('ssh_wait',a.initial,{operationId:row.operationId})).ok).toBe(false);
+      expect(a.p.sshConnected).toBe(false);
+    }
+    expect(await f.names('PROD')).toEqual([]);
+  }));
+
   test('S1 discovery cannot outlive DEV to PROD to DEV, fresh reads observe the selected profile',()=>run(async f=>{
     const a=await f.add('Primary'),client=await f.client();
     const base={workspace:a.initial.workspace,connectionId:a.initial.connectionId};

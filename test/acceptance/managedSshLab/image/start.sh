@@ -9,6 +9,9 @@ install -m 0600 /root/fixtures/hop /run/hop
 install -o lab -g lab -m 0700 -d /home/lab/.ssh
 install -o lab -g lab -m 0600 /root/fixtures/authorized_keys /home/lab/.ssh/authorized_keys
 install -o lab -g lab -m 0644 /root/fixtures/ca.pem /home/lab/ca.pem
+if command -v mysql >/dev/null; then
+  install -o lab -g lab -m 0600 /root/fixtures/cli.cnf /home/lab/.test-reader.cnf
+fi
 for site in public stage4 dev prod remote local bench; do
   install -o lab -g lab -m 0700 -d /home/lab/$site /home/lab/$site/private
   install -o lab -g lab -m 0750 -d /home/lab/$site/public
@@ -16,6 +19,18 @@ for site in public stage4 dev prod remote local bench; do
   chown lab:lab /home/lab/$site/public/index.php
   chmod 0640 /home/lab/$site/public/index.php
 done
+# A fixture program, owned by root, records only the invocation count. It
+# never persists arguments, program output, environment or connection data.
+cat > /opt/ssa-audit <<'EOF'
+#!/bin/bash
+set -euo pipefail
+umask 077
+[[ "$1" =~ ^[a-f0-9]{32}$ ]] || exit 2
+printf 'accepted\n' >> "/home/lab/bench/private/$1.events"
+shift
+exec /usr/bin/printf '%s %d' "$@"
+EOF
+chmod 0755 /opt/ssa-audit
 cat > /run/gate <<'EOF'
 #!/bin/bash
 case "$1" in

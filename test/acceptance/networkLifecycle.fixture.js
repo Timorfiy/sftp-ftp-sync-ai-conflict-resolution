@@ -84,7 +84,7 @@ async function quietLink(fixture) {
   });
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
-  return {port:server.address().port,metrics,cut(){cut=true;return now();},
+  return {port:server.address().port,metrics,cut(){cut=true;return now();},restore(){cut=false;},
     async close(){for(const socket of sockets)socket.destroy();await new Promise(resolve=>server.close(resolve));}};
 }
 

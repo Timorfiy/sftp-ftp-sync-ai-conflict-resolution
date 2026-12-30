@@ -335,9 +335,11 @@ export class ProjectControls {
         : target.resource?.fsPath ? path.posix.relative(p.config.remotePath,target.resource.fsPath) : '';
       if (rel && !rel.split('/').includes('..') && !path.posix.isAbsolute(rel)) directory = path.posix.join(base,rel);
     }
-    if (directory && !p.policy.directoryConfirmed && directory !== p.config.remotePath) {
+    if (directory && !p.policy.directoryConfirmed && (base !== p.config.remotePath || directory !== p.config.remotePath)) {
       await confirm(p.label + ' · Open the shell directory?', 'Open Terminal',
-        'The file and shell roots have not been verified as the same site.\n' + directory);
+        'The file and shell roots have not been verified as the same site.\n' +
+        'Files · ' + redactText(p.config.remotePath) + '\nShell · ' + redactText(base || directory) +
+        (directory !== base ? '\nOpen · ' + redactText(directory) : ''));
     }
     check();
     const terminal = await openTerminal(client,p.label,directory,() => {
@@ -402,7 +404,7 @@ export class ProjectControls {
       if (p.targetId !== entry.targetId) throw new Error('Select the original profile before reviewing this result.');
       for (const step of entry.items) {
         check();
-        if (step.state !== 'unknown' || !step.backupId) continue;
+        if (!step.backupId || (step.state !== 'unknown' && !step.backupPending)) continue;
         const selected = p.config;
         const config = selected.backup.location === 'local' ? {
           ...selected,
@@ -421,7 +423,7 @@ export class ProjectControls {
         const release = async () => {
           const ctx = await backupContext(p.service,config);
           check();
-          await releaseReviewedBackup(config,step.path,step.backupId!,ctx);
+          await releaseReviewedBackup(config,step.path,step.backupId!,ctx,step.state,entry.operationId);
         };
         if (config.backup.location === 'local') await release();
         else await p.run(config,'review backup',step.path,release);

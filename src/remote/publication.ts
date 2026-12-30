@@ -280,6 +280,7 @@ export async function commitFile(
   let source: Source | undefined;
   try {
     const { stat, missing, expected } = await checkIntent(session, file, options);
+    if (missing.length) release.include(session.absolute(missing[0]));
     if (session.options.restoreId) {
       const { copy } = await requireManagedBackup(address(session), name, session.options.restoreId);
       if (stat && copy.history.deleted) return targetTaken();
@@ -310,7 +311,7 @@ export async function commitFile(
     if (created.length) Object.assign(error, { directoriesCreated: created });
     throw error;
   } finally {
-    await source?.close().catch(() => warn('local_close_failed'));
+    if (source) await source.close().catch(() => warn('local_close_failed'));
     release();
   }
 }
@@ -385,6 +386,7 @@ export async function moveFile(session: RemoteSession, from: string, to: string,
     if (!original) return unavailable();
     if (original.type !== FileType.File) throw codeError('not_file', 'Select a regular file to move.');
     if (target.missing.length) {
+      release.include(session.absolute(target.missing[0]));
       if (await session.hash(from, original) !== sha256) return stale();
       await createParents(session, target.missing, created);
     }

@@ -1,5 +1,6 @@
 import { Readable } from 'stream';
-import { fstat, ReadStream } from 'fs';
+import { fstat, ReadStream, Stats } from 'fs';
+import { link } from 'fs/promises';
 import { promisify } from 'util';
 import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
@@ -66,6 +67,11 @@ export interface TransferOption {
   agentUpload?: boolean;
   expectedRemoteSha256?: string;
   checkedRemote?: {mtime:number; size:number} | null;
+  syncDestination?: {
+    createOnly: boolean;
+    check: (actual: Stats | undefined) => void;
+    sha256?: string;
+  };
   expectedLocalSha256?: string;
   createOnly?: boolean;
   ensureUploadParent?: () => Promise<void>;
@@ -318,7 +324,8 @@ export default class TransferTask implements Task {
     };
     check();
     if (config?.assertCurrent && option.localBasePath) {
-      await requireSafeLocalPath(option.localBasePath, localPath, { type: 'file', allowMissingLeaf: download || !!option.restore });
+      const actual = await requireSafeLocalPath(option.localBasePath, localPath, { type: 'file', allowMissingLeaf: download || !!option.restore });
+      if (download) option.syncDestination?.check(actual);
       assertChild(config.remotePath, download ? source : target);
     }
     if (download && config?.assertCurrent) await inspectPath(this._srcFs, source, FileType.File, check);
@@ -468,6 +475,34 @@ export default class TransferTask implements Task {
       if (download) {
         await this._target(() => commitDownload(target, output, async () => {
           check();
+          const planned = option.syncDestination;
+          if (planned) {
+            // The target may have changed during another file's review,
+            // while streaming, or while the watcher verified the staged bytes.
+            const verify = async () => {
+              const actual = await requireSafeLocalPath(option.localBasePath!, target, {type:'file', allowMissingLeaf:true});
+              check();
+              planned.check(actual);
+            };
+            await verify();
+            if (planned.sha256) {
+              if (await hashStream(await fs.get(target)) !== planned.sha256) {
+                throw codeError('conflict', 'The local sync destination changed. Review it before syncing again.');
+              }
+              await verify();
+            }
+            if (planned.createOnly) {
+              // A same-directory link claims a missing name without ever
+              // replacing a file that appeared after the final check.
+              try { await link(output, target); }
+              catch (error) {
+                if (error.code === 'EEXIST') throw codeError('target_exists','A local file appeared. Review it before syncing again.');
+                throw error;
+              }
+              await fs.unlink(output).catch(() => this._warn('File downloaded. Check the temporary file in its folder.'));
+              return;
+            }
+          }
           await fs.renameAtomic(output, target);
         }));
       } else if (staged) {

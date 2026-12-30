@@ -1,4 +1,5 @@
 import * as path from 'path';
+import type { Stats } from 'fs';
 import {
   FileSystem,
   FileEntry,
@@ -24,10 +25,11 @@ import { toLocalPath } from '../../helper/paths';
 import { localPathKey } from '../../helper/localPaths';
 import { requireSafeLocalPath } from '../../helper/safeLocalPath';
 import { activeScope } from '../../access/scope';
+import { withDirectoryStep } from '../../access/locks';
 import { codeError } from '../../access/storage';
 import { changeRemote, inspectPath, statOrMissing } from '../../core/fs/guardedPath';
 import { FTPFileSystem } from '../../core/fs';
-import { recordBackupChange } from '../../core/backup';
+import { hashStream, recordBackupChange } from '../../core/backup';
 
 export interface FileTransferContext {
   srcFsPath: string;
@@ -47,7 +49,9 @@ export interface FileTransferContext {
 }
 
 export interface TransferLifecycleOption {
+  reserveParent?: (path: string) => void;
   reviews?: {prepare(): Promise<void>; fail(error: unknown): Promise<void>}[];
+  syncDownloads?: Array<() => Promise<void>>;
   serviceConfig?: TransferTaskTransferOption['serviceConfig'];
   localBasePath?: string;
   agentUpload?: boolean;
@@ -65,6 +69,7 @@ interface InternalTransferOption
     TransferTaskTransferOption,
     TransferLifecycleOption {
   sourceSize?: number;
+  listedLocal?: Pick<FileEntry,'mtime'|'size'>;
 }
 
 type ExternalTransferOption<T extends InternalTransferOption> = Pick<
@@ -76,6 +81,8 @@ type ExternalTransferOption<T extends InternalTransferOption> = Pick<
     | 'mode'
     | 'fallbackMode'
     | 'sourceSize'
+    | 'listedLocal'
+    | 'syncDestination'
     | 'backupPriority'
     | 'ensureUploadParent'
     | 'onTransferSuccess'
@@ -161,7 +168,7 @@ async function ensureTargetDirectory(config: BaseTransferHandleConfig, dir: stri
     if (download && config.transferOption.localBasePath) {
       await requireSafeLocalPath(config.transferOption.localBasePath, dir, { type: 'directory', allowMissingLeaf: true });
     } else if (!download) {
-      if (await inspectPath(config.targetFs, dir, FileType.Directory, check)) return;
+      if (await inspectPath(config.targetFs, dir, FileType.Directory, check, config.transferOption.reserveParent)) return;
       const allow = activeScope()?.canCreateParent;
       if (allow) {
         const paths = config.targetFs.pathResolver;
@@ -177,7 +184,10 @@ async function ensureTargetDirectory(config: BaseTransferHandleConfig, dir: stri
   }
   return recordActivityAction('mkdir', localPath, download ? '' : dir, () => targetOperation(config.transferDirection, () =>
     download ? createDownloadDirectory(dir, () => { check(); return config.targetFs.ensureDir(dir); })
-      : changeRemote(dir, check, () => config.targetFs.ensureDir(dir))
+      : withDirectoryStep(async shared => {
+        if (shared && managed?.assertCurrent && await inspectPath(config.targetFs, dir, FileType.Directory, check)) return;
+        await changeRemote(dir, check, () => config.targetFs.ensureDir(dir));
+      })
   ));
 }
 
@@ -294,6 +304,29 @@ async function transferFolder(
   logger.info('folder transfered.');
 }
 
+// Keep the directory decision for each inbound file. A file under a
+// remote-only directory is also a create, even if a local folder now exists.
+function syncDestination(file: string, listed: InternalTransferOption['listedLocal'],
+  actual?: Stats): NonNullable<TransferTaskTransferOption['syncDestination']> {
+  const changed = () => codeError('conflict', 'The local sync destination changed. Review it before syncing again.');
+  if (listed ? !actual || actual.size !== listed.size || actual.mtime.getTime() !== listed.mtime : actual) {
+    throw changed();
+  }
+  const stamp = (s?: Stats) => s && [s.dev, s.ino, s.birthtimeMs, s.ctimeMs, s.mtimeMs, s.size].join(':');
+  const version = stamp(actual);
+  const key = localPathKey(file);
+  return {
+    createOnly: !actual,
+    check(live) {
+      if (version !== stamp(live)) throw changed();
+      if (getOpenTextDocuments().some(doc => doc.isDirty && !doc.isClosed && doc.uri?.scheme === 'file' &&
+          localPathKey(doc.uri.fsPath) === key)) {
+        throw codeError('dirty_local_buffer', 'Save or revert the local document before syncing this file.');
+      }
+    },
+  };
+}
+
 async function transferFile(
   config: TransferHandleConfig<InternalTransferOption>,
   fileType: FileType,
@@ -313,7 +346,20 @@ async function transferFile(
   security?.assertCurrent?.(localPath);
   if (security?.assertCurrent && config.transferOption.localBasePath) {
     const upload = config.transferDirection === TransferDirection.LOCAL_TO_REMOTE;
-    await requireSafeLocalPath(config.transferOption.localBasePath, localPath, { type: 'file', allowMissingLeaf: !upload });
+    const root = config.transferOption.localBasePath;
+    const actual = await requireSafeLocalPath(root, localPath, { type: 'file', allowMissingLeaf: !upload });
+    const { syncDownloads, listedLocal } = config.transferOption;
+    if (!upload && syncDownloads) {
+      const planned = syncDestination(localPath, listedLocal, actual);
+      planned.check(actual);
+      config.transferOption.syncDestination = planned;
+      if (actual && security.conflictCheck && config.transferOption.reviews) syncDownloads.push(async () => {
+        assertActivityNotCancelled();
+        planned.check(await requireSafeLocalPath(root, localPath, {type:'file', allowMissingLeaf:true}));
+        security.assertCurrent?.(localPath);
+        planned.sha256 = await hashStream(await config.targetFs.get(localPath));
+      });
+    }
     if (upload && security.conflictCheck) await inspectPath(config.targetFs, config.targetFsPath, FileType.File,
       () => security.assertCurrent?.(localPath));
   }
@@ -420,13 +466,15 @@ async function transferWithType(
         } else await prepareParent();
         // If dirPerm is configured, we chmod the remote directory after creation.
         if(config.transferOption.dirPerm) {
+          if (config.transferDirection === TransferDirection.LOCAL_TO_REMOTE) transferOption.reserveParent?.(parent);
           logger.info("Running chmod on remote directory with perm: ", config.transferOption.dirPerm)
-          await targetOperation(config.transferDirection, () =>
-            targetFs.chmod(
+          await targetOperation(config.transferDirection, () => withDirectoryStep(async () => {
+            transferOption.serviceConfig?.assertCurrent?.(config.srcFsPath);
+            await targetFs.chmod(
               targetFs.pathResolver.dirname(targetFsPath),
               parseInt(String(config.transferOption.dirPerm), 8)
-            )
-          );
+            );
+          }));
         }
       }
       if (config.transferDirection === TransferDirection.LOCAL_TO_REMOTE) {
@@ -644,6 +692,8 @@ async function _sync(
                 direction,
                 {
                   ...transferOption,
+                  listedLocal: transferOption.bothDiretions && direction === TransferDirection.REMOTE_TO_LOCAL ?
+                    {size:to.size,mtime:to.mtime} : undefined,
                   mode: to.mode, // prefer target mode
                   mtime: from.mtime,
                   atime: from.atime,
@@ -852,6 +902,15 @@ export async function sync(
   collect: (t: TransferTask) => void
 ): Promise<FileEntry[]> {
   const deleted: FileEntry[] = [];
-  await _sync(config, collect, deleted);
+  const options = config.transferOption;
+  if (options.bothDiretions) {
+    const syncDownloads: Array<() => Promise<void>> = [];
+    try {
+      await _sync({...config, transferOption:{...options, syncDownloads}}, collect, deleted);
+      // collectAndRun releases the directory claim for upload reviews. Hash
+      // only selected existing downloads, one at a time, before that gap.
+      if (options.reviews?.length) for (const capture of syncDownloads) await capture();
+    } finally { syncDownloads.length = 0; }
+  } else await _sync(config, collect, deleted);
   return deleted;
 }

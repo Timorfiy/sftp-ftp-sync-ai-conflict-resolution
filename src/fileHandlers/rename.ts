@@ -2,6 +2,7 @@ import { backup, FileType, fileOperations, upath } from '../core';
 import { FTPFileSystem } from '../core/fs';
 import { assertChild, changeRemote, inspectPath } from '../core/fs/guardedPath';
 import { codeError } from '../access/storage';
+import { withDirectoryStep } from '../access/locks';
 import { currentTrace } from '../access/trace';
 import { toLocalPath } from '../helper/paths';
 import { recordRemoteChange } from './transfer/remoteBaseline';
@@ -54,7 +55,9 @@ export const renameRemote = createFileHandler<RenameOption>({
     const check = () => {
       config.assertCurrent?.(this.target.localFsPath);
       config.assertCurrent?.(localDest);
-      if (config.ignore?.(localDest)) throw new Error('The destination is excluded from transfers.');
+      if (config.ignore?.(this.target.localFsPath) || config.ignore?.(localDest)) {
+        throw new Error('The source or destination is excluded from transfers.');
+      }
     };
     check();
     const remoteFs = await this.fileService.getRemoteFileSystem(config);
@@ -79,8 +82,11 @@ export const renameRemote = createFileHandler<RenameOption>({
       throw codeError('SOURCE_NOT_FOUND_TARGET_FREE', 'The source is absent and the destination is free.');
     }
     await currentTrace()?.plan([{path:src, destination:dest}]);
-    if (destParent !== srcParent && !await inspectPath(remoteFs, destParent, FileType.Directory, check)) {
-      await changeRemote(destParent, check, () => remoteFs.ensureDir(destParent));
+    if (destParent !== srcParent && !await inspectPath(remoteFs, destParent, FileType.Directory, check, this.reserveParent)) {
+      await withDirectoryStep(async shared => {
+        if (shared && await inspectPath(remoteFs, destParent, FileType.Directory, check)) return;
+        await changeRemote(destParent, check, () => remoteFs.ensureDir(destParent));
+      });
     }
     const hash = source.type === FileType.File ? await backup.hashStream(await remoteFs.get(src)) : undefined;
     await changeRemote(src, check, () => fileOperations.rename(src, dest, remoteFs), {

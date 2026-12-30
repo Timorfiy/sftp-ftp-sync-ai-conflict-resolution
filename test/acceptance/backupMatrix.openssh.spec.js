@@ -18,6 +18,33 @@ const pairs=['Local','Remote'].flatMap(mode=>['local','remote'].map(location=>[m
 
 jest.setTimeout(45000);
 
+suite.each(['Local','Remote'])('T24 T44 %s first use of a private archive',mode=>{
+  test('two simultaneous backups share one verified remote directory creation',()=>using({mode,location:'remote'},async f=>{
+    for(const name of ['left.txt','right.txt'])await f.put(name,A);
+    const remote=await f.current();
+    const mkdir=remote.mkdir.bind(remote);
+    let active=0,peak=0,calls=0;
+    const spy=jest.spyOn(remote,'mkdir').mockImplementation(async dir=>{
+      ++calls;
+      peak=Math.max(peak,++active);
+      try {
+        await new Promise(resolve=>setTimeout(resolve,150));
+        return await mkdir(dir);
+      } finally {--active;}
+    });
+    const sent=await Promise.allSettled([f.put('left.txt',B),f.put('right.txt',C)]);
+    spy.mockRestore();
+    expect({calls,peak}).toEqual({calls:1,peak:1});
+    expect(sent.map(row=>row.status)).toEqual(['fulfilled','fulfilled']);
+    for(const [name,value] of [['left.txt',B],['right.txt',C]]){
+      expect(await f.bytes(name)).toEqual(value);
+      const versions=await f.versionsFor(name);
+      expect(versions).toHaveLength(1);
+      expect(await f.copyBytes(versions[0])).toEqual(A);
+    }
+  }));
+});
+
 async function denyBackup(f) {
   const {root}=await checkBackupLocation(f.context());
   if(f.p.config.backup.location==='local') {

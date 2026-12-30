@@ -15,6 +15,7 @@ interface Mutation {
   state: Step;
   sha256?: string;
   backupId?: string;
+  backupPending?: boolean;
 }
 export interface TraceTarget {
   connectionId: string;
@@ -50,7 +51,7 @@ export interface Entry extends TraceTarget {
 }
 export function needsReview(entry: Entry): boolean {
   return !entry.reviewed && (!!entry.interrupted || !!entry.verifyPreviousChanges ||
-    ['unknown', 'pending', 'conflict'].includes(entry.status));
+    ['unknown', 'pending', 'conflict'].includes(entry.status) || entry.items.some(item => item.backupPending));
 }
 function safePath(value: string) {
   return redactText(value.replace(/[\p{Cc}]/gu, '')).slice(0, 4096);
@@ -88,14 +89,19 @@ export class Journal {
         throw codeError('state_invalid', 'Activity could not be verified. Inspect private storage before sending changes.');
       }
       if (entry.status === 'pending') {
-        for (const item of entry.items) if (item.state === 'sending') item.state = 'unknown';
+        for (const item of entry.items) {
+          if (item.state === 'sending') item.state = 'unknown';
+          if (item.backupId && item.backupPending === undefined) item.backupPending = true;
+        }
         const confirmed = entry.items.filter(item => item.state === 'confirmed').length;
         const missingOutcome = confirmed > 0 && (entry.action.startsWith('ssh_') ||
           (entry.action.startsWith('db_') && !entry.transactionState));
         entry.status = missingOutcome || entry.items.some(item => item.state === 'unknown') ? 'unknown'
           : entry.items.some(item => item.state === 'conflict') ? 'conflict'
             : confirmed > 0 ? (confirmed === entry.items.length ? 'completed' : 'partial') : 'cancelled';
-        if (entry.status === 'partial') entry.interrupted = true;
+        // Even a confirmed last step can lose the response before the group
+        // is closed. Retain the original receipt until the owner reviews it.
+        entry.interrupted = true;
         if (entry.transactionState === 'active' || entry.transactionState === 'unknown') entry.verifyPreviousChanges = true;
         entry.ended = Date.now();
         delete entry.phase;
@@ -184,6 +190,41 @@ export class Trace {
       this.entry.phase=phase;
       await this.journal.save(this.entry);
     });
+  }
+  /** Persist the link before the catalog pins a copy. A pin on its own
+   * conveys nothing about whether the destination has been changed. */
+  async holdBackup(file: string, backupId: string): Promise<void> {
+    this.guard();
+    const name = safePath(file);
+    await this.writes.run(async () => {
+      const row = this.entry.items.find(item => item.path === name);
+      if (!idPattern.test(backupId) || this.entry.ended || row?.backupPending) {
+        throw codeError('state_unavailable', 'Check the backup and its operation in Activity before proceeding.');
+      }
+      const item: Mutation = row || {path:name,state:'not_sent'};
+      if (!row) this.entry.items.push(item);
+      const previous = {...item};
+      item.backupId = backupId;
+      item.backupPending = true;
+      try {
+        await this.journal.save(this.entry);
+        this.started = true;
+      } catch {
+        item.backupId = previous.backupId;
+        item.backupPending = previous.backupPending;
+        throw codeError('state_unavailable', 'Cannot record this backup safely. Check free space and storage permissions.');
+      }
+    });
+    this.guard();
+  }
+  backupFinished(file: string, backupId: string, notRegistered = false): void {
+    const name = safePath(file);
+    const item = this.entry.items.find(step => step.path === name && step.backupId === backupId);
+    if (!item) return;
+    if (notRegistered) {
+      delete item.backupId;
+      delete item.backupPending;
+    } else item.backupPending = false;
   }
   async mark(file: string, state: Step, sha256?: string, backupId?: string) {
     if (state === 'sending') this.guard();

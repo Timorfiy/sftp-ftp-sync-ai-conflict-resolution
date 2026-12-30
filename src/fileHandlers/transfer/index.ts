@@ -45,13 +45,13 @@ async function refreshTree(...args: Parameters<typeof refreshRemoteExplorer>) {
 }
 
 async function collectAndRun(ctx:FileHandlerContext, lifecycle:TransferLifecycleOption,
-  scheduler, collect: () => Promise<unknown>): Promise<TransferOperationResult> {
+  scheduler, collect: (reserveParent:(path:string)=>void) => Promise<unknown>): Promise<TransferOperationResult> {
   const claim = () => reserveRemotePaths(ctx,[ctx.target.remoteFsPath],false);
-  let release: (() => void) | undefined;
+  let release: ReturnType<typeof claim> | undefined;
   const reviews = lifecycle.reviews || [];
   try {
     release = claim();
-    await collect();
+    await collect(parent => release!.include(parent));
     if (reviews.length) {
       // Collection can create directories or remove extraneous sync files.
       // Finish those steps first. During review the scheduler is paused, so
@@ -154,7 +154,10 @@ function createTransferHandle(direction: TransferDirection) {
               transferDirection: TransferDirection.LOCAL_TO_REMOTE,
             };
           }
-          const transferResult = await collectAndRun(this,lifecycle,scheduler, () => transfer(transferConfig, task => scheduler.add(task)));
+          const transferResult = await collectAndRun(this,lifecycle,scheduler, reserveParent => {
+            transferConfig.transferOption.reserveParent = reserveParent;
+            return transfer(transferConfig, task => scheduler.add(task));
+          });
 
           if (isUpload) {
             refreshBackups();
@@ -233,7 +236,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
             this.config.concurrency,
             operation
           );
-          const transferResult = await collectAndRun(this,lifecycle,scheduler, () => sync(
+          const transferResult = await collectAndRun(this,lifecycle,scheduler, reserveParent => sync(
             {
               srcFsPath: localFsPath,
               srcFs: localFs,
@@ -242,6 +245,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
               transferOption: {
                 ...option,
                 ...lifecycle,
+                reserveParent,
               },
               transferDirection: TransferDirection.LOCAL_TO_REMOTE,
             },
@@ -323,7 +327,7 @@ export const sync2Local = createFileHandler<SyncOption>({
           this.config.concurrency,
           operation
         );
-        await collectAndRun(this,lifecycle,scheduler, () => sync(
+        await collectAndRun(this,lifecycle,scheduler, reserveParent => sync(
           {
             srcFsPath: remoteFsPath,
             srcFs: remoteFs,
@@ -332,6 +336,7 @@ export const sync2Local = createFileHandler<SyncOption>({
             transferOption: {
               ...option,
               ...lifecycle,
+              reserveParent,
             },
             transferDirection: TransferDirection.REMOTE_TO_LOCAL,
           },

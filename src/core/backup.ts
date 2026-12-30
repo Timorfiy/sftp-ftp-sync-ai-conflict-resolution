@@ -9,11 +9,12 @@ import { assertChild, inspectPath, missingFile } from './fs/guardedPath';
 import { withFileDispatch } from './fs/dispatch';
 import { codeError, privateDirectory } from '../access/storage';
 import { reservePaths } from '../access/locks';
+import { currentTrace, Entry, Trace } from '../access/trace';
 import { requireSafeLocalPath } from '../helper/safeLocalPath';
 import { localPathContains } from '../helper/localPaths';
 import {
   activeHistory, backupEntries, backupHistories, backupPrivateRoot, BackupEntry, BackupHistory,
-  privateSpool, setBackupEntries,
+  privateSpool, setBackupEntries, withBackupCatalog,
 } from './backupCatalog';
 export { initBackupCatalog, backupHistories, recordBackupChange, recordBackupCreation } from './backupCatalog';
 import * as fileOperations from './fileBaseOperations';
@@ -531,15 +532,19 @@ export async function checkBackupLocation(ctx: BackupContext, create = false): P
     const parent = path.posix.dirname(storage.root);
     const parentStat = await inspectPath(storage.fs, parent, FileType.Directory, check);
     if (!parentStat || (config.remoteMode && (parentStat.mode & 0o077))) throw backupUnavailable();
-    let stat = await inspectPath(storage.fs, storage.root, FileType.Directory, check);
-    if (!stat && create) {
+    const inspect = () => inspectPath(storage.fs, storage.root, FileType.Directory, check);
+    // Two files may be the first users of this private directory. Keep the
+    // existence check, exclusive creation and permission change together.
+    const stat = !create ? await inspect() : await withBackupCatalog(config,async()=>{
+      const current = await inspect();
+      if (current) return current;
       check();
       const fs = storage.fs;
       await withFileDispatch(check, () => fs instanceof FTPFileSystem ? fs.mkdirSingle(storage.root) : fs.mkdir(storage.root));
       check();
-      await storage.fs.chmod(storage.root, 0o700);
-      stat = await inspectPath(storage.fs, storage.root, FileType.Directory, check);
-    }
+      await withFileDispatch(check, () => fs.chmod(storage.root, 0o700));
+      return inspect();
+    });
     if ((create && !stat) || (stat && (stat.mode & 0o077))) throw backupUnavailable();
   }
   return storage;
@@ -582,18 +587,34 @@ export async function deleteManagedBackup(ctx: BackupContext, file: string, id: 
   await setBackupEntries(ctx.config, copy.history, entries.filter(row => row.id !== id));
 }
 
+async function removeVerifiedCopy(ctx: BackupContext, storage: BackupStorage, entry: BackupEntry) {
+  const name = copyPath(storage, entry);
+  const stat = await storage.fs.lstat(name);
+  if (stat.type !== FileType.File || stat.target || stat.size !== entry.size ||
+      await hashStream(await storage.fs.get(name)) !== entry.sha256) throw backupUnavailable();
+  ctx.config.assertCurrent?.();
+  await withFileDispatch(() => ctx.config.assertCurrent?.(), () => storage.fs.unlink(name));
+}
+
 async function finishCopy(
-  ctx: BackupContext, history: BackupHistory, id: string, outcome: CopyOutcome | 'reviewed', restoreSource?: string
+  ctx: BackupContext, history: BackupHistory, id: string, outcome: CopyOutcome | 'reviewed',
+  restoreSource?: string, trace?: Trace
 ) {
   if (outcome === 'unknown') return;
   const entries = await backupEntries(ctx.config, history);
   const completed = entries.find(entry => entry.id === id);
   if (!completed) throw backupUnavailable();
+  if (trace && completed.holdOwner && completed.holdOwner !== trace.entry.operationId) throw backupUnavailable();
   if (outcome === 'reviewed') ctx.config.assertCurrent?.();
   completed.protected = false;
+  delete completed.sourceHold;
+  delete completed.holdOwner;
   const latest = entries[entries.length - 1];
   if (outcome === 'unchanged' && restoreSource) latest.preferredId = restoreSource;
   await setBackupEntries(ctx.config, history, entries);
+  // The recovery link must outlive the durable pin, even after the
+  // destination server has already acknowledged the operation.
+  trace?.backupFinished(history.originalPath, id);
   // One pending operation protects both its source and rollback, including
   // after restart. Never prune by scanning arbitrary files in a shared folder.
   const limit = ctx.config.backup.versions;
@@ -616,12 +637,7 @@ async function finishCopy(
   const remaining = [...entries];
   for (const entry of entries) {
     if (keep.has(entry.id)) continue;
-    const name = copyPath(storage, entry);
-    const stat = await storage.fs.lstat(name);
-    if (stat.type !== FileType.File || stat.size !== entry.size ||
-        await hashStream(await storage.fs.get(name)) !== entry.sha256) throw backupUnavailable();
-    ctx.config.assertCurrent?.();
-    await withFileDispatch(() => ctx.config.assertCurrent?.(), () => storage.fs.unlink(name));
+    await removeVerifiedCopy(ctx, storage, entry);
     remaining.splice(remaining.indexOf(entry), 1);
     await setBackupEntries(ctx.config, history, remaining);
   }
@@ -650,25 +666,39 @@ export async function prepareBackup(
   const id = randomUUID();
   const destination = storage.pathResolver.join(storage.root, id + '.bak');
   const required = !!(options.deleting || options.restoreId || ctx.remoteMode || config.remoteMode);
-  const result = await createBackup(file, remoteFs, settings, config.remotePath, storage, {
-    destination, check, expectedSha256: options.expectedSha256, binary: required,
-  });
-  if (result.status !== 'created') {
-    if (result.status === 'failed' && result.versionChanged) {
-      throw codeError('stale_revision', 'The file changed while preparing a backup.');
+  const trace = currentTrace();
+  // Record the owner before allocating the .bak, so a failed Activity
+  // write cannot strand a new copy outside the catalog.
+  let registered = false;
+  try {
+    await trace?.holdBackup(file, id);
+    check();
+    const result = await createBackup(file, remoteFs, settings, config.remotePath, storage, {
+      destination, check, expectedSha256: options.expectedSha256, binary: required,
+    });
+    if (result.status !== 'created') {
+      if (result.status === 'failed' && result.versionChanged) {
+        throw codeError('stale_revision', 'The file changed while preparing a backup.');
+      }
+      if (!required && result.status === 'skipped' && result.reason === 'binary-or-unsupported') return;
+      throw backupUnavailable();
     }
-    if (!required && result.status === 'skipped' && result.reason === 'binary-or-unsupported') return;
-    throw backupUnavailable();
-  }
-  const entry: BackupEntry = {
-    id, time: Date.now(), size: result.size, sha256: result.sha256,
-    priority: options.priority || 'normal', protected: true, restoreId,
-  };
-  await setBackupEntries(config, history, [...entries, entry]);
-  return {
-    id, sha256: entry.sha256,
-    finish: outcome => finishCopy(ctx, history, id, outcome, restoreId),
-  };
+    const entry: BackupEntry = {
+      id, time: Date.now(), size: result.size, sha256: result.sha256,
+      priority: options.priority || 'normal', protected: true, restoreId, holdOwner: trace?.entry.operationId,
+    };
+    try { await setBackupEntries(config, history, [...entries, entry]); }
+    catch (error) {
+      await checkBackupLocation(ctx).then(checked => removeVerifiedCopy(ctx, checked, entry))
+        .catch(() => logger.warn('Check the unregistered backup in private storage.'));
+      throw error;
+    }
+    registered = true;
+    return {
+      id, sha256: entry.sha256,
+      finish: outcome => finishCopy(ctx, history, id, outcome, restoreId, trace),
+    };
+  } finally { if (!registered) trace?.backupFinished(file, id, true); }
 }
 
 /** An absent target has no rollback to protect the history. Pin the verified
@@ -682,10 +712,19 @@ export async function protectRestoreSource(
     if (!selected) continue;
     if (selected.sha256 !== sha256) throw backupUnavailable();
     if (selected.protected) throw codeError('backup_protected', 'Review the unfinished operation before restoring this backup.');
-    ctx.config.assertCurrent?.();
-    selected.protected = true;
-    await setBackupEntries(ctx.config, history, entries);
-    return { id, sha256, finish: outcome => finishCopy(ctx, history, id, outcome, id) };
+    const trace = currentTrace();
+    try {
+      await trace?.holdBackup(file, id);
+      ctx.config.assertCurrent?.();
+      selected.protected = true;
+      selected.sourceHold = true;
+      selected.holdOwner = trace?.entry.operationId;
+      await setBackupEntries(ctx.config, history, entries);
+    } catch (error) {
+      trace?.backupFinished(file, id, true);
+      throw error;
+    }
+    return { id, sha256, finish: outcome => finishCopy(ctx, history, id, outcome, id, trace) };
   }
   throw backupUnavailable();
 }
@@ -700,7 +739,8 @@ export async function snapshotBackup(fs: FileSystem, name: string, sha256: strin
 }
 
 export async function releaseReviewedBackup(
-  config: ServiceConfig, remotePath: string, backupId: string, context?: BackupContext
+  config: ServiceConfig, remotePath: string, backupId: string, context?: BackupContext,
+  state?: Entry['items'][number]['state'], operationId?: string
 ): Promise<void> {
   config.assertCurrent?.();
   assertChild(config.remotePath, remotePath);
@@ -710,6 +750,8 @@ export async function releaseReviewedBackup(
     throw backupUnavailable();
   }
   const ctx = context ? { ...context, config } : { config, localBasePath: backupPrivateRoot(), remoteFs: localFs };
+  const unchanged = state === 'not_sent' || state === 'refused';
+  const known = unchanged || state === 'confirmed' || state === 'unchanged' || state === 'skipped' || state === 'conflict';
   for (const history of await backupHistories(config, remotePath, backupId)) {
     const entries = await backupEntries(config, history);
     if (!entries.some(entry => entry.id === backupId)) continue;
@@ -719,11 +761,20 @@ export async function releaseReviewedBackup(
       // prune a different incarnation at the old name or under a stale lock.
       const { copy } = await requireManagedBackup(ctx, history.originalPath, backupId);
       if (copy.history.id !== history.id) throw backupUnavailable();
-      await finishCopy(ctx, history, backupId, 'reviewed');
+      config.assertCurrent?.();
+      // The receipt can outlive its hold. A repeated review must never
+      // apply today's retention limit or release a later operation's pin.
+      if (!copy.protected || (operationId && copy.holdOwner && operationId !== copy.holdOwner)) {
+        if (known) return;
+        throw backupUnavailable();
+      }
+      await finishCopy(ctx, history, backupId, unchanged ? 'unchanged' : 'reviewed',
+        copy.sourceHold ? backupId : copy.restoreId);
       return;
     } finally { release(); }
   }
-  throw backupUnavailable();
+  // The intent may predate a pin or survive normal pruning of the ID.
+  if (!known) throw backupUnavailable();
 }
 
 /**

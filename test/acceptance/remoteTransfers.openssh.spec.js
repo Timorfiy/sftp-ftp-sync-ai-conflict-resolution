@@ -19,6 +19,25 @@ suite('Manual transfers over real OpenSSH with the editor UI modeled',()=>{
   beforeEach(()=>ui.reset());
   afterAll(async()=>{await f?.dispose();});
 
+  test('T18 manual Replace refuses protected destinations and protected local sources',async()=>{
+    const file='allowed-replace.txt',original=Buffer.from('original');
+    await remoteFiles(p).write(file,original,{mode:'create'});
+    const picker=jest.spyOn(ui.window,'showOpenDialog');
+    const open=jest.spyOn(f.sftp,'open');
+    try {
+      for(const protectedName of ['.env','.git/config','.vscode/sftp.json','folder/id_ed25519']){
+        await expect(f.transfers.replace(p,protectedName)).rejects.toMatchObject({code:'protected_path'});
+      }
+      expect(picker).not.toHaveBeenCalled();
+      ui.selection=[await f.write('special','synthetic protected source')];
+      await f.transfers.replace(p,file);
+      expect(picker).toHaveBeenCalledTimes(1);
+      expect(ui.failures).toHaveLength(1);
+      expect(open).not.toHaveBeenCalled();
+    } finally {picker.mockRestore();open.mockRestore();}
+    expect((await remoteFiles(p).read(file,512)).bytes).toEqual(original);
+  });
+
   test('T23 arbitrary bytes, UTF-16, empty file, verified binary backups and a different local name',async()=>{
     // Synthetic headers and binary payloads exercise byte preservation only.
     const samples=[

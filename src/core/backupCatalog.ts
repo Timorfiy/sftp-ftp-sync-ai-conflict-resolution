@@ -13,6 +13,10 @@ export interface BackupEntry {
   priority: 'normal' | 'conflict';
   /** Source of a restore; this entry is the independently verified rollback. */
   restoreId?: string;
+  /** This operation reserved existing bytes instead of creating a rollback. */
+  sourceHold?: true;
+  /** Existing sources can be reserved by a later restore under the same ID. */
+  holdOwner?: string;
   /** A failed restore can outlive an earlier hold. Preserve its chosen source first. */
   preferredId?: string;
 }
@@ -65,7 +69,8 @@ function indexFile(config: ServiceConfig) {
   return path.join(backupPrivateRoot(), 'index', storageId(config) + '.state');
 }
 
-async function serial<T>(config: ServiceConfig, task: () => Promise<T>): Promise<T> {
+/** Serialize only changes shared by the same archive, never the file copies. */
+export async function withBackupCatalog<T>(config: ServiceConfig, task: () => Promise<T>): Promise<T> {
   const id = storageId(config);
   const slot = queues.get(id) || { writes: new SerialWrites(), count: 0 };
   queues.set(id, slot);
@@ -109,7 +114,7 @@ export async function backupHistories(config: ServiceConfig, file?: string, revi
 
 export async function activeHistory(config: ServiceConfig, file: string): Promise<BackupHistory> {
   assertChild(config.remotePath, file);
-  return serial(config, async () => {
+  return withBackupCatalog(config, async () => {
     const index = await readIndex(config);
     let history = index.histories.find(row => !row.deleted && row.originalPath === file);
     if (!history) {
@@ -126,7 +131,7 @@ export async function recordBackupChange(config: ServiceConfig, from: string, to
   if (!config.targetId || !config.backup || !root) return;
   assertChild(config.remotePath, from);
   if (to) assertChild(config.remotePath, to);
-  await serial(config, async () => {
+  await withBackupCatalog(config, async () => {
     const index = await readIndex(config);
     let changed = false;
     for (const history of index.histories) {
@@ -165,6 +170,8 @@ export async function backupEntries(config: ServiceConfig, history: BackupHistor
     !uuid.test(entry.id) || !sha.test(entry.sha256) || !Number.isSafeInteger(entry.size) ||
     entry.size < 0 || !Number.isSafeInteger(entry.time) || typeof entry.protected !== 'boolean' ||
     (entry.restoreId !== undefined && (!uuid.test(entry.restoreId) || entry.restoreId === entry.id)) ||
+    (entry.sourceHold !== undefined && entry.sourceHold !== true) ||
+    (entry.holdOwner !== undefined && !uuid.test(entry.holdOwner)) ||
     (entry.preferredId !== undefined && !uuid.test(entry.preferredId)))) {
     throw invalidCatalog();
   }

@@ -141,6 +141,40 @@ test('T16 trust is checked again after a decision and unconfirmed trust stays cl
   expect(localProgramSignature('node lint.js',store.workspace).signature).not.toBe(first.signature);
   expect(localProgramSignature('node lint.js && other',store.workspace).stable).toBe(false);
 });
+test('T16 System SSH verifies changed local parameters and a referenced file after earlier consent',async()=>{
+  const {systemSsh}=require('../src/commands/commandOpenSshConnection');
+  const ui=require('vscode').window;
+  const prompt=ui.showWarningMessage,create=ui.createTerminal;
+  const p=local({protocol:'sftp',port:22,sshCustomParams:'-F ./connection.conf'});
+  const config=path.join(p.service.workspace,'connection.conf');
+  await fs.writeFile(config,'Host synthetic\n');
+  p.policy.sshCommands='fullAccess';
+  const send=jest.fn(),decisions=[];
+  ui.createTerminal=jest.fn(()=>({sendText:send,show:jest.fn()}));
+  ui.showWarningMessage=jest.fn(async(_message,_details,choice)=>{
+    if(choice==='Start System SSH')return choice;
+    decisions.push(choice);
+    return decisions.length===1 ? choice : undefined;
+  });
+  try{
+    await systemSsh(p);
+    expect(send).toHaveBeenCalledTimes(1);
+    await systemSsh(p);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(decisions).toEqual(['Trust This Action']);
+    await fs.writeFile(config,'Host modified\n');
+    await systemSsh(p);
+    expect(decisions).toHaveLength(2);
+    expect(send).toHaveBeenCalledTimes(2);
+    await fs.writeFile(config,'Host synthetic\n');
+    p.service._config.sshCustomParams='-F ./connection.conf -o ConnectTimeout=3';
+    await systemSsh(p);
+    expect(decisions).toHaveLength(3);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(p.sshConnected).toBe(false);
+  }finally{ui.showWarningMessage=prompt;ui.createTerminal=create;}
+});
+
 test('T18 T39 T48 forbidden content and a late dirty buffer are checked in the originating exchange',()=>{
   const p=local(),config=p.config;
   const file=path.join(store.workspace,'changed.php');
@@ -334,6 +368,33 @@ test('T59 tree menus follow one selected service, current access and its actual 
     expect(rootMenu(plain,0)).toEqual(offline);
     await p.disconnect();
   }finally{await fixture.close();}
+});
+
+test('T56 T59 interrupted success and unsent backup are visible in Needs Attention until reviewed',async()=>{
+  const {TransferQueueProvider}=require('../src/modules/transferQueue');
+  const {outcomeDetails}=require('../src/access/presentation');
+  const p=local();
+  const provider=new TransferQueueProvider();
+  const complete=new Trace(p.journal,p.traceTarget(),'User','upload',()=>{});
+  await complete.mark('/dev/done.txt','confirmed');
+  const pending=new Trace(p.journal,p.traceTarget(),'User','restore',()=>{});
+  await pending.holdBackup('/dev/restore.txt',randomUUID());
+  p.journal=new Journal(store.root,p.connectionId);
+  await p.journal.load();
+  provider.bind({all:[p]});
+  provider.setFilter('Needs Attention');
+  const rows=()=>provider.getChildren().filter(item=>item.type==='date').flatMap(day=>provider.getChildren(day));
+  try {
+    expect(rows().map(item=>item.entry.status).sort()).toEqual(['cancelled','completed']);
+    const pinned=rows().find(item=>item.entry.operationId===pending.entry.operationId);
+    expect(outcomeDetails(pinned.entry)).toContain('Review backup protection');
+    await p.journal.clearCompleted();
+    expect(rows()).toHaveLength(2);
+    await p.journal.review(complete.entry.operationId);
+    expect(rows().map(item=>item.entry.operationId)).toEqual([pending.entry.operationId]);
+    await p.journal.review(pending.entry.operationId);
+    expect(rows()).toHaveLength(0);
+  }finally{provider.dispose();}
 });
 
 test('T59 one completed Local event appears only once and can be revealed from its notification',async()=>{

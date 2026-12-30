@@ -5,7 +5,7 @@ import { activityStore, ActivityGroup, ActivityItem, activityCounts, groupAttent
 import { redactText } from '../security/redaction';
 import type { Projects } from '../access/registry';
 import type { Project } from '../access/project';
-import type { Entry } from '../access/trace';
+import { Entry, needsReview } from '../access/trace';
 import { outcomeDetails } from '../access/presentation';
 import { trusted } from '../access/guards';
 import { COMMAND_ACTIVITY_OPEN, COMMAND_ACTIVITY_DETAILS, COMMAND_ACTIVITY_FILTER, COMMAND_ACTIVITY_CANCEL } from '../constants';
@@ -24,8 +24,8 @@ export type QueueItem = { id: string; type: 'group'; group: ActivityGroup }
   | DateRow | SavedRow | { id:string; type:'step'; index:number; parent:SavedRow };
 
 function attention(entry: Entry) {
-  return !entry.reviewed && (!!entry.warning || !!entry.verifyPreviousChanges ||
-    ['unknown','failed','partial','conflict'].includes(entry.status));
+  return !entry.reviewed && (!!entry.warning || (entry.status !== 'pending' && needsReview(entry)) ||
+    entry.status === 'failed' || entry.status === 'partial');
 }
 function showAction(name: string) {
   if (name==='ssh_exec') return 'SSH command';

@@ -92,8 +92,21 @@ suite('Embedded MySQL via SSH direct-tcpip',()=>{
     await f.query('CREATE TABLE '+name+'(data TEXT) ENGINE=InnoDB');
     try{
       expect(Number((await f.query('SELECT @@global.local_infile')).rows[0][0])).toBe(1);
-      await expect(f.query("LOAD DATA LOCAL INFILE 'synthetic-only' INTO TABLE "+name))
-        .rejects.toMatchObject({code:'local_infile_disabled'});
+      const fs=require('node:fs'),path=require('node:path');
+      const dir=await fs.promises.mkdtemp(path.join(require('node:os').tmpdir(),'infile-test-'));
+      const local=path.join(dir,'sample.txt');
+      await fs.promises.writeFile(local,'fixture\n');
+      const spies=[jest.spyOn(fs,'createReadStream'),jest.spyOn(fs,'open'),jest.spyOn(fs,'openSync'),
+        jest.spyOn(fs.promises,'open'),jest.spyOn(fs.promises,'readFile')];
+      try {
+        await expect(f.query("LOAD DATA LOCAL INFILE '"+local.replace(/\\/g,'/').replace(/'/g,"''")+"' INTO TABLE "+name))
+          .rejects.toMatchObject({code:'local_infile_disabled'});
+        for(const spy of spies)expect(spy.mock.calls.some(([file])=>typeof file==='string' && path.resolve(file)===local)).toBe(false);
+      } finally {
+        for(const spy of spies)spy.mockRestore();
+        await fs.promises.unlink(local);
+        await fs.promises.rmdir(dir);
+      }
       await expect(f.query('SELECT 1; INSERT INTO '+name+" VALUES ('second')")).rejects.toMatchObject({code:'db_syntax'});
       expect((await f.query('SELECT * FROM '+name)).rowCount).toBe(0);
       expect((await f.query("SELECT 'a;b'")).rows[0][0]).toBe('a;b');

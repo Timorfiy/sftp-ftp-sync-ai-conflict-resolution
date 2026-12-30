@@ -25,8 +25,10 @@ After a crash, reopen the same folder and editor profile. Look for each request 
 These records survive **Clear Completed** and the 100-group limit until you explicitly review them.
 
 - **Interrupted batch** can include confirmed items alongside unfinished ones. Inspect each item and verify the remaining work before starting another batch.
+- **Interrupted operation** means the editor stopped before the group closed. A confirmed last step stays confirmed. A step marked `not_sent` did not reach the server. Find the request ID before considering any new work.
+- **Review backup protection** means a recovery copy might still be held. Verify the destination and preserve any copies you need before releasing protection. Use the original profile. Reconnect for backups stored on the server.
 - **Review delivery** can appear even after the database confirms COMMIT. The recorded commit stands. Verify the affected rows in a separate session and never repeat the COMMIT.
-- **Check prior changes** can appear when a transaction boundary is uncertain even if the latest statement has a known result. Check the earlier transaction separately. A rollback of a later transaction cannot undo an earlier commit.
+- **Check prior changes** can appear when a transaction boundary is uncertain even if the latest statement has a known result. Rejecting a pending COMMIT or ROLLBACK closes the connection without confirming a rollback. Check the earlier transaction separately. A rollback of a later transaction cannot undo an earlier commit.
 
 Only after investigating, select the operation in **Activity History** → **Mark Verification Reviewed** → **Mark Reviewed**. This acknowledges your review without converting an unknown result into success. Leave unresolved work pending if no independent check exists.
 

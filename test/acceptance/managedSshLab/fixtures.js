@@ -43,6 +43,11 @@ function createFixtures(root) {
   write('ssh/ca.pem',fs.readFileSync(file('db/ca.pem')));
   write('db/root',random()+'\n');
   for(const u of ['writer','reader','mixed','callable','tester']) data.sql[u]=random();
+  // Only the synthetic CLI user receives these server-side credentials.
+  // The adapter and editor never read this file or receive that password.
+  const cliPassword=random();
+  write('ssh/cli.cnf',['[client]','host=mysql.test','user=cli_reader','password='+cliPassword,
+    'ssl-ca=/home/lab/ca.pem','ssl-verify-server-cert=1',''].join('\n'));
   const accounts=Object.entries(data.sql).map(([name,password])=>"CREATE USER '"+name+"'@'%' IDENTIFIED BY '"+password+"';").join('\n');
   write('init/01.sql',[
     'CREATE DATABASE synclab CHARACTER SET utf8mb4;',
@@ -58,6 +63,8 @@ function createFixtures(root) {
     "CREATE PROCEDURE pages() SQL SECURITY INVOKER BEGIN SELECT 1 AS first_num; SELECT 2 AS second_num,3 AS third_num; END//",
     "CREATE PROCEDURE mutate() SQL SECURITY DEFINER BEGIN UPDATE cells SET score=score+1 WHERE id=2; END//",
     'DELIMITER ;', accounts,
+    "CREATE USER 'cli_reader'@'%' IDENTIFIED BY '"+cliPassword+"' REQUIRE SSL;",
+    "GRANT SELECT ON synclab.* TO 'cli_reader'@'%';",
     "CREATE ROLE 'readrole','writerole';",
     "GRANT SELECT ON synclab.* TO 'readrole';",
     "GRANT UPDATE ON synclab.* TO 'writerole';",

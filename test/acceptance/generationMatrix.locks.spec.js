@@ -1,6 +1,7 @@
 'use strict';
 const {run,until}=require('./generationMatrix.fixture');
 const {uploadFile,uploadFolder,sync2Remote}=require('../../src/fileHandlers/transfer');
+const {renameRemote}=require('../../src/fileHandlers/rename');
 const {remoteBackupsProvider}=require('../../src/modules/remoteBackups');
 const restore=require('../../src/commands/commandRemoteBackupsRestore').default.handleCommand;
 const monitor=require('../../src/modules/fileActivityMonitor').default;
@@ -10,6 +11,77 @@ const suite=process.env.SFTP_SYNC_TEST_LAB?describe:describe.skip;
 jest.setTimeout(30000);
 
 suite('T44 lock scope on one OpenSSH endpoint',()=>{
+  test('L6 simultaneous Local uploads cannot both create one missing folder',()=>run(async f=>{
+    const owner=await f.add('Primary');
+    const sibling=await f.add('Neighbour');
+    const first=await owner.text('shared/pending/a.txt','first');
+    const next=await sibling.text('shared/other/b.txt','second');
+    const held=f.hold(owner.p,entry=>entry.items.some(item=>item.state==='sending' &&
+      item.path.startsWith(owner.site+'/shared')));
+    const pending=uploadFile(first);
+    await held.waiting;
+    let result;
+    try {result=await uploadFile(next).then(()=>true,error=>error.code);}
+    finally {held.release();}
+    await pending;
+    expect(result).toBe('path_busy');
+    expect(sibling.writes).toHaveLength(0);
+    await uploadFile(next);
+    expect((await f.data('shared/pending/a.txt')).toString()).toBe('first');
+    expect((await f.data('shared/other/b.txt')).toString()).toBe('second');
+  }));
+
+  test.each(['remote create','remote move','local move','local rename','local upload'])(
+    'L5 %s reserves the first missing ancestor before dispatching mkdir',kind=>run(async f=>{
+      const owner=await f.add('Primary','DEV',{remote:kind.startsWith('remote')});
+      const sibling=await f.add('Neighbour','DEV',{remote:true});
+      const first=await f.client();
+      const second=await f.client();
+      const parent='shared';
+      const name='shared/pending/a.txt';
+      const source='input.txt';
+      const held=f.hold(owner.p,entry=>entry.items.some(item=>item.state==='sending' &&
+        item.path.startsWith(owner.site+'/'+parent)));
+      const start=async()=>{
+        if(kind==='local upload'){
+          await uploadFile(await owner.text(name,'initial'));
+          return {ok:true};
+        }
+        if(kind==='remote create')return first.change('remote_write',owner.initial,{
+          path:name,mode:'create',content:'initial',createParents:true});
+        await f.seed(owner,source,'initial');
+        if(kind==='local rename'){
+          await renameRemote(owner.uri(source),{newLocalPath:owner.uri(name).fsPath});
+          return {ok:true};
+        }
+        const args={files:[{from:source,to:name}]};
+        if(kind==='remote move'){
+          const snap=await first.call('remote_stat',owner.initial,{path:source,hash:true});
+          args.expectedRevisions={[source]:snap.result.revision};
+        }
+        return first.change('move_files',owner.initial,args);
+      };
+      const pending=start();
+      const reserve=await Promise.race([held.waiting.then(()=>true),pending.then(()=>false)]);
+      expect(reserve).toBe(true);
+      const competing=()=>second.change('remote_write',sibling.initial,{
+        path:'shared/parallel/b.txt',mode:'create',content:'second',createParents:true});
+      try {
+        expect(await competing()).toMatchObject({ok:false,error:{code:'path_busy'}});
+        expect(sibling.writes).toHaveLength(0);
+        const independent=await second.change('remote_write',sibling.initial,{
+          path:'other/c.txt',mode:'create',content:'separate',createParents:true});
+        expect(independent.ok).toBe(true);
+        expect(await f.names()).not.toContain(parent);
+      } finally {held.release();}
+      expect((await pending).ok).toBe(true);
+      expect((await competing()).ok).toBe(true);
+      const parents=[...owner.writes,...sibling.writes].filter(row=>row.name==='mkdir'&&row.path===owner.site+'/'+parent);
+      expect(parents).toHaveLength(1);
+      expect((await f.data(name)).toString()).toBe('initial');
+      expect((await f.data('shared/parallel/b.txt')).toString()).toBe('second');
+    }));
+
   test('L3 a folder conflict holds no path lock and rechecks the accepted remote bytes',()=>run(async f=>{
     const a=await f.add('Primary','DEV',{conflict:true});
     const sibling=await f.add('Second');

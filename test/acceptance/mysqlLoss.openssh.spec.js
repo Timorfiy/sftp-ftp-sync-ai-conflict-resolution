@@ -18,6 +18,24 @@ suite('Real MySQL transport loss and transaction owner isolation',()=>{
     try{await f.query('DROP TABLE IF EXISTS '+table);}finally{await f.dispose();}
   });
   const value=async()=>Number((await f.query('SELECT n FROM '+table+' WHERE id=1')).rows[0][0]);
+  test('T35 T56 an unsent COMMIT on a lost channel still requires verification of earlier statements',async()=>{
+    const initial=await value(),current=intercept(f);
+    const job=f.context('first',{beforeSend:async()=>{
+      const closed=once(current.stream,'close');current.stream.close();await closed;
+    }});
+    job.recordDatabaseOutcome=jest.fn();
+    try {
+      const id=(await f.transaction('begin')).transactionId;
+      await f.query('UPDATE '+table+' SET n=n+1 WHERE id=1',undefined,id);
+      await expect(f.transaction('commit',id,f.database,job)).rejects.toMatchObject({
+        code:'db_connection_lost',status:'failed',result:{transactionState:'unknown'},
+      });
+      expect(job.counts.refused).toBe(1);
+      expect(job.recordDatabaseOutcome).toHaveBeenLastCalledWith({transactionState:'unknown',verifyPreviousChanges:true});
+      expect(f.adapter.activeTransactions(f.project)).toBe(0);
+    } finally {current.restore();}
+    expect(await value()).toBe(initial);
+  });
   test('T35 database link lost before actual dispatch never mutates the selected row',async()=>{
     const initial=await value(),current=intercept(f);
     try {

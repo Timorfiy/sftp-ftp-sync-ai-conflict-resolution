@@ -111,7 +111,8 @@ function connectionLost(error: unknown): boolean {
   return isConnectionError(error) || /timeout|timed out|socket hang up|no response|channel closed/i.test(String(error));
 }
 
-async function executeFile(plan: FilePlan, job: FileJob, cancelled: () => boolean): Promise<FileOutcome> {
+async function executeFile(plan: FilePlan, job: FileJob, cancelled: () => boolean,
+  reserveParent: (path:string) => void): Promise<FileOutcome> {
   const { ctx, from, to } = plan;
   const { fileService, config } = ctx;
   const check = () => {
@@ -146,6 +147,7 @@ async function executeFile(plan: FilePlan, job: FileJob, cancelled: () => boolea
     if (to) {
       details.directoriesCreated = false;
       details.createdDirectories = [];
+      if (outcome.directoriesNeeded?.length) reserveParent(posix.join(config.remotePath, outcome.directoriesNeeded[0]));
       for (const dir of outcome.directoriesNeeded || []) {
         check();
         const parent = posix.join(config.remotePath, dir);
@@ -246,6 +248,7 @@ async function executeFile(plan: FilePlan, job: FileJob, cancelled: () => boolea
 
 function failure(error: unknown): FileOutcome {
   if (error instanceof FileCheckError) return { status: error.status, message: error.message };
+  if ((error as {code?:string})?.code === 'path_busy') return { status:'blocked', message:'Another operation is using this path.' };
   if (error instanceof SafeLocalPathError) return { status: 'blocked', message: 'Unsafe local component: ' + error.reason };
   if (connectionLost(error)) return { status: 'failed', message: 'Connection lost before dispatch. Check connectivity.' };
   return { status: 'failed', message: 'Cannot verify or prepare this file. Check permissions, credentials, trusted host key and server support.' };
@@ -280,10 +283,10 @@ export const runMcpFiles: RemoteFileRunner = async (workspace, job, save, signal
       if (cancelled()) file.status = 'cancelled';
       if (plan && file.status === 'pending') {
         activityStore.update(item, { status: 'running', attempts: 1 });
-        let release: (() => void) | undefined;
+        let release: ReturnType<typeof reserveRemotePaths> | undefined;
         try {
           release = reserveRemotePaths(plan.ctx, plan.to ? [plan.from, plan.to] : [plan.from], true);
-          Object.assign(file, await executeFile(plan, job, cancelled));
+          Object.assign(file, await executeFile(plan, job, cancelled, release.include));
         } catch (error) {
           Object.assign(file, release ? failure(error) : { status: 'blocked', message: 'Another operation is using this path.' });
         } finally { release?.(); }

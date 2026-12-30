@@ -74,6 +74,7 @@ test('T07 an unavailable directory offers a default shell and opens it only afte
   const term = await openTerminal(client,'Site · DEV','/missing',jest.fn());
   expect(first.close).toHaveBeenCalledTimes(1);
   expect(vscode.window.showWarningMessage).toHaveBeenCalledTimes(1);
+  expect(vscode.window.showWarningMessage.mock.calls[0][1].detail).toContain('/missing');
   expect(client.shell).toHaveBeenCalledTimes(2);
   expect(second.write).not.toHaveBeenCalled();
   term.pty.close();

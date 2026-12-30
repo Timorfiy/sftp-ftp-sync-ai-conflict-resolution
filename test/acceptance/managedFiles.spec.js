@@ -128,6 +128,19 @@ test.each(['explicit', 'implicit', 'control'])('T02 %s: authenticated control, r
     expect(server.peers.some(p => p.kind === 'data')).toBe(false);
   }, { defer: true, denyProtP: true }));
 
+test.each(['explicit','implicit','control'])('T02 %s: authenticated control and every data channel use TLS',mode=>
+  fixture(mode,async ({remote,task,server,sandbox})=>{
+    await task().run();
+    expect(await remote.readFile(file)).toEqual(changed);
+    expect(await sandbox.read(file)).toEqual(changed);
+    expect(sandbox.operations.filter(row=>row.operation==='PROT').map(row=>row.target)).toEqual(['P']);
+    const control=server.peers.filter(peer=>peer.kind==='control');
+    const data=server.peers.filter(peer=>peer.kind==='data');
+    expect(control).toMatchObject([{tls:true}]);
+    expect(data.length).toBeGreaterThanOrEqual(2);
+    expect(data.every(peer=>peer.tls)).toBe(true);
+  }));
+
 test.each(['explicit', 'implicit'])('T02 %s: reject an unknown CA and wrong server name', async mode => {
   for (const subject of ['wrongIdentity', 'untrusted']) {
     await fixture(mode, async ({ connect, count }) => {

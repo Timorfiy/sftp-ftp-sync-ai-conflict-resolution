@@ -308,7 +308,7 @@ for (const protocol of ['ftp', 'sftp']) {
         await server.sandbox.seed(
           remotePath,
           initial,
-          new Date(`2026-09-23T12:00:${String(sequence * 10).padStart(2, '0')}Z`)
+          new Date(Date.UTC(2026,8,23,12,0,sequence*10))
         );
         await runTransfer({
           srcFs: remoteFs,
@@ -321,7 +321,7 @@ for (const protocol of ['ftp', 'sftp']) {
         await server.sandbox.seed(
           remotePath,
           changed,
-          new Date(`2026-09-23T12:01:${String(sequence * 10).padStart(2, '0')}Z`)
+          new Date(Date.UTC(2026,8,23,12,1,sequence*10))
         );
         await fs.promises.writeFile(localPath, `${label} local edit\n`);
         await fs.promises.utimes(
@@ -359,6 +359,25 @@ for (const protocol of ['ftp', 'sftp']) {
       expect(finished).toMatchObject({ terminal: true, uploaded: 1, files: [] });
       expect((await server.sandbox.read(explicitConflict.remotePath)).toString()).toBe('explicit merged local and remote');
 
+      // Controlled compatibility grant. Use only 0.10 fields for diff,
+      // acknowledgement of a manually saved candidate, resolution and wait.
+      const manual=await beginConflict('acknowledged',true);
+      const ref={workspace,conflictId:manual.conflict.conflictId};
+      const oldCall=async(name,args={})=>structured(await client.callTool({name,arguments:{...ref,...args}}));
+      const diff=await oldCall('conflicts_diff');
+      expect(diff.diff).toContain('-acknowledged remote changed');
+      expect(diff.diff).toContain('+acknowledged local edit');
+      const merged=Buffer.from('\ufeffПервая\r\nacknowledged remote changed\nПоследняя');
+      await fs.promises.writeFile(manual.localPath,merged);
+      const saved=await oldCall('conflicts_read',{side:'local'});
+      const accepted=await oldCall('conflicts_acknowledge_local',{
+        expectedRevision:saved.revision,expectedLocalSha256:saved.sha256});
+      expect(accepted.accepted).toBe(true);
+      const finish=await oldCall('conflicts_resolve',{action:'upload',expectedRevision:accepted.revision});
+      expect(finish.accepted).toBe(true);
+      const completed=await oldCall('conflicts_wait',{expectedRevision:finish.revision,timeoutSeconds:10});
+      expect(completed).toMatchObject({terminal:true,status:'uploaded'});
+      expect(await server.sandbox.read(manual.remotePath)).toEqual(merged);
       const happy = await beginConflict('happy');
       const context = structured(
         await client.callTool({
@@ -694,7 +713,7 @@ async function fileSession(protocol, options, run, ftpOptions = {}) {
         mtime: stat.mtimeMs, size: stat.size, sha256: createHash('sha256').update(content).digest('hex'),
       });
     };
-    await run({ root, second, call, server, sandbox, seed, service, project:bridge.project, config, workspaces, client, workspace, state, connection });
+    await run({ root, second, call, server, sandbox, seed, service, project:bridge.project, config, workspaces, client, transport, workspace, state, connection });
   } finally {
     await client.close();
     await bridge?.dispose();
@@ -704,6 +723,24 @@ async function fileSession(protocol, options, run, ftpOptions = {}) {
     await fs.promises.rm(temp, { force: true, recursive: true });
   }
 }
+
+test('T29 lost legacy response without requestId requires independent verification and never uploads twice',async()=>{
+  const {loseFirstReply}=require('../fixtures/mcpResponseLoss');
+  await fileSession('ftp',{conflictCheck:false},async({root,workspace,project,client,transport,sandbox})=>{
+    const file='verified.txt';
+    await fs.promises.writeFile(path.join(root,file),'one publication');
+    const lost=await loseFirstReply(transport,options=>client.callTool({
+      name:'upload_files',arguments:{workspace,paths:[file]}},undefined,options));
+    expect(lost.terminal).toBe(true);
+    await client.close();
+    await project.journal.flush();
+    const [entry]=project.journal.entries();
+    expect(entry).toMatchObject({action:'upload_files',status:'completed',operationId:lost.operationId});
+    expect(entry.requestId).toBeUndefined();
+    expect(String(await sandbox.read('/site/'+file))).toBe('one publication');
+    expect(sandbox.operations.filter(row=>row.operation==='STOR')).toHaveLength(1);
+  });
+},20000);
 
 for (const protocol of ['ftp', 'sftp', 'ftps', 'implicit']) {
   test(protocol + ' T39 Local creation, replacement and parent-folder rights are independent', async () => {
