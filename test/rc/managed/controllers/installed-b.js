@@ -163,6 +163,7 @@ async function run(cell){
  await saveKey(cell);
  const current=changed.replace('18','19');
  await waitFor(()=>remoteDigest(main)===sha256(Buffer.from(current)),'server shortcut after Auto Save');
+ await waitText(cell,'Published · Ctrl+S server');
  await cell.probe({op:'autoSave',mode:'off'});
  record.autoSaveThenExplicit=true;
  await report('B · Verified draft, explicit publication, PHP lint and backup');
@@ -173,6 +174,7 @@ async function run(cell){
  await saveKey(cell);
  const cpEdited=legacy.replace('Первая','Новая');
  await waitFor(()=>remoteDigest(cp)===sha256(encoded(cpEdited,'windows-1251')),'CP1251 editor bytes');
+ await waitText(cell,'Published · Ctrl+S server · windows-1251');
  const firstPiece=await call('remote_read',{path:cp,maxBytes:4,offset:0});
  assert.equal(firstPiece.result.encoding,'windows-1251');
  let content=firstPiece.result.content;
@@ -200,16 +202,30 @@ async function run(cell){
  const results=await call('remote_search',{path:folder,query:'Northern',limit:10});
  assert.equal(results.result.matches.length,1);
  const created=(await read(folder+'/start.txt')).result.revision;
- const failed=await call('delete_files',{paths:[folder+'/start.txt',cp],expectedRevisions:{
-   [folder+'/start.txt']:created,[cp]:firstPiece.result.revision}},true);
+ const batch={requestId:randomUUID(),paths:[folder+'/start.txt',cp],expectedRevisions:{
+   [folder+'/start.txt']:created,[cp]:firstPiece.result.revision}};
+ const failed=await call('delete_files',batch,true);
  assert(failed.terminal&&!failed.ok&&failed.partial&&failed.result.files[0].status==='deleted'&&failed.result.files[1].status==='conflict');
  assert.equal(remoteDigest(cp),sha256(encoded(cpFinal,'windows-1251')));
  record.mixed=failed.result.files.map(f=>f.status);
+ // A second publication now occupies the first name. Repeating the original
+ // request must return the old per-item result without affecting either file.
+ const restored='A new publication';
+ await call('remote_write',{path:batch.paths[0],content:restored,mode:'create'});
+ const repeat=await call('delete_files',batch,true);
+ assert(failed.operationId&&repeat.operationId===failed.operationId&&repeat.terminal&&repeat.partial);
+ assert.deepEqual(repeat.result.files,failed.result.files);
+ assert.equal(remoteDigest(batch.paths[0]),sha256(Buffer.from(restored)));
+ assert.equal(remoteDigest(cp),sha256(encoded(cpFinal,'windows-1251')));
+ record.partialReplay={sameOperation:true,sameItems:true,bothVerified:true};
  await terminal(cell,id);
  await terminal(cell,id);
  assert.equal((await cell.probe({op:'info'})).terminals.length,2);
  const db=(await call('db_list')).databases[0];
- key=await runDBeaver(cell,id,{...client,run:(n,a)=>client.run(n,a,{mayFail:true})},base,key,db);
+ const peer=await guide(cell,await cell.mcp('launcher',true),'text','peer');
+ const observe=agent=>({run:(n,a)=>agent.run(n,a,{mayFail:true})});
+ key=await runDBeaver(cell,id,observe(client),base,key,db,observe(peer));
+ assert.equal(record.tunnel.retainedTerminals,2);
  const answer=await call('db_query',{databaseId:db.databaseId,sql:'SELECT 42'});
  assert.equal(Number(answer.result.rows[0][0]),42);
  record.mysqlWithoutPort=true;

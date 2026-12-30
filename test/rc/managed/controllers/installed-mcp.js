@@ -89,7 +89,8 @@ async function perform(cell) {
     await cell.cdp.click('Start').catch(()=>{});return false;
    },'VS Code MCP registration',12000).catch(()=>0);
    record.startupStatus=(await cell.probe({op:'job',id:job.id})).status;
-   if(record.registered)record.discoveryViaEditor=await cell.probe({op:'invokeDiscovery'});
+   assert.equal(record.registered,36);
+   record.discoveryViaEditor=await cell.probe({op:'invokeDiscovery'});
  }
  const ext=await cell.mcp('launcher',true);
  const second=await cell.mcp('external');
@@ -111,6 +112,7 @@ async function perform(cell) {
  assert(noGrant.every(x=>x.error?.code==='ai_policy_required'&&!x.operationId),'Unknown policy');
  await sleep(500);
  record.firstPrompt=cell.cdp ? await cell.cdp.evaluate("Array.from(document.querySelectorAll('.notification-toast')).filter(t=>t.innerText.includes('Choose AI access to allow project tools')).length") : (await cell.native()).filter(n=>n.type==='ControlType.Text'&&n.name.includes('Choose AI access to allow project tools')).length;
+ assert.equal(record.firstPrompt,1,'Parallel requests must produce a single policy prompt');
  record.noGrant=noGrant.map(resultCode);
  await report(record.noGrant);
  await cell.command('notifications.clearAll');
@@ -149,6 +151,17 @@ async function perform(cell) {
  assert.equal(mismatch.error?.code,'request_mismatch');
  const forbidden=await second.run('ssh_wait',{...target,operationId:slow.operationId});
  assert.equal(forbidden.error?.code,'not_owned');
+ if(cell.editor==='vscode') {
+   const native=async(name,input)=>{
+     const parts=await cell.probe({op:'lmCall',name,input});
+     return JSON.parse(parts[0]);
+   };
+   const live=await native('get_capabilities',base);
+   assert(live.ok&&live.state==='granted'&&live.sessionId===target.sessionId);
+   const otherWait=await native('ssh_wait',{...target,operationId:slow.operationId});
+   assert.equal(otherWait.error?.code,'not_owned');
+   record.nativeIsolation={sharedAccess:true,wait:otherWait.error.code};
+ }
  const finished=await ext.run('ssh_wait',{...target,operationId:slow.operationId});
  assert(finished.ok&&finished.result.exitCode===0);
  const page={...target,operationId:slow.operationId,stream:'stdout'};
@@ -159,6 +172,16 @@ async function perform(cell) {
  record.output={status:finished.status,textOnly:true,pages:2,foreign:forbidden.error.code,mismatch:mismatch.error.code};
  const other=await second.run('ssh_exec',{...target,requestId:randomUUID(),action:'php.version'});
  assert(other.ok);
+ await second.client.close();
+ const restarted=await cell.mcp('external');
+ const renewed=await restarted.run('get_capabilities',base);
+ assert.equal(renewed.sessionId,target.sessionId);
+ const former=await waitFor(async()=>{
+   const reply=await restarted.run('ssh_wait',{...target,operationId:other.operationId});
+   assert(!reply.ok&&!reply.result&&['not_owned','result_expired'].includes(reply.error?.code));
+   return reply.error.code==='result_expired'&&reply;
+ },'closed exchange releases its completed result');
+ record.reconnect={sharedAccess:true,wait:former.error.code};
  await cell.command('sftpSyncAI.revokeAiAccess');
  const previous=await ext.run('ssh_output',page);
  assert.equal(previous.error?.code,'session_revoked');

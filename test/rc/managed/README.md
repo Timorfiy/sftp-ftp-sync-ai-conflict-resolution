@@ -74,7 +74,7 @@ Check each exit code, the corresponding file in `evidence` or `filelab`, the ins
 | `node installed-boundaries.js rc vscode` | Watcher deletion versus recreation, nested services, ignore-file ownership, name changes and a missing last profile. |
 | `node installed-local-selection.js rc vscode` | Start typing in a real local document while the approved pre-upload hook waits. Inspect unsaved text, disk, server and the next multi-selection. |
 | `node installed-list.js rc vscode` | Browse back to a second Local service with the same root. Check all three List commands and an explicit project upload. Repeat with the last argument `root` for cancellation on an unnamed relative root and a personal file choice after AI revocation. |
-| `node installed-mcp.js rc vscode` | Registration, context, two clients, deduplication, verification, command output and revocation. |
+| `node installed-mcp.js rc vscode` | Registration, two external clients, result ownership after a client restart, deduplication, output and revocation. VS Code also invokes the built-in provider against an external client's operation. |
 | `node installed-ssh.js rc vscode full` | Real SSH, terminal selection, file transfer, diagnostics. Repeat with `noSftp`. |
 | `node installed-route.js rc vscode` | Two loopback SSH test servers. Change each host key separately, restore it, then edit the alias configuration while connected. Verify server counters and old access. |
 | `node installed-remote.js rc vscode` | First remote connection, manual login, owner actions, managed file access and publication. |
@@ -90,7 +90,7 @@ Repeat the above candidate commands with `cursor` except when a row explicitly i
 | Command | Coverage |
 |---|---|
 | `node installed-a.js rc vscode` | A, actual upgrade, Local, conflict, verification, SSH, SQL and withdrawal. |
-| `node installed-b.js rc vscode` | B, empty workspace, withheld access, remote publication, consent, two terminals, tunnel, revocation and draft recovery. |
+| `node installed-b.js rc vscode` | B, empty workspace, withheld access, remote publication, replay of a partial batch, consent, two terminals and a tunnel during revocation for two clients, draft recovery. |
 | `node installed-terminal-paths.js rc vscode` | Local and Remote Explorer folders, palette, independent terminals, actual shell directories, owner warnings and unavailable folders on OpenSSH. |
 | `node installed-cli.js rc vscode noForward` | Blocked adapter, separate explicit SSH invocation with the server fixture's restricted CLI login and a personal interactive terminal query. |
 | `node installed-manual.js rc vscode` and `node installed-manual-media.js rc vscode corpus1` | B, file dialogs, drag-and-drop payload, backup, downloads, encodings and interrupted download. |
@@ -98,7 +98,7 @@ Repeat the above candidate commands with `cursor` except when a row explicitly i
 | `node installed-duration.js rc vscode cycles` | 50 real open and close cycles. |
 | `node installed-duration.js rc vscode day` | C, 8 hours and 90 seconds of real operation, two sites, two clients, terminals, database, tunnel, profile switch and revocation. `pilot` and `cycle-pilot` exercise the controller only. |
 | `node installed-lifecycle-crash.js rc` | Stops only the owned VS Code process after an FTP write and before the reply. Checks restart, SecretStorage and reconciliation. |
-| `node installed-history.js rc vscode` and `node installed-history.js rc cursor` | 101 completed groups plus an outstanding conflict and two lost SDK responses, restart, cleanup and a second restart. |
+| `node installed-history.js rc vscode` and `node installed-history.js rc cursor` | 101 completed groups plus a conflict and two lost SDK responses. Each extension command creates one empty temporary directory outside the site in the disposable SSH container. Verify the counts before exit, after restart and after history cleanup and restart. |
 | `node installed-tour.js rc vscode` | Editor screenshots, comparison, draft, verified publish and stopping a live operation in history. |
 | `node installed-switch-dialog.js rc` and `node installed-switch-windows.js rc` | Three choices during a busy switch, two isolated windows and independent work. |
 | `node installed-roots-suite.js rc` | Both editors with trust on, off, denied, changed hooks, root reordering and Extension Host restart. |

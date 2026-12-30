@@ -241,7 +241,9 @@ async function run(cell){
  const listA=()=>journal(cell,aid),listB=()=>journal(cell,bid);
  const single=async key=>{
    const requestId=randomUUID();
-   const out=await sdk.run('ssh_exec',{...key,requestId,command,reason:comment});
+   const first=await sdk.run('ssh_exec',{...key,requestId,command,reason:comment});
+   const out=first.terminal?first:await sdk.run('ssh_wait',{...key,operationId:first.operationId,timeoutSeconds:10});
+   assert(out.terminal&&out.operationId===first.operationId);
    assert(out.ok&&out.result.exitCode===0&&out.result.stdoutBytes===output.length);
    return {requestId,operationId:out.operationId};
  };
@@ -294,14 +296,16 @@ async function run(cell){
  await auditStorage(cell,markers,'conflict',104);
  await report('conflict snapshots and extension-private files checked');
 
- // Real SDK deadlines drop both responses. The extension's own deadlines
- // are longer than the running commands, which are still sending at shutdown.
+ // The extension runs each command once on this disposable SSH fixture.
+ // Create an empty, uniquely named directory outside the site before sleeping.
+ // A duplicate invocation would produce a second directory for the same ID.
  const sdkLimit=2500;
  const startSlow=()=>{
    const requestId=randomUUID();
    const call={requestId,settled:false};
    const started=performance.now();
-   call.response=sdk.run('ssh_exec',{...current,requestId,command:'sleep 15; '+command,reason:comment,timeoutSeconds:20},
+   const effect='mktemp -d /tmp/history-'+requestId+'-XXXXXXXX >/dev/null && sleep 15 && '+command;
+   call.response=sdk.run('ssh_exec',{...current,requestId,command:effect,reason:comment,timeoutSeconds:20},
      {mayFail:true,client:{timeout:sdkLimit}}).then(
         ()=>({received:true,clientTimeout:false}),
         error=>({received:false,clientTimeout:error.code===ErrorCode.RequestTimeout})
@@ -309,6 +313,12 @@ async function run(cell){
    return call;
  };
  const slow=[startSlow(),startSlow()];
+ const checkEffects=phase=>{
+   const folders=lab.docker('exec',lab.read().id+'-ssh','find','/tmp','-maxdepth','1','-type','d','-name','history-*').split('\n');
+   const counts=slow.map(op=>folders.filter(f=>f.startsWith('/tmp/history-'+op.requestId+'-')).length);
+   assert.deepEqual(counts,[1,1],'Expected one independent server effect per request');
+   (record.observedEffects??={})[phase]=counts;
+ };
  const sending=entries=>entries.filter(row=>slow.some(s=>s.requestId===row.requestId)&&
     row.status==='pending'&&!row.ended&&row.items?.some(i=>i.state==='sending'));
  const pending=await waitFor(async()=>{
@@ -320,6 +330,7 @@ async function run(cell){
  const replies=await Promise.all(slow.map(s=>s.response));
  record.firstResponses={clientTimeoutMs:sdkLimit,serverWaitMs:20000,delayMs:15000,sendingBeforeTimeout:2,replies};
  assert(replies.every(r=>r.clientTimeout&&!r.received),'A command replied before the intended crash');
+ checkEffects('beforeExit');
  const beforeCrash=await listA(),stillPending=sending(beforeCrash);
  assert.equal(beforeCrash.length,103);
  assert.equal(stillPending.length,2);
@@ -351,6 +362,7 @@ async function run(cell){
    return result;
  };
  record.restarted=await restart();
+ checkEffects('afterRestart');
  const after=await listA(),other=await listB();
  assert.equal(after.length,103);
  const restoredA=summary(after,retained),restoredB=summary(other,neighbour,true);
@@ -394,6 +406,7 @@ async function run(cell){
  await uiCount(cell,bid,3,'neighbourAfterCleanup');
  for(const [index,row] of recovered.entries())await inspectUi(cell,aid,row,'after-cleanup-'+index);
  assert.equal(record.lookups.length,4);
+ checkEffects('afterCleanup');
  record.complete=true;
  record.completed=new Date().toISOString();
  await report('Both request pairs located before and after cleanup and restart');

@@ -96,7 +96,7 @@ async function deniedPort(port) {
   conn.once('error',e=>done(e.code==='ECONNREFUSED'));
  });
 }
-async function runDBeaver(cell,id,client,base,key,db){
+async function runDBeaver(cell,id,client,base,key,db,peer){
  const port=await startTunnel(cell,id);
  record.tunnel={port:port>1024,loopback:true};
  await report('Personal forwarding active');
@@ -104,11 +104,16 @@ async function runDBeaver(cell,id,client,base,key,db){
  try {
    record.dbeaver=c.history;
    await report('External MySQL client verified');
-   const sql=()=>client.run('db_query',{...key,databaseId:db.databaseId,requestId:randomUUID(),sql:'SELECT 6 * 7'});
-   assert.equal(Number((await sql()).result.rows[0][0]),42);
+   const clients=[client,peer];
+   const sql=agent=>agent.run('db_query',{...key,databaseId:db.databaseId,requestId:randomUUID(),sql:'SELECT 6 * 7'});
+   const terminals=(await cell.probe({op:'counts'})).terminals;
+   for(const agent of clients)assert.equal(Number((await sql(agent)).result.rows[0][0]),42);
    await cell.command('sftpSyncAI.revokeAiAccess',[id]);
-   assert.equal((await sql()).error?.code,'session_revoked');
+   for(const agent of clients)assert.equal((await sql(agent)).error?.code,'session_revoked');
    assert.equal(await c.select(),42);
+   assert.equal((await cell.probe({op:'counts'})).terminals,terminals);
+   record.tunnel.revokedClients=clients.length;
+   record.tunnel.retainedTerminals=terminals;
    record.tunnel.afterRevoke=true;
    await c.beginSleep();
    assert(/^\d+$/.test(String(c.connectionId)));
@@ -206,7 +211,7 @@ async function run(cell){
  assert.equal(Number(select.result.rows[0][0]),42);
  record.sshDenied=true;
  await report('Database only, without listener or PTY');
- if(cell.cdp)key=await runDBeaver(cell,id,client,base,key,db);
+ if(cell.cdp)key=await runDBeaver(cell,id,client,base,key,db,second);
  await checkDatabase(client,second,key,db);
  await changeDbPolicy(cell,id);
  assert.equal((await client.run('db_query',{...key,databaseId:db.databaseId,requestId:randomUUID(),sql:'SELECT 7'})).error?.code,'db_disabled');

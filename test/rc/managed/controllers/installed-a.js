@@ -90,6 +90,30 @@ const digest=text=>sha256(Buffer.from(text));
 async function compareServer(name,wanted){
  assert.equal(remoteDigest(name,'local'),digest(wanted));
 }
+
+// Use a disposable component layout and the lab's PHP CLI. No CMS or
+// customer code is required. Only the extension publishes the two files.
+async function checkComponent(cell,client,key,slug) {
+ const folder='local/components/demo/'+slug;
+ await fs.mkdir(path.join(cell.workspace,folder),{recursive:true});
+ for(const [name,source] of [['data.php','<?php return 42;\n'],
+   ['component.php',"<?php echo 'Total ', (require __DIR__.'/data.php');\n"]]){
+   const file=folder+'/'+name;
+   await fs.writeFile(path.join(cell.workspace,file),source);
+   const uploaded=await client.run('upload_files',{...key,paths:[file]});
+   assert(uploaded.terminal&&uploaded.uploaded===1);
+   await compareServer(file,source);
+   const lint=await client.run('ssh_exec',{...key,action:'php.lint',
+     parameters:{path:file,uploadOperationId:uploaded.operationId},timeoutSeconds:10});
+   assert(lint.result.syntaxValid&&lint.result.exitCode===0);
+ }
+ const run=await client.run('ssh_exec',{...key,command:'php '+folder+'/component.php',timeoutSeconds:10});
+ assert(run.result.exitCode===0&&run.result.stderrBytes===0);
+ const response=await client.run('ssh_output',{...key,operationId:run.operationId,stream:'stdout',offset:0,maxBytes:128});
+ assert.equal(response.result.content,'Total 42');
+ record.component={uploadedInOrder:2,verifiedBytes:2,verifiedSyntax:2,outputMatches:true,engine:'PHP CLI'};
+}
+
 async function resolve(cell,ctx,name,oldText,localText,remoteText,merged,branch){
  const {client,second,key,remote}=ctx;
  const file=path.join(cell.workspace,name);
@@ -207,6 +231,7 @@ async function run(cell) {
   assert.equal(diagnostics.result.directory,lab.paths('local').root);
   const out=await client.run('ssh_output',{...key,operationId:diagnostics.operationId,stream:'stdout',offset:0,maxBytes:1024});
   assert.equal(out.result.content.trim(),lab.paths('local').root);
+  await checkComponent(cell,client,key,slug);
   const db=(await client.run('db_list',key)).databases[0];
   await checkDatabase(client,{...second,run:(tool,args)=>second.run(tool,args,{mayFail:true})},key,db);
   await changeDbPolicy(cell,id);

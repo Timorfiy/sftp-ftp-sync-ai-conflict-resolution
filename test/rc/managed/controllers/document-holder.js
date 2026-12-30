@@ -1,7 +1,7 @@
 'use strict';
-const {record,cellSetup,waitFor,sleep,write,lab,screenshot,text,sha256,Installed,editor,dir,session,evidence}=require('./stage-run');
+const {record,cellSetup,waitFor,sleep,write,lab,screenshot,text,sha256,Installed,editor,dir,session,evidence,start,choose,ui}=require('./stage-run');
 const {policy,sshPolicy,keyFor,login}=require('./installed-mcp');
-const {setRemote,remoteLogin,setting,remoteDigest,encoded}=require('./installed-remote');
+const {setRemote,remoteLogin,setting,remoteDigest,encoded,input}=require('./installed-remote');
 const {addDatabase}=require('./installed-db');
 const {seedFiles,grant}=require('./installed-b');
 
@@ -203,9 +203,22 @@ async function instructions(action) {
    const status=await check();
    assert(status.original&&status.local&&record.readOnly&&!record.edit);
    assert(record.calls.some(e=>!e.ok&&['remote_patch','remote_write'].includes(e.tool)),'No initial refusal');
-   await policy(cell,'Manual','Read and Edit',base.connectionId,true);
+   const job=await start(cell,'manageAiPermissions',base.connectionId);
+   await choose(cell,'Manual');
+   await choose(cell,'Choose Actions');
+   await choose(cell,'read');
+   await choose(cell,'write');
+   await cell.cdp.key('Enter','Enter',13);
+   await input(cell,'Allowed folders separated',record.testScope);
+   await choose(cell,'Allow Changes in Selected Folders');
+   await ui(cell,'Allow File Changes');
+   await ui(cell,'Apply Access');
+   await cell.done(job);
    const rights=await sdk.run('get_capabilities',base);
-   assert(rights.files[0].actions.includes('write'));
+   assert.equal(rights.files.length,1);
+   assert.equal(rights.files[0].path,record.testScope);
+   assert.deepEqual([...rights.files[0].actions].sort(),['metadata','read','write']);
+   record.folderOnly=true;
    record.edit=true;
    return {manual:true,write:true};
  }

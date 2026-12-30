@@ -15,7 +15,7 @@ function verify(file) {
   const noHits=entries=>Object.keys(entries||{}).length===0;
   const evidence={
     completed:d.ok&&!d.error&&!d.cleanupError,
-    archiveMatches:all.every(r=>r?.sha256===sha&&r.entries===d.install.entries&&r.entries>0),
+    archiveMatches:all.every(r=>r?.sha256===sha&&r.entries===d.install.entries&&r.entries>0&&r.editor===d.editor),
     environment:all.every(r=>r?.trust&&r.trustEnabled&&r.history&&r.isolated&&r.storageIsolated&&
       r.hotExit==='onExitAndWindowClose'&&r.restore==='all'&&r.capture.active===9),
     firstProbeEarly:d.hosts[0]?.beforeActivation===true,
@@ -63,8 +63,9 @@ function verify(file) {
 
 if(require.main===module){
   const files=process.argv.slice(2);
-  assert(files.length>0);
+  assert.equal(files.length,2,'Provide the VS Code and Cursor receipts for the same archive');
   const rows=files.map(verify);
+  assert.deepEqual(rows.map(row=>row.editor).sort(),['cursor','vscode']);
   console.log(JSON.stringify(rows));
   if(rows.some(row=>row.failed.length)||new Set(rows.map(row=>row.sha)).size!==1)process.exitCode=1;
 }
