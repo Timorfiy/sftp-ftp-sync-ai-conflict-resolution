@@ -35,6 +35,7 @@ export interface Entry extends TraceTarget {
   reviewed?: boolean;
   exitCode?: number;
   affectedRows?: number;
+  cancelledItems?: number;
   warning?: string;
   error?: string;
   phase?: 'awaitingApproval' | 'running' | 'cancelRequested';
@@ -204,7 +205,8 @@ export class Trace {
       const { items } = this.entry;
       for (const item of items) if (item.state === 'sending') item.state = 'unknown';
       this.entry.status = items.some(item => item.state === 'unknown') ? 'unknown'
-        : outcome === 'failed' && items.length > 1 && items.some(item => item.state === 'confirmed') ? 'partial' : outcome;
+        : (outcome === 'failed' || outcome === 'cancelled') && items.length > 1 &&
+          items.some(item => item.state === 'confirmed') ? 'partial' : outcome;
       this.entry.ended = Date.now();
       delete this.entry.phase;
       try { await this.journal.save(this.entry); }

@@ -186,6 +186,10 @@ export class McpHost {
         const data = rejected(new OperationError('connection_required','Set up a Local file connection first.', 'blocked'));
         return {data:{...data,files:(input.paths || input.files).map(()=>({status:'blocked'}))}};
       }
+      if (!candidates.length) {
+        throw new OperationError('connection_required','This folder has no configured connection.','blocked',
+          {connections:[]},'Use SFTP: Set Up Project Access, choose New Local Connection or New Remote Connection, then refresh conflicts_workspaces.');
+      }
       throw new OperationError('connection_required','Choose the connection ID from conflicts_workspaces.', 'blocked',
         {connections:candidates.map(summary)});
     }
@@ -230,7 +234,7 @@ export class McpHost {
       return blocked('unknown_tool','Review tools/list.');
     };
     if (continuation.has(name) || changes.has(name)) {
-      return this.operations.dispatch(p,exchange,name,input,action);
+      return this.operations.dispatch(p,exchange,name,input,action,plan ? 'localPlan' : 'immediate');
     }
     const query = new Job(p,name,exchange,this.operations,input,true);
     try {

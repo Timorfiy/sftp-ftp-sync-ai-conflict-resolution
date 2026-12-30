@@ -55,6 +55,7 @@ export async function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(documents);
     bindRemoteBackupDocuments(documents);
     const host = new McpHost(registry,{remote:new RemoteMcp(documents),database});
+    controls.operations = host.operations;
     context.subscriptions.push(host);
     try { await registerMcp(context, host.invoke); }
     catch {

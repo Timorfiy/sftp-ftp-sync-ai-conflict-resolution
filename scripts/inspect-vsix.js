@@ -6,7 +6,7 @@ const guides = require('../resources/mcp/guides.json');
 const metadata = ['[Content_Types].xml', 'extension.vsixmanifest'];
 const files = [
   'package.json', 'readme.md', 'changelog.md', 'FAQ.md', 'LICENSE.txt',
-  'dist/extension.js', 'dist/mcp-server.js',
+  'dist/extension.js', 'dist/mcp-server.js', 'dist/extension.js.LICENSE.txt', 'dist/NOTICES.txt',
   'schema/config.schema.json', 'schema/simple-config.schema.json', 'schema/definitions.json',
   'schema/sftp.schema.json', 'schema/ftp.schema.json',
   'resources/mcp/launch.cjs', 'resources/mcp/conflict-resolution-instructions.md', 'resources/mcp/guides.json',

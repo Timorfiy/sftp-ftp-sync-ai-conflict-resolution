@@ -140,7 +140,12 @@ export async function authenticate(
       if (error) reject(error);
       else resolve(timeout - remaining);
     }
-    function ready() { finish(); }
+    function ready() {
+      // SFTP consists of many small request/response frames. Avoid waiting
+      // for a delayed ACK on the TCP leg. A jump stream is not a TCP socket.
+      if (!option.sock) client.setNoDelay?.(true);
+      finish();
+    }
     function cancel() { finish(disconnected()); }
     function failed(error: any) {
       // Server messages can contain arbitrary banner text. Expose a stable reason.

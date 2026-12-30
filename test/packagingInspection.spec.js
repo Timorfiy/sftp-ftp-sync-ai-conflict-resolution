@@ -83,6 +83,15 @@ describe('VSIX actionable packaging inspection', () => {
     await expect(inspected).rejects.toThrow('universal');
   });
 
+  test('includes the locked MySQL and SSH runtime license notices',()=>{
+    const text=require('../scripts/runtime-notices').notices();
+    const deps=require('../package.json').dependencies;
+    expect(text).toContain('mysql2 '+deps.mysql2+' (MIT)');
+    expect(text).toContain('Andrey Sidorov');
+    expect(text).toContain('ssh2 '+require('ssh2/package.json').version);
+    expect(text).not.toContain('jest '+require('jest/package.json').version);
+  });
+
   test('missing VSIX produces an actionable packaging failure', async () => {
     await expect(inspectVsix(path.join(os.tmpdir(), 'missing-r8.vsix'))).rejects.toThrow(
       /VSIX not found/

@@ -115,6 +115,7 @@ export class Project implements ServiceAccess {
     active?.abort();
   }
   get sessionId() { return this.accessId; }
+  get pendingCount() { return this.pending.size; }
   get busy() { return this.pending.size + this.resources.size + this.terminals.size; }
   get filesConnected() { return !!this.transports.get(this.targetId)?.live; }
   get sshConnected() { return !!this.sshTransport?.live; }
@@ -422,6 +423,7 @@ export class Project implements ServiceAccess {
     this.changed();
   }
   async revoke() {
+    this.cancelSwitch();
     this.policy.revoked = true;
     this.newAccess();
     this.changed('revoked');

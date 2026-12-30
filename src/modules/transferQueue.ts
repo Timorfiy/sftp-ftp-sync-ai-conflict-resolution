@@ -37,6 +37,7 @@ function detail(entry: Entry) {
     entry.ended ? (entry.ended-entry.time)+' ms' : undefined,
     entry.exitCode !== undefined ? 'Exit ' + entry.exitCode : undefined,
     entry.affectedRows !== undefined ? entry.affectedRows+(entry.affectedRows===1?' row affected':' rows affected') : undefined,
+    entry.cancelledItems ? entry.cancelledItems+' cancelled' : undefined,
     entry.warning,entry.error,entry.reviewed?'Reviewed':undefined].filter(Boolean).join(' · ');
 }
 

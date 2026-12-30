@@ -1338,7 +1338,7 @@
     ]
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
+    "vscode:prepublish": "npm run compile && node scripts/runtime-notices.js",
     "compile": "webpack --mode production",
     "dev": "webpack --mode development --watch",
     "test": "npm run compile && jest",

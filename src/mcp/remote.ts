@@ -61,8 +61,14 @@ function failure(error: any) {
 
 function requirePath(p:Project, name:string, actions:FileAction[], allowRoot = false) {
   if (!validRelative(name,allowRoot)) throw new OperationError('invalid_path','Use a literal path relative to the selected SFTP root.', 'blocked');
-  if (protectedPath(name,true) || containsSecret(name) || !fileRight(p.policy,name,...actions)) {
+  if (protectedPath(name,true) || containsSecret(name)) {
     throw new OperationError('file_access_denied',reasons.file_access_denied,'denied');
+  }
+  const missing = actions.filter(action=>!fileRight(p.policy,name,action));
+  if (missing.length) {
+    throw new OperationError('file_access_denied','Required file actions missing from this scope: '+missing.join(', ')+
+      '. The same permissions apply to a preview.','denied',undefined,
+      'SFTP: Manage AI Permissions. After a change refresh get_capabilities and read the file again.');
   }
 }
 function kind(tool:string) {

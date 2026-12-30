@@ -106,6 +106,10 @@ export class MysqlAdapter {
   private readonly slots = new Map<AbortController,Project>();
   private disposed = false;
 
+  activeTransactions(p:Project) {
+    return [...this.transactions.values()].filter(tx=>tx.project===p).length;
+  }
+
   dispose() {
     this.disposed = true;
     for (const slot of this.slots.keys()) slot.abort();

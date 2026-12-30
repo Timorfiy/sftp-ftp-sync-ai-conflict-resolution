@@ -173,7 +173,8 @@ async function commit(
   });
   const failed = rows.some(row=>row.status === 'failed');
   const sent = trace.entry.items.some(item=>item.state === 'confirmed');
-  const cancelled = rows.some(row=>row.status === 'cancelled');
+  const cancelled = rows.filter(row=>row.status==='cancelled').length;
+  if (cancelled) trace.entry.cancelledItems = cancelled;
   await trace.finish(stopped ? 'unknown' : cancelled ? 'cancelled' :
     failed ? sent ? 'partial' : 'failed' : 'completed');
   return trace.entry.warning;

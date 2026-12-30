@@ -168,7 +168,19 @@ test('T23 progress cancellation preserves confirmed items',async()=>{
   onWrite=async name=>{if(name==='b')ui.cancel();};
   await f.transfers.upload(p,'.',files);
   expect(writes).toEqual(['a']);
-  expect(f.journal.entries()[0].status).toBe('cancelled');
+  expect(f.journal.entries()[0]).toMatchObject({status:'partial',cancelledItems:2,
+    items:[{state:'confirmed'},{state:'not_sent'},{state:'not_sent'}]});
+  expect(ui.success[0]).toContain('2 cancelled');
+});
+
+test('T23 cancellation before the first send has no confirmed prefix',async()=>{
+  const files=await Promise.all(['a','b'].map(name=>f.write(name,name)));
+  ui.decisions.push('Upload Files');
+  onWrite=async ()=>ui.cancel();
+  await f.transfers.upload(p,'.',files);
+  expect(writes).toEqual([]);
+  expect(f.journal.entries()[0]).toMatchObject({status:'cancelled',cancelledItems:2,
+    items:[{state:'not_sent'},{state:'not_sent'}]});
   expect(ui.success[0]).toContain('2 cancelled');
 });
 

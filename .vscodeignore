@@ -1,6 +1,8 @@
 **
 !dist/extension.js
 !dist/mcp-server.js
+!dist/extension.js.LICENSE.txt
+!dist/NOTICES.txt
 !package.json
 !README.md
 !CHANGELOG.md

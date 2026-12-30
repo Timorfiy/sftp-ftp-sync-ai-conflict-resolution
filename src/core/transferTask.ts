@@ -67,6 +67,7 @@ export interface TransferOption {
   expectedRemoteSha256?: string;
   expectedLocalSha256?: string;
   createOnly?: boolean;
+  ensureUploadParent?: () => Promise<void>;
   restore?: { localPath: string; backupId?: string; sha256: string };
   atime: number;
   mtime: number;
@@ -356,6 +357,12 @@ export default class TransferTask implements Task {
       if (config?.assertCurrent) {
         const previous = await inspectPath(fs, target, FileType.File, check);
         existing = !!previous;
+        if (!existing && option.ensureUploadParent) {
+          await option.ensureUploadParent();
+          if (await inspectPath(fs,target,FileType.File,check)) {
+            throw codeError('target_exists','The destination appeared while preparing the upload folder.');
+          }
+        }
         if (uploadMode && uploadMode !== (existing ? 'replace' : 'create')) {
           throw codeError('file_access_denied','The destination changed after file permissions were checked.');
         }

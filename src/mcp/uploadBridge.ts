@@ -156,11 +156,12 @@ export async function runLocal(plan:Plan, job:Job, runner:UploadRunner=runMcpUpl
         continue;
       }
       if (!traces.has(p)) {
-        traces.set(p,new Trace(p.journal,p.traceTarget(),'AI',job.tool,target.guard,{operationId:job.operationId}));
+        traces.set(p,new Trace(p.journal,p.traceTarget(),'AI',job.tool,target.guard,{operationId:job.operationId,requestId:job.requestId}));
       }
       if (!perTarget.has(p)) perTarget.set(p,[]);
       perTarget.get(p)!.push(i);
     }
+    if (!job.dryRun && !perTarget.has(project)) await job.trace.start();
     if (!job.dryRun) for (const [p,indexes] of perTarget) {
       const base = p.config.remotePath;
       await traces.get(p)!.plan(indexes.map(i=>({

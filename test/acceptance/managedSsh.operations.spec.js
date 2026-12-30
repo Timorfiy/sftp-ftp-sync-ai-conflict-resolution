@@ -122,6 +122,18 @@ suite('Managed SSH receipt and output ownership against OpenSSH',()=>{
     expect(askApproval).toHaveBeenCalledTimes(1);
   });
 
+  test('T28 an owner in Activity can stop just the selected live operation',async()=>{
+    const initial=await execute({requestId:randomUUID(),command:'sleep 4',timeoutSeconds:1});
+    const {operationId}=initial.data;
+    expect(initial.data.terminal).toBe(false);
+    expect(operations.cancelFromEditor({...project},operationId)).toBe(false);
+    expect(operations.cancelFromEditor(project,operationId)).toBe(true);
+    const ended=await rpc('ssh_wait',{operationId,timeoutSeconds:3});
+    expect(ended.data).toMatchObject({terminal:true,status:'unknown'});
+    expect(operations.cancelFromEditor(project,operationId)).toBe(false);
+    expect((await execute({requestId:randomUUID(),command:'printf ready'})).data.ok).toBe(true);
+  },10000);
+
   test('T28 cancellation of a sent command stays uncertain, no automatic retry',async()=>{
     const input={requestId:randomUUID(),command:'sleep 3',timeoutSeconds:1};
     const exec=jest.spyOn(client,'exec');

@@ -73,6 +73,7 @@ type ExternalTransferOption<T extends InternalTransferOption> = Pick<
     | 'fallbackMode'
     | 'sourceSize'
     | 'backupPriority'
+    | 'ensureUploadParent'
     | 'onTransferSuccess'
     | 'onTransferError'
   >
@@ -384,8 +385,16 @@ async function transferWithType(
     case FileType.File:
     case FileType.SymbolicLink:
       if (config.ensureDirExist) {
-        const { targetFs, targetFsPath } = config;
-        await ensureTargetDirectory(config, targetFs.pathResolver.dirname(targetFsPath));
+        const { targetFs, targetFsPath, transferOption } = config;
+        const parent = targetFs.pathResolver.dirname(targetFsPath);
+        const prepareParent = () => ensureTargetDirectory(config,parent);
+        // A managed direct upload already checks each ancestor just before
+        // opening the file. Only a missing destination may need mkdir.
+        if (fileType===FileType.File && config.transferDirection===TransferDirection.LOCAL_TO_REMOTE &&
+            transferOption.serviceConfig?.assertCurrent && !transferOption.serviceConfig.conflictCheck &&
+            !transferOption.dirPerm && !transferOption.useTempFile && !transferOption.backup?.enabled) {
+          config.transferOption = {...transferOption,ensureUploadParent:prepareParent};
+        } else await prepareParent();
         // If dirPerm is configured, we chmod the remote directory after creation.
         if(config.transferOption.dirPerm) {
           logger.info("Running chmod on remote directory with perm: ", config.transferOption.dirPerm)

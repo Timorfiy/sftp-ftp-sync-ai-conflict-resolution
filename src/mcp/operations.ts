@@ -204,13 +204,15 @@ export class Job implements OperationContext {
   setProgress(get:()=>ToolData) { this.progress = get; }
   conflict() { this.firstConflict = true; this.wake(); }
 
-  async run(action: Action) {
+  async run(action: Action, admission: 'immediate' | 'localPlan') {
     const p = this.project;
     const scope = {service:p.service, ai:true, owner:this.owner, implicitLocal:this.implicitLocal, signal:this.signal, check:this.check,
       approveLocal:p.approveLocal.bind(p)};
     const execute = async () => {
       this.check();
-      if (!this.dryRun) await this.trace.start();
+      // Local file batches persist the complete authorized plan in runLocal,
+      // before any hook or host I/O. Avoid flushing an empty record first.
+      if (!this.dryRun && admission==='immediate') await this.trace.start();
       this.status = 'running';
       const data = await action(this);
       if (this.legacy) return {...data,operationId:this.operationId, ...(this.requestId ? {requestId:this.requestId} : {})};
@@ -231,8 +233,18 @@ export class Job implements OperationContext {
     if (Number.isSafeInteger(result.exitCode)) this.trace.entry.exitCode = result.exitCode;
     if (Number.isSafeInteger(result.affectedRows)) this.trace.entry.affectedRows = result.affectedRows;
     const failed = !value.ok || value.failed || (value.uploaded !== undefined && value.uploaded !== value.total);
-    const state = value.status === 'unknown' || value.unknown ? 'unknown' : value.status === 'denied' ? 'denied'
-      : value.status === 'cancelled' ? 'cancelled' : failed ? 'failed' : 'completed';
+    // Cancellation before dispatch can surface as a session error at a
+    // checkpoint. Preserve every confirmed or uncertain effect separately.
+    const cancellations = Array.isArray(result.files) ? result.files.filter((file:ToolData)=>file.status==='cancelled').length : 0;
+    if (cancellations) this.trace.entry.cancelledItems = cancellations;
+    const cancelledBatch = this.legacy && Array.isArray(value.files) &&
+      value.files.some((file:ToolData)=>file.status==='cancelled') &&
+      value.files.every((file:ToolData)=>['cancelled','uploaded','deleted','moved','renamed'].includes(file.status));
+    const stoppedBeforeSend = this.signal.aborted && failed && !this.sent &&
+      this.trace.entry.items.every(item=>['not_sent','skipped','conflict','refused'].includes(item.state));
+    const state = value.status === 'unknown' || value.unknown ? 'unknown'
+      : stoppedBeforeSend || cancelledBatch || value.status === 'cancelled' ? 'cancelled'
+        : value.status === 'denied' ? 'denied' : failed ? 'failed' : 'completed';
     if (!this.dryRun) await this.trace.finish(state);
     if (this.trace.entry.warning) value.warnings = [this.trace.entry.warning];
     this.progress = undefined;
@@ -336,6 +348,13 @@ export class Operations {
     for (const job of this.jobs.values()) job.expire();
     this.receipts.clear();
   }
+  /** Called after an owner decision in Activity. Never exposed as an MCP method. */
+  cancelFromEditor(project:Project,id:string): boolean {
+    const job = this.jobs.get(id);
+    if (!job || job.finished || job.project!==project || job.session!==project.sessionId) return false;
+    job.cancel();
+    return true;
+  }
   ownerProject(exchange: Exchange, id: string, local: Project[]) {
     const job = this.jobs.get(id);
     if (job?.owner === exchange.owner && local.includes(job.project)) return job.project;
@@ -367,7 +386,8 @@ export class Operations {
     return Promise.resolve(hash);
   }
 
-  async dispatch(p: Project, exchange: Exchange, name: string, input: ToolData, action: Action): Promise<Result> {
+  async dispatch(p: Project, exchange: Exchange, name: string, input: ToolData, action: Action,
+    admission: 'immediate' | 'localPlan' = 'immediate'): Promise<Result> {
     this.sweep();
     const group = groupFor(name);
     if (['files_wait','uploads_wait','files_cancel','ssh_wait','ssh_cancel','ssh_output','db_wait','db_cancel'].includes(name)) {
@@ -400,7 +420,7 @@ export class Operations {
     this.jobs.set(job.operationId,job);
     if (input.requestId) this.receipts.set(input.requestId,{owner:job.owner,signature,session:job.session,operationId:job.operationId,lifetime:p.aiSignal});
     // Register the receipt synchronously, before any approval, I/O or queue wait.
-    void p.track(job.run(action)).catch(()=>job.expire());
+    void p.track(job.run(action,admission)).catch(()=>job.expire());
     return {data:await job.wait(input.timeoutSeconds,true),check:job.checkAccess};
   }
 }

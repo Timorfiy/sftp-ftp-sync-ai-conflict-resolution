@@ -869,8 +869,17 @@ for (const protocol of ['ftp', 'sftp']) {
       await fs.promises.writeFile(local, 'local only');
       expect(await call('delete_files', { paths: [binaries[0]], dryRun: true })).toMatchObject({ ready: 1, files: [{ backupRequired: true }] });
       expect(fs.existsSync(dir)).toBe(false);
-      expect(await call('delete_files', { paths: binaries, timeoutSeconds: 55 })).toMatchObject({
-        deleted: 5, files: binaries.map(() => ({ backupCreated: true })),
+      let result = await call('delete_files', { paths: binaries, timeoutSeconds: 45 });
+      const accepted = result.operationId;
+      // A slow 32 MiB backup may exceed a single wait. Follow the receipt
+      // with the same client. Do not run the deletion again.
+      for (let i=0;!result.terminal && i<3;i++) {
+        expect(accepted).toBeTruthy();
+        expect(result.operationId).toBe(accepted);
+        result=await call('files_wait',{operationId:accepted,timeoutSeconds:30});
+      }
+      expect(result).toMatchObject({
+        operationId:accepted, terminal:true, deleted: 5, files: binaries.map(() => ({ backupCreated: true })),
       });
       const copies = (await fs.promises.readdir(dir,{recursive:true})).filter(file=>file.endsWith('.bak'));
       expect(copies).toHaveLength(binaries.length);
@@ -894,7 +903,7 @@ for (const protocol of ['ftp', 'sftp']) {
       expect(await call('delete_files', { paths: ['denied.txt'] })).toMatchObject({ files: [{ status: 'blocked' }] });
       expect(await sandbox.exists('/site/.vscode')).toBe(false);
     });
-  }, 90000);
+  }, 160000);
 }
 
 for (const protocol of ['ftp', 'sftp']) {

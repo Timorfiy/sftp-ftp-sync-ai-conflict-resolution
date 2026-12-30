@@ -9,6 +9,7 @@ import { remoteBackupsProvider } from '../modules/remoteBackups';
 import { testSsh } from '../ssh/diagnostics';
 import { manageSshActions } from '../ssh/commands';
 import type { Tunnels } from '../ssh/tunnels';
+import type { Operations } from '../mcp/operations';
 import type { MysqlAdapter } from '../mysql/adapter';
 import { DatabaseControls } from '../mysql/controls';
 import { openTerminal } from '../ssh/terminal';
@@ -31,6 +32,7 @@ type Item = {label:string; description?:string; detail?:string; run?: () => Prom
 
 export class ProjectControls {
   readonly actions = new Map<string, Action>();
+  operations?: Pick<Operations, 'cancelFromEditor'>;
   readonly status = vscode.window.createStatusBarItem('sftpSyncAI.projectAccess', vscode.StatusBarAlignment.Left, 99);
   constructor(readonly projects: Projects, readonly documents: RemoteDocuments, database: MysqlAdapter, readonly tunnels: Tunnels) {
     const databaseControls = new DatabaseControls(tunnels, database);
@@ -63,7 +65,8 @@ export class ProjectControls {
     this.register('remoteBackups.deleted', async () => { await remoteBackupsProvider.showDeleted(); });
     this.add('projectAccess', p => this.card(p));
     this.add('projectSettings', p => setOptions(projects, p));
-    this.add('setProfile', p => setProfile(p,p.isRemote ? () => this.documents!.beforeClose(p) : undefined));
+    this.add('setProfile', p => setProfile(p,p.isRemote ? () => this.documents.beforeClose(p) : undefined,
+      () => ({tunnels:this.tunnels.list(p).length, transactions:database.activeTransactions(p)})));
     this.add('connectProject', p => this.connect(p));
     this.add('disconnectProject', p => this.disconnect(p));
     this.add('testConnection', p => this.test(p, false));
@@ -350,7 +353,8 @@ export class ProjectControls {
     const entries = p.journal.entries();
     const rows = entries.map(entry => ({
       label:new Date(entry.time).toLocaleString() + ' · ' + entry.source + ' · ' + entry.action,
-      description:(entry.profile || 'Base') + ' · ' + entry.environment + ' · ' + entry.status,
+      description:[entry.profile || 'Base',entry.environment,entry.status,
+        entry.cancelledItems ? entry.cancelledItems+' cancelled' : undefined].filter(Boolean).join(' · '),
       detail:[entry.requestId,entry.operationId,entry.batchId,entry.reviewed ? 'Reviewed' : undefined].filter(Boolean).join(' · '), entry,
     }));
     const item = operationId ? rows.find(row=>row.entry.operationId===operationId) :
@@ -361,12 +365,24 @@ export class ProjectControls {
     const {entry} = item;
     const review = !entry.reviewed && entry.ended && ['unknown','conflict'].includes(entry.status);
     const choice = await vscode.window.showQuickPick([
-      {label:entry.source + ' · ' + entry.action, description:entry.status, detail:entry.warning || entry.error},
+      {label:entry.source + ' · ' + entry.action, description:entry.phase || entry.status, detail:entry.warning || entry.error},
+      ...(!entry.ended && entry.source==='AI' && this.operations ?
+        [{label:'Request Cancellation', detail:'Stop this job only. Check the result before retrying.', stop:true}] : []),
       ...entry.items.map(step => ({label:[step.path,step.destination].filter(Boolean).join(' → '), description:step.state, detail:step.sha256})),
       {label:'Check the actual server state before repeating an unconfirmed change.',
         detail:'Compare file bytes and both names after a move. For commands or SQL check their independent effects.'},
       ...(review ? [{label:'Mark Verification Reviewed', review:true}] : []),
     ],{ title: item.label + ' · ' + item.description, placeHolder:item.detail });
+    if (choice && 'stop' in choice) {
+      check();
+      await confirm(p.label+' · Request cancellation?', 'Stop Operation',
+        entry.action+' · '+entry.operationId+'\nA server process or committed change can survive cancellation.');
+      check();
+      if (!this.operations?.cancelFromEditor(p,entry.operationId)) {
+        void vscode.window.showInformationMessage(p.label+' · This operation is no longer active. Check Activity History.');
+      }
+      return;
+    }
     if (choice && 'review' in choice) {
       await confirm('Finish verification?', 'Mark Reviewed', 'This does not mark the operation as successful.');
       check();

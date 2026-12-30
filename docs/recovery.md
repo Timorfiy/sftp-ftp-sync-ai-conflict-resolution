@@ -4,7 +4,7 @@ If a change might have reached the server, first stop competing work. Keep draft
 
 ## Activity History
 
-Open **SFTP: Open Activity**. Select **SFTP: Activity History** and the affected connection. Search by time, operation ID or request ID. Inspect the recorded profile and environment, even if the current selection has changed. Expand the date and operation for the per-item result. A multi-connection invocation can have separate parts sharing one batch ID.
+Open **SFTP: Open Activity**. Select **SFTP: Activity History** and the affected connection. Search by time, operation ID or request ID. Inspect the recorded profile and environment, even if the current selection has changed. Expand the date and operation for the per-item result. A multi-connection invocation can have separate parts sharing one batch ID. To stop one live AI job, select it in Activity History and choose **Request Cancellation** → **Stop Operation**. Check the final outcome, especially if a command or database statement was already sent.
 
 | State | What to verify |
 |---|---|

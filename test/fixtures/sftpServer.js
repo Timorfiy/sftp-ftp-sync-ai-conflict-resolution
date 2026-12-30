@@ -91,6 +91,7 @@ module.exports = async function startSFTPServer({
     const hostKey = providedHostKey || getRuntimeHostKey();
 
     server = new Server({ hostKeys: [hostKey] }, client => {
+    client.setNoDelay(true);
     peers.push(client._sock.remoteAddress);
     clients.add(client);
     sandbox.noteConnection();
