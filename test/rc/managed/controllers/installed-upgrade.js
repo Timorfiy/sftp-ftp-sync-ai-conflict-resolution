@@ -1,4 +1,4 @@
-const {write,root,sleep,sha256,record,report,cellSetup,resource,legacy,legacySha}=require('./stage-run');
+const {write,root,sleep,sha256,record,report,cellSetup,resource,legacy,legacySha,Installed,waitFor}=require('./stage-run');
 const {execute,policy}=require('./installed-mcp');
 const fs=require('node:fs/promises'),path=require('node:path');
 const assert=require('node:assert/strict');
@@ -63,8 +63,10 @@ async function upgrade(cell){
    const base={workspace:id,connectionId:listed.connections[0].connectionId};
    const caps=()=>sdk.run('get_capabilities',base);
    assert.equal((await caps()).state,'policyRequired');
-   const blocked=await sdk.run('upload_files',call);
-   assert(!blocked.operationId&&blocked.error.code==='ai_policy_required');
+   const again=await cell.mcp('external');
+   const rejected=await Promise.all([sdk.run('upload_files',call),again.run('upload_files',call)]);
+   assert(rejected.every(blocked=>!blocked.operationId&&blocked.error.code==='ai_policy_required'));
+   await again.client.close();
    assert.equal(sb.connectionCount,connectionCount);
    record.noAutoLogin=true;
    await cell.command('notifications.clearAll');
@@ -79,6 +81,30 @@ async function upgrade(cell){
    assert.equal(sb.connectionCount,connectionCount);
    record.disabledSurvived=true;
    await report('migration and stale stdio passed');
+   // Create a protected 1.0 conflict, then verify the old package cannot
+   // retrieve it even when the caller provides its exact identifier.
+   await policy(cell,'On Connect','Read and Edit',base.connectionId);
+   const current=await caps();
+   const name='upgraded.txt',local=path.join(cell.workspace,name);
+   const submit=()=>sdk.run('upload_files',{...base,sessionId:current.sessionId,
+     requestId:randomUUID(),paths:[name],timeoutSeconds:3});
+   await fs.writeFile(local,'initial');
+   assert.equal((await submit()).uploaded,1);
+   await sb.seed('/'+name,'independent version',new Date(Date.now()+65000));
+   const privateEdit=randomUUID();
+   await fs.writeFile(local,privateEdit);
+   const pending=await submit();
+   assert.equal(pending.files[0].status,'conflict');
+   const next={workspace:id,conflictId:pending.files[0].conflictId,side:'local'};
+   const live=await sdk.run('conflicts_read',{...next,connectionId:base.connectionId,sessionId:current.sessionId});
+   assert(live.ok&&live.content===privateEdit);
+   const checkOld=async reader=>{
+     const denied=await reader.run('conflicts_read',next);
+     assert(!denied.ok&&!JSON.stringify(denied).includes(privateEdit),'A legacy reader returned new contents');
+   };
+   await checkOld(old);await checkOld(oldExt);
+   record.protectedConflict=true;
+   const afterExplicit=sb.connectionCount;
    await sdk.client.close();
    await cell.closeEditor();
    await sleep(1100);
@@ -87,8 +113,38 @@ async function upgrade(cell){
    assert.equal(sha256(await fs.readFile(cell.configFile)),hash);
    assert.equal(sha256(await fs.readFile(saved)),savedBytes);
    assert(!(await old.run('conflicts_read',{...selector,side:'local'})).ok);
-   assert.equal(sb.connectionCount,connectionCount);
+   await checkOld(old);
+   const rolledBack=await cell.mcp('launcher',true);
+   await checkOld(rolledBack);
+   assert.equal(sb.connectionCount,afterExplicit);
+   assert(String(await sb.read('/'+name))==='independent version');
    record.rollbackRead=true;
+   await rolledBack.client.close();
+   await cell.closeEditor();
+   const moved=new Installed(cell.editor,cell.root+'-move');
+   try {
+     await moved.prepare(candidate);
+     await fs.mkdir(path.dirname(moved.configFile));
+     await fs.copyFile(cell.configFile,moved.configFile);
+     const file='moved-workspace.txt';
+     await fs.writeFile(path.join(moved.workspace,file),'explicit selection');
+     record.moved=await moved.launch();
+     await moved.descriptor();
+     const client=await moved.mcp('launcher',true);
+     const [folder]=(await client.run('conflicts_workspaces',{})).workspaces;
+     assert.notEqual(folder.bucket,id);
+     const state=await client.run('get_capabilities',{workspace:folder.bucket,connectionId:folder.connections[0].connectionId});
+     assert.equal(state.connectionMode,'automatic');
+     assert.equal(state.state,'policyRequired');
+     assert(!state.sessionId&&!state.legacyFiles);
+     const refused=await client.run('upload_files',{workspace:folder.bucket,paths:[file]});
+     assert.equal(refused.error.code,'ai_policy_required');
+     assert.equal(sb.connectionCount,afterExplicit);
+     await moved.command('sftpSyncAI.upload.file',[{file}]);
+     await waitFor(async()=>String(await sb.read('/'+file).catch(()=>''))==='explicit selection','moved project upload');
+     assert.equal(sha256(await fs.readFile(moved.configFile)),hash);
+     record.movedLocal={automatic:true,legacyGrant:false,aiBlocked:true,explicitUpload:true,sameJson:true};
+   } finally {await moved.close();}
    record.completed=new Date().toISOString();
    await report('rollback passed');
  }finally{await fixture.close();}

@@ -1,6 +1,7 @@
 'use strict';
 const {record,report,cellSetup,waitFor,sleep,write,lab,start,screenshot}=require('./stage-run');
-const {execute,connect,login}=require('./installed-mcp');
+const {execute,connect,login,policy,sshPolicy,keyFor}=require('./installed-mcp');
+const {randomUUID}=require('node:crypto');
 const fs=require('node:fs/promises'),path=require('node:path');
 const assert=require('node:assert/strict');
 async function cli(cell,id,needle='Blue Studio') {
@@ -41,13 +42,42 @@ async function cli(cell,id,needle='Blue Studio') {
   await report('CLI selected 42, exited');
 }
 async function run(cell){
+  const restricted=process.argv[4]==='noForward';
+  const target=restricted?'noForward':'full';
   cell.opts.settings={'editor.accessibilitySupport':'on','terminal.integrated.gpuAcceleration':'off'};
   await cellSetup(cell);
   await fs.mkdir(path.dirname(cell.configFile));
-  await write(cell.configFile,login());
+  await write(cell.configFile,login(target));
   record.installation=await cell.launch();
   await report('Installed');
-  await connect(cell);
+  await connect(cell,target);
+  if(restricted) {
+    const {addDatabase}=require('./installed-db');
+    const sdk=await cell.mcp('launcher',true);
+    const ws=(await sdk.run('conflicts_workspaces',{})).workspaces[0];
+    const id=ws.connections[0].connectionId;
+    await policy(cell,'On Connect','No Files',id);
+    await addDatabase(cell,id,'Reporting','reader','Read Only');
+    const base={workspace:ws.bucket,connectionId:id};
+    const current=async()=>keyFor(await sdk.run('get_capabilities',base));
+    const key=await current();
+    const db=(await sdk.run('db_list',key)).databases[0];
+    const denied=await sdk.run('db_query',{...key,databaseId:db.databaseId,requestId:randomUUID(),
+      sql:'SELECT 42'},{mayFail:true});
+    assert.equal(denied.error?.code,'db_transport_unavailable');
+    assert.equal((await cell.probe({op:'counts'})).terminals,0);
+    await sshPolicy(cell,'Full Access',id);
+    const live=await current();
+    // This CLI login is provided by the synthetic server. There is no
+    // command-line password and this is separate from the adapter role.
+    const command="mysql --defaults-extra-file=/home/lab/.test-reader.cnf -N -B synclab -e 'SELECT 6*7, DATABASE()'";
+    const result=await sdk.run('ssh_exec',{...live,requestId:randomUUID(),command});
+    assert.equal(result.result?.exitCode,0);
+    const output=await sdk.run('ssh_output',{...live,operationId:result.operationId,stream:'stdout'});
+    assert(/^42\s+synclab\s*$/.test(output.result.content));
+    record.noForward={adapter:denied.error.code,explicitCommand:true,cliAnswer:42,adapterRoleShared:false};
+    await report('Forwarding unavailable, independent named CLI login succeeded');
+  }
   try{await cli(cell);}
   catch(e){
     record.terminalSurface=await cell.cdp.evaluate("Array.from(document.querySelectorAll('.xterm, .xterm-accessibility-tree,.xterm-rows')).map(el=>[el.className,el.innerText?.length,el.parentElement.className])");

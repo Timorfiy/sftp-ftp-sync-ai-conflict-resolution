@@ -66,13 +66,19 @@ Check each exit code, the corresponding file in `evidence` or `filelab`, the ins
 | `node two-windows.js vscode` | Baseline workspace selection and secret scope within a disposable profile. |
 | `node stage-run.js rc vscode` | First upload, watcher, emergency stop, restart and no replay. |
 | `node installed-upgrade.js rc vscode` | Actual upgrade, rollback, protection against a previous process, reader and conflict. |
+| `node installed-saved-login.js rc vscode` | Save an ephemeral password in 0.10.0, reopen, upgrade and roll back using only the original endpoint. Repeat with the last argument `sftp` for the extra partial SSH configuration check. |
+| `node installed-download-open.js rc vscode` | Open six Local files on four loopback servers. Verify Off, On, Confirm with both choices and disconnected Manual, including card details, RETR counts, disk bytes and Open history. |
 | `node installed-profiles.js rc vscode update` | First destinations, two default profiles, confirmation and persisted choice. Also run without `update`. |
+| `node installed-equal-context.js rc vscode` | Equal Local contexts, independent automatic events and scoped MCP selection. Verify recovery after removing one match. |
 | `node installed-watcher.js rc vscode enabled` | Rename, missing source, occupied destination, lost reply and explicit stop. Repeat with `false`, `null` and `other`. |
 | `node installed-boundaries.js rc vscode` | Watcher deletion versus recreation, nested services, ignore-file ownership, name changes and a missing last profile. |
 | `node installed-local-selection.js rc vscode` | Start typing in a real local document while the approved pre-upload hook waits. Inspect unsaved text, disk, server and the next multi-selection. |
 | `node installed-mcp.js rc vscode` | Registration, context, two clients, deduplication, verification, command output and revocation. |
 | `node installed-ssh.js rc vscode full` | Real SSH, terminal selection, file transfer, diagnostics. Repeat with `noSftp`. |
+| `node installed-route.js rc vscode` | Two loopback SSH test servers. Change each host key separately, restore it, then edit the alias configuration while connected. Verify server counters and old access. |
 | `node installed-remote.js rc vscode` | First remote connection, manual login, owner actions, managed file access and publication. |
+| `node installed-dual-remote.js rc vscode` | Two sites and one relative filename, distinct save policies, remapped Ctrl+S, metadata-only access, database and old conflict, closed offline drafts and explicit reconnect. |
+| `node installed-neighbour.js rc vscode` | A working Remote copy alongside enabled Local events. Verify no mirror, no background Local connection and two explicit positive controls for the same relative path. |
 | `node remote-editor-run.js rc vscode` | UTF-8, BOM, Windows-1251, formatting, mixed line endings, new input, hot exit and restored working files. |
 | `node installed-db.js rc vscode` | Database-only access and denial, interactive transactions, actual SQL effects, CLI and DBeaver. Cursor exercises the built-in adapter subset. |
 | `node installed-storage.js rc vscode` | Separate markers, observed extension and editor writes, server reads, restart, failure injection, cleanup and no mirror. Run `node storageqa/verify.js <vscode.json> <cursor.json>` with the two storage result basenames. |
@@ -84,12 +90,14 @@ Repeat the above candidate commands with `cursor` except when a row explicitly i
 |---|---|
 | `node installed-a.js rc vscode` | A, actual upgrade, Local, conflict, verification, SSH, SQL and withdrawal. |
 | `node installed-b.js rc vscode` | B, empty workspace, withheld access, remote publication, consent, two terminals, tunnel, revocation and draft recovery. |
+| `node installed-terminal-paths.js rc vscode` | Local and Remote Explorer folders, palette, independent terminals, actual shell directories, owner warnings and unavailable folders on OpenSSH. |
+| `node installed-cli.js rc vscode noForward` | Blocked adapter, separate explicit SSH invocation with the server fixture's restricted CLI login and a personal interactive terminal query. |
 | `node installed-manual.js rc vscode` and `node installed-manual-media.js rc vscode corpus1` | B, file dialogs, drag-and-drop payload, backup, downloads, encodings and interrupted download. |
 | `node mediaqa/delete-check.js rc corpus1` | FTP and SFTP binary deletion coverage with generated originals. |
 | `node installed-duration.js rc vscode cycles` | 50 real open and close cycles. |
 | `node installed-duration.js rc vscode day` | C, 8 hours and 90 seconds of real operation, two sites, two clients, terminals, database, tunnel, profile switch and revocation. `pilot` and `cycle-pilot` exercise the controller only. |
 | `node installed-lifecycle-crash.js rc` | Stops only the owned VS Code process after an FTP write and before the reply. Checks restart, SecretStorage and reconciliation. |
-| `node installed-history.js rc vscode` | 101 completed groups plus outstanding conflict and two matching requests, restart, cleanup and a second restart. |
+| `node installed-history.js rc vscode` and `node installed-history.js rc cursor` | 101 completed groups plus an outstanding conflict and two lost SDK responses, restart, cleanup and a second restart. |
 | `node installed-tour.js rc vscode` | Editor screenshots, comparison, draft, verified publish and stopping a live operation in history. |
 | `node installed-switch-dialog.js rc` and `node installed-switch-windows.js rc` | Three choices during a busy switch, two isolated windows and independent work. |
 | `node installed-roots-suite.js rc` | Both editors with trust on, off, denied, changed hooks, root reordering and Extension Host restart. |
@@ -116,6 +124,7 @@ Use a clean project test process in the source checkout. Keep `SFTP_SYNC_TEST_LA
 | `sshTunnels.openssh` | `SFTP_SYNC_TUNNEL_REPORT` set to a new JSON path. |
 | `backupMatrix.local`, `backupMatrix.documents` | `SFTP_BACKUP_MATRIX_WIRE` and `SFTP_BACKUP_MATRIX_DRAFT` set to distinct new JSON paths. |
 | `generationMatrix.lifecycle`, `generationMatrix.locks`, `generationMatrix.switch` | `SFTP_GENERATION_REPORT` set to a new JSONL output path. |
+| `manualProtection.ftp` | `SFTP_PROTECTION_REPORT` set to a new JSON path. Keeps command counts, synthetic mutation names and profile labels. |
 
 Additional platform checks are in [Linux CLI and IPC](linux/README.md) and [Linux editor installation](linux-editor/README.md). macOS filesystem and editor evidence must come from macOS hardware. A universal archive is only one part of that check.
 

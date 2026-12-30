@@ -10,12 +10,14 @@ async function perform() {
  fixture=await startFTP();
  const sb=fixture.sandbox;
  await fs.mkdir(path.dirname(cell.configFile));
- for(const name of ['one','two']){
+ for(const name of ['one','two','independent']){
    await fs.mkdir(path.join(cell.workspace,name));
    await fs.writeFile(path.join(cell.workspace,name,'test.txt'),'initial');
    for(const p of ['DEV','PROD','base'])await sb.mkdir('/'+name+'/'+p);
  }
- const definitions=[profile(fixture.port,'one','DEV'),profile(fixture.port,'two','PROD')];
+ const independent=profile(fixture.port,'independent');
+ delete independent.profiles;
+ const definitions=[independent,profile(fixture.port,'one','DEV'),profile(fixture.port,'two','PROD')];
  await write(cell.configFile,definitions);
  if(process.argv[4]==='update'){
 
@@ -37,8 +39,14 @@ async function perform() {
  await sleep(700);
  await save('one','paused change');
  await external('two','paused');
+ await save('independent','unchanged destination');
+ await external('independent','separate');
+ await waitFor(()=>stores().length>=from+2,'independent automatic events',12000);
  await sleep(1300);
- assert.equal(stores().length,from);
+ record.independent=stores().slice(from).sort();
+ assert.deepEqual(record.independent,['/independent/base/separate.watch','/independent/base/test.txt']);
+ assert.equal(String(await sb.read('/independent/base/test.txt')),'unchanged destination');
+ from=stores().length;
  record.noRiskyFirstUpload=true;
  await report('paused');
  for(const name of ['one','two']){
@@ -73,7 +81,7 @@ async function perform() {
  await cell.done(ack);
  await save('two','dev2');
  await waitFor(()=>sb.exists('/two/DEV/test.txt'),'switched second');
- await write(cell.configFile,[definitions[1],definitions[0]]);
+ await write(cell.configFile,[definitions[2],definitions[1],definitions[0]]);
  await sleep(2000);
  await save('one','dev1new');
  await save('two','dev2new');
@@ -91,6 +99,7 @@ async function perform() {
  record.restartProfile=true;
  await cell.command('sftpSyncAI.emergencyDisconnect');
  await waitFor(()=>fixture.activeConnections===0,'close');
+ record.completed=new Date().toISOString();
  await report('complete');
 }
 perform().catch(async e=>{

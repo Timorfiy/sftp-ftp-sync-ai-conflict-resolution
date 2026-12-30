@@ -36,14 +36,30 @@ async function setRemote(cell,site='remote',name='Winter Studio',autoPolicy=fals
  await input(cell,'Absolute shell directory',paths.root);
  await choose(cell,'Local');
  await ui(cell,'Save Connection');
- await waitText(cell,'Manage AI Permissions',12000);
- await screenshot(cell,'remote-card');
- await escape(cell);
- await cell.done(job);
+ const card=await waitFor(async()=>{
+   if((await text(cell)).includes('Manage AI Permissions'))return 'shown';
+   const state=await cell.probe({op:'job',id:job.id});
+   if(state.status==='pending')return;
+   assert.equal(state.status,'done','Remote setup did not finish');
+   return 'closed';
+ },'project card or clean completion of setup',14000);
+ if(card==='shown'){
+   await screenshot(cell,'remote-card');
+   await escape(cell);
+   await cell.done(job);
+ }
  const client=await cell.mcp('launcher',true);
  const list=await client.run('conflicts_workspaces',{});
  const match=list.workspaces[0].connections.find(p=>p.name===name);
  assert(match,'Missing Remote connection');
+ if(card==='closed'){
+   const review=await start(cell,'projectAccess',match.connectionId);
+   await waitText(cell,'Manage AI Permissions',12000);
+   await screenshot(cell,'remote-card');
+   await escape(cell);
+   await cell.done(review);
+   record.reopenedSetupCards=(record.reopenedSetupCards||0)+1;
+ }
  const base={workspace:list.workspaces[0].bucket,connectionId:match.connectionId};
  const initial=await client.run('get_capabilities',base);
  assert.equal(initial.state,'policyRequired');
@@ -79,9 +95,12 @@ async function remoteLogin(cell,id,save=true,mode='Remote'){
    if(page.includes('Use Once')){
      await choose(cell,save?'Save in Secret Storage':'Use Once');return false;
    }
-   return page.includes(mode+' · Connected');
+   const state=await cell.probe({op:'job',id:job.id});
+   if(state.status==='pending')return false;
+   assert.equal(state.status,'done','Remote sign-in did not finish');
+   return true;
  },'interactive Remote sign-in',22000);
- await cell.done(job);
+ await waitText(cell,mode+' · Connected');
  return {known,answered};
 }
 async function setting(cell,id,field,value,button){

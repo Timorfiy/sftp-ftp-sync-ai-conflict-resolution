@@ -77,8 +77,13 @@ async function perform() {
  await ui(cell,'Continue');
  await waitText(cell,'Connection test');
  const result=await text(cell);
- record.diagnostics=Object.fromEntries(['transport','ssh','sftp','exec','shell','forwarding','workingDirectory'].map(key=>{
+ record.diagnostics=Object.fromEntries(['transport','authentication','hostKey','sftp','exec','shell','forwarding','workingDirectory'].map(key=>{
    const match=result.match(new RegExp(key+' · (available|unavailable|unknown)'));return [key,match?.[1]];}));
+ const expected={transport:'available',authentication:'available',hostKey:'available',
+   sftp:kind==='noSftp'?'unavailable':'available',exec:kind==='sftpOnly'?'unavailable':'available',
+   shell:kind==='sftpOnly'?'unavailable':'available',forwarding:'unknown',
+   workingDirectory:kind==='sftpOnly'?'unknown':'available'};
+ assert.deepEqual(record.diagnostics,expected);
  await screenshot(cell,'test');
  await ui(cell,'OK');
  await cell.done(job);

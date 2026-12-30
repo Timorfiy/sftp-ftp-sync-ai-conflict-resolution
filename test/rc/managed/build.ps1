@@ -37,6 +37,7 @@ try {
         $env:SFTP_SYNC_TEST_LAB = Join-Path $build 'lab'
         $env:SFTP_SYNC_PUBLIC_ONLY = '1'
         $env:SFTP_GENERATION_REPORT = Join-Path $build 'generation.jsonl'
+        $env:SFTP_PROTECTION_REPORT = Join-Path $build 'manual-file-commands.json'
         $env:SFTP_BACKUP_MATRIX_DRAFT = Join-Path $build 'backup-drafts.json'
         $env:SFTP_BACKUP_MATRIX_WIRE = Join-Path $build 'backup-wire.json'
         $env:SFTP_SYNC_TUNNEL_REPORT = Join-Path $build 'tunnels.json'
