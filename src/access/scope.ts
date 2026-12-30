@@ -19,3 +19,5 @@ export interface AccessScope {
 const scope = new AsyncLocalStorage<AccessScope>();
 export function inScope<T>(bound: AccessScope, task: () => T): T { return scope.run(bound, task); }
 export function activeScope(): AccessScope | undefined { return scope.getStore(); }
+/** Connection timers must not retain or depend on the job that established a shared transport. */
+export function outsideScope<T>(task: () => T): T { return scope.exit(task); }

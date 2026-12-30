@@ -59,7 +59,10 @@ export async function writePrivate(file: string, value: unknown, maxBytes = 4 * 
       await handle.sync();
     } finally { await handle.close(); }
     await fs.promises.rename(temp, file);
-  } finally { await fs.promises.unlink(temp).catch(() => undefined); }
+  } catch (error) {
+    await fs.promises.unlink(temp).catch(() => undefined);
+    throw error;
+  }
 }
 
 export class SerialWrites {

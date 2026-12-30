@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import logger from '../logger';
 import { realpathSync } from 'fs';
+import * as path from 'path';
 import app from '../app';
 import StatusBarItem from '../ui/statusBarItem';
 import {
@@ -253,11 +254,13 @@ async function handleFileRename(e: vscode.FileRenameEvent) {
       // Only a positively verified missing source and free target can become a new upload.
       suppressWatcherFor(oldUri.fsPath);
       suppressWatcherFor(newUri.fsPath);
-      if (error?.code === 'SOURCE_NOT_FOUND_TARGET_FREE' && config.watcher?.autoUpload &&
+      if (error?.code === 'SOURCE_NOT_FOUND_TARGET_FREE' && config.watcher?.autoUpload && config.watcher.files &&
+        path.matchesGlob(path.relative(fileService.baseDir, newUri.fsPath), config.watcher.files) &&
         (!fileService.access || (fileService.access.canAutomate() && generation === fileService.access.generation))) {
-        releaseWatcherSuppression(newUri.fsPath);
+        // Keep the rename claim until the watcher's late CREATE has passed.
+        // This is the single authorized fallback, never an overwrite.
         try {
-          await withActivityOrigin('watcher', () => upload(newUri));
+          await withActivityOrigin('watcher', () => upload(newUri, { createOnly: true }));
         } catch (uploadError) {
           logger.error(uploadError, `upload ${newUri.fsPath}`);
           app.sftpBarItem.updateStatus(StatusBarItem.Status.error);

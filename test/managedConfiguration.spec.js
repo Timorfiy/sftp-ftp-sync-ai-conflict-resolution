@@ -141,6 +141,15 @@ describe('T58: static schema, editor and MCP preflight agree', () => {
   });
 });
 
+test('T13 common FTP keepalive survives parsing and only an explicit zero suppresses it',()=>{
+  for (const [extra, expected] of [[{},120],[{ftpKeepAliveInterval:0},0],[{ftpKeepAliveInterval:75},75]]) {
+    const input={...site,protocol:'ftp',keepalive:120,...extra};
+    const parsed=parseConfigDocument('fixture',JSON.stringify(input)).configs[0];
+    const actual=getHostInfo(getCompleteConfig(parsed,process.cwd()));
+    expect(actual.ftpKeepAliveInterval??actual.keepalive).toBe(expected);
+  }
+});
+
 describe('T03/T05/T43: effective settings and endpoint-bound credentials', () => {
   let home, workspace, configPath;
   beforeEach(() => {

@@ -164,7 +164,7 @@ export class Project implements ServiceAccess {
     const previous = this.lifetime;
     this.lifetime = new AbortController();
     this.newAccess();
-    previous.abort();
+    previous.abort(event);
     this.pause = false;
     this.cancelSwitch();
     this.service.cancelTransferTasks();
@@ -549,7 +549,9 @@ export class Project implements ServiceAccess {
           await trace.finish('completed');
           return result;
         } catch (error) {
-          await trace.finish('failed');
+          const stopped = scope.signal.reason === 'closed' &&
+            trace.entry.items.every(item => ['not_sent', 'refused', 'skipped'].includes(item.state));
+          await trace.finish(stopped ? 'cancelled' : 'failed');
           throw error;
         }
       });

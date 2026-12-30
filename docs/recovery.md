@@ -2,6 +2,8 @@
 
 If a change might have reached the server, first stop competing work. Keep drafts and backups. Verify the destination and actual bytes before any retry. A connection, shell or database can disappear after applying the operation but before sending a reply.
 
+Silent network failures can take time to detect. Setting `keepalive` to `0` stops periodic checks. A stalled SFTP request can then wait for the operating system to report a broken connection. For FTP, an explicit `ftpKeepAliveInterval` takes precedence. If work stalls, use **Disconnect Project** or **Emergency Disconnect**. Verify any change already sent before starting another operation.
+
 ## Activity History
 
 Open **SFTP: Open Activity**. Select **SFTP: Activity History** and the affected connection. Search by time, operation ID or request ID. Inspect the recorded profile and environment, even if the current selection has changed. Expand the date and operation for the per-item result. A multi-connection invocation can have separate parts sharing one batch ID. To stop one live AI job, select it in Activity History and choose **Request Cancellation** → **Stop Operation**. Check the final outcome, especially if a command or database statement was already sent.

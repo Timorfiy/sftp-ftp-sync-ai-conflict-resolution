@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as fse from 'fs-extra';
-import FileSystem, { FileStats } from '../../src/core/fs/fileSystem';
+import FileSystem, { FileOption, FileStats } from '../../src/core/fs/fileSystem';
 import localfs from '../../src/core/localFs';
 import RemoteFileSystem from '../../src/core/fs/remoteFileSystem';
 
@@ -10,12 +10,14 @@ export default class LocalRemoteFileSystem extends RemoteFileSystem {
     return {};
   }
 
-  async close(fd: number): Promise<void> {
-    try { await localfs.close(fd); }
-    catch (error) {
-      // memfs closes a supplied descriptor on finish even with autoClose:
-      // false. The real SFTP and local implementations must confirm CLOSE.
-      if (!(fs as any).__mock__ || error.code !== 'EBADF') throw error;
+  async put(input: fs.ReadStream, name: string, option?: FileOption): Promise<void> {
+    if (!(fs as any).__mock__ || option?.autoClose !== false || typeof option.fd !== 'number') {
+      return localfs.put(input, name, option);
+    }
+    // memfs WriteStream closes a supplied descriptor on finish, even when
+    // autoClose is false. Retain the handle for the real futimes/close calls.
+    for await (const chunk of input) {
+      fs.writeSync(option.fd, chunk);
     }
   }
 
@@ -44,7 +46,7 @@ export default class LocalRemoteFileSystem extends RemoteFileSystem {
   'open',
   'fstat',
   'get',
-  'put',
+  'close',
   'mkdir',
   'ensureDir',
   'list',

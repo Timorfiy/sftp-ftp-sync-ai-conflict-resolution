@@ -29,18 +29,6 @@ function createRemoteFs({ remoteTimeOffsetInHours = 0 } = {}) {
   });
 }
 
-async function runTasks(tasks: TransferTask[]) {
-  return Promise.all(
-    tasks.map(async task => {
-      try {
-        await task.run();
-      } catch (error) {
-        console.log('run task fail', error);
-      }
-    })
-  );
-}
-
 const file = (c, time = 0) => ({
   $$type: 'file',
   content: c,
@@ -408,7 +396,7 @@ describe('transfer algorithm', () => {
       );
     });
 
-    test.skip('sync --update with time offset', async () => {
+    test('sync --update with time offset', async () => {
       const remoteFs = createRemoteFs({ remoteTimeOffsetInHours: 6 });
       fillFs({
         local: {
@@ -430,6 +418,7 @@ describe('transfer algorithm', () => {
             targetFsPath: '/remote',
             transferDirection: TransferDirection.LOCAL_TO_REMOTE,
             transferOption: {
+              update: true,
               skipCreate: true,
               delete: false,
               perserveTargetMode: false,
@@ -437,7 +426,7 @@ describe('transfer algorithm', () => {
           },
           collect
         );
-        await runTasks(task);
+        await Promise.all(task.map(item => item.run()));
       };
       await runSync();
       expect(task.length).toEqual(1);
@@ -445,6 +434,9 @@ describe('transfer algorithm', () => {
       expect(mapList(task, 'targetFsPath').sort()).toEqual(
         ['/remote/a'].formatSep().sort()
       );
+      expect(fs.readFileSync('/remote/a', 'utf8')).toBe('a');
+      const localSeconds = Math.floor(fs.statSync('/local/a').mtime.getTime() / 1000);
+      expect(fs.statSync('/remote/a').mtime.getTime() / 1000).toBe(localSeconds + 6 * 3600);
       task.length = 0;
       deleted.length = 0;
       await runSync();

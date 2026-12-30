@@ -88,7 +88,7 @@ the stored record.
 | `secure` | boolean, `"control"`, or `"implicit"` | `false` is plain FTP. `true` is explicit TLS. `"control"` currently maps to full explicit TLS. `"implicit"` selects implicit TLS. FTPS is experimental. |
 | `secureOptions` | object or `null` | Verified TLS options only. See [certificate settings](connection-settings.md#settings-that-need-attention). |
 | `passive` | boolean | Accepted compatibility property; the current client manages passive transfers internally. |
-| `ftpKeepAliveInterval` | non-negative integer | FTP NOOP interval in milliseconds. Omission or `0` disables it. Overrides common `keepalive`. |
+| `ftpKeepAliveInterval` | non-negative integer | FTP NOOP interval in milliseconds. Omit to use `keepalive`. An explicit `0` disables NOOP even with a positive `keepalive`. |
 | `ftpReconnectAttempts` | non-negative integer | Retry count for safely restartable FTP transfers. Omission is `0`. |
 | `keepalive` | non-negative integer | Used by FTP only when `ftpKeepAliveInterval` is omitted. Omission disables FTP keepalive. |
 

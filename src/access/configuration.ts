@@ -47,7 +47,7 @@ function fieldValidator(fields: Options) {
 const connectionFields = fieldValidator(properties);
 const profileFields = fieldValidator(pick(properties, definitions.profile.propertyNames.enum));
 const initial = Object.fromEntries(Object.entries(properties)
-  .filter(([key, value]) => key !== 'watcher' && value.default !== undefined)
+  .filter(([key, value]) => key !== 'watcher' && key !== 'ftpKeepAliveInterval' && value.default !== undefined)
   .map(([key, value]) => [key, value.default]));
 
 export function createNewConfigTemplate(ignore: string[] = BASE_IGNORE_PATTERNS) {
@@ -96,7 +96,7 @@ export function getConfigurationSchema(section?: string, protocol?: string) {
     omission: {
       ...initial, port: protocol === 'ftp' ? 21 : protocol ? 22 : { ftp: 21, sftp: 22 },
       keepalive: protocol === 'ftp' ? 0 : protocol ? 30000 : { ftp: 0, sftp: 30000 },
-      ...(protocol === 'ftp' ? { concurrency: 1 } : {}),
+      ...(protocol === 'ftp' ? { concurrency: 1, ftpKeepAliveInterval: 0 } : {}),
     },
     ownerSettings: 'docs/project-access.md',
     reference: 'docs/connection-settings.md',

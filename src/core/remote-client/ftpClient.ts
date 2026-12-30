@@ -1,6 +1,6 @@
 import { Client } from 'basic-ftp';
 import { checkFileDispatch } from '../fs/dispatch';
-import { activeScope } from '../../access/scope';
+import { activeScope, outsideScope } from '../../access/scope';
 import { ConnectionOptions, TLSSocket } from 'tls';
 import { ftpsOptions } from '../../access/transportOptions';
 import RemoteClient, { ConnectOption } from './remoteClient';
@@ -115,7 +115,12 @@ export default class FTPClient extends RemoteClient {
 
   _initClient() {
     const client = new ProtectedClient(this._option.connectTimeout ?? 10000);
-    return createSerializedClient(client, () => { this._lastUse = Date.now(); });
+    return createSerializedClient(client, () => {
+      this._lastUse = Date.now();
+      // basic-ftp can close internally and detach socket listeners on a
+      // timeout. Check its public closed flag as the command settles too.
+      if (this._socket && client.closed) this._lost(this._socket, 'closed');
+    });
   }
 
   _hasProvideAuth(connectOption: ConnectOption) {
@@ -218,17 +223,17 @@ export default class FTPClient extends RemoteClient {
     }
 
     this._socket = socket;
-    const notify = (reason: string) => {
-      if (this._socket !== socket) return;
-      this._socket = undefined;
-      if (this._onDisconnectedCb) {
-        this._onDisconnectedCb(reason);
-      }
-    };
+    socket.once('end', () => this._lost(socket,'end'));
+    socket.once('close', () => this._lost(socket,'close'));
+    socket.once('error', () => this._lost(socket,'error'));
+  }
 
-    socket.once('end', () => notify('end'));
-    socket.once('close', () => notify('close'));
-    socket.once('error', () => notify('error'));
+  private _lost(socket: Client['ftp']['socket'], reason: string) {
+    if (this._socket !== socket) return;
+    this._socket = undefined;
+    clearInterval(this._keepaliveTimer);
+    this._keepaliveTimer = undefined;
+    this._onDisconnectedCb?.(reason);
   }
 
   private _startKeepalive(keepalive?: number) {
@@ -242,16 +247,15 @@ export default class FTPClient extends RemoteClient {
       clearInterval(this._keepaliveTimer);
     }
 
-    this._keepaliveTimer = setInterval(() => {
-      if (this._client.closed) {
-        return;
-      }
-
-      // Fire-and-forget NOOP to keep the control connection alive.
-      this._client.sendIgnoringError('NOOP').catch((err: unknown) => {
-        logger.debug(`FTP keepalive NOOP failed: ${(err as Error).message || err}`);
-      });
-    }, keepalive);
+    let pending = false;
+    this._keepaliveTimer = outsideScope(() => setInterval(() => {
+      if (!this._socket || pending) return;
+      if (this._client.closed) return this._lost(this._socket, 'closed');
+      pending = true;
+      this._client.sendIgnoringError('NOOP')
+        .catch(() => logger.debug('FTP keepalive did not complete.'))
+        .finally(() => { pending = false; });
+    }, keepalive));
     this._keepaliveTimer.unref();
   }
 }
