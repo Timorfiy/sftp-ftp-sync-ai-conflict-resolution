@@ -1,4 +1,5 @@
 import { Uri } from 'vscode';
+import type { Stats } from 'fs';
 import app from '../app';
 import { UResource, FileService, ServiceConfig } from '../core';
 import logger from '../logger';
@@ -25,6 +26,8 @@ export interface FileHandlerContext {
   config: ServiceConfig;
   connectionLabel: string;
   profile?: string | null;
+  // Capture before the hook, sign-in or retry. Null means known absent.
+  downloadTarget?: Stats | null;
   reserveParent?: (path: string) => void;
   onUploadConflict?: (conflictId: string, revision: number) => Promise<void>;
 }
@@ -128,7 +131,10 @@ export default function createFileHandler<T>(
       if (fileService.access.isRemote) throw new Error('Use Remote file commands for this connection.');
       config.assertCurrent?.(target.localFsPath);
       if (!localPathContains(fileService.baseDir, target.localFsPath)) throw new Error('File is outside the selected service.');
-      await requireSafeLocalPath(fileService.baseDir, target.localFsPath, { allowMissingLeaf: true });
+      const current = await requireSafeLocalPath(fileService.baseDir, target.localFsPath, { allowMissingLeaf: true });
+      if (handlerOption.name.startsWith('download') && handleCtx.downloadTarget === undefined) {
+        handleCtx.downloadTarget = current ?? null;
+      }
       config.assertCurrent?.(target.localFsPath);
     }
     if (isConflictStatePath(target.localFsPath)) {

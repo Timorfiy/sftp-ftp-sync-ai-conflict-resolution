@@ -15,7 +15,7 @@ async function run(cell){
   const modes={never:false,automatic:true,review:'confirm',manual:true};
   const hosts={},definitions=[],ids={};
   const local=(context,file)=>path.join(cell.workspace,context,file);
-  const fileNames={never:['disabled.txt'],automatic:['download.txt'],review:['refused.txt','accepted.txt'],
+  const fileNames={never:['disabled.txt'],automatic:['download.txt'],review:['refused.txt','accepted.txt','changed.txt'],
     manual:['offline.txt','online.txt']};
   const sent=(ctx,command)=>hosts[ctx].sandbox.operations.filter(o=>o.operation===command);
   try{
@@ -49,19 +49,20 @@ async function run(cell){
     await setting(cell,ids.manual,'Connection Mode','Manual');
     assert.equal((await caps('manual')).automation.eligible,false);
     record.opened=[];
-    async function open(context,file,replace,choice){
+    async function open(context,file,replace,choice,change=false){
       const ftp=hosts[context];
       const count=sent(context,'RETR').length;
       await cell.command('vscode.open',[{file:context+'/'+file}]);
       if(choice) {
         await waitText(cell,'Do you want SFTP to download this file?');
         assert.equal(sent(context,'RETR').length,count);
+        if(change)await fs.writeFile(local(context,file),'independent edit '+file);
         await ui(cell,choice);
       }
       const disk=()=>fs.readFile(local(context,file),'utf8');
       if(replace)await waitFor(async()=>await disk()==='server '+file,'accepted download',12000);
       await sleep(1100);
-      assert.equal(await disk(),(replace?'server ':'local ')+file);
+      assert.equal(await disk(),(change?'independent edit ':replace?'server ':'local ')+file);
       const transfers=sent(context,'RETR').slice(count);
       assert.deepEqual(transfers.map(op=>op.target),replace?['/site/'+file]:[]);
       if(!replace && count===0)assert.equal(ftp.sandbox.connectionCount,0);
@@ -69,7 +70,7 @@ async function run(cell){
       const history=await journal(cell,ids[context]);
       if(replace)assert(history.some(entry=>entry.source==='Open' && entry.status==='completed' &&
         entry.items.some(item=>item.path==='/site/'+file && item.state==='confirmed')),'Missing Open activity');
-      record.opened.push({context,file,choice,downloads:transfers.length,connected:ftp.sandbox.connectionCount,
+      record.opened.push({context,file,choice,change,downloads:transfers.length,connected:ftp.sandbox.connectionCount,
         diskVerified:true,opens:history.filter(entry=>entry.source==='Open').length});
       await report('Opened '+file);
     }
@@ -77,6 +78,7 @@ async function run(cell){
     await open('manual','offline.txt',false);
     await open('review','refused.txt',false,'No');
     await open('review','accepted.txt',true,'Yes');
+    await open('review','changed.txt',false,'Yes',true);
     await open('automatic','download.txt',true);
     const login=await start(cell,'connectProject',ids.manual);
     await ui(cell,'Connect');

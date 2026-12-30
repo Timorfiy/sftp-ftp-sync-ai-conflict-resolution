@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import logger from '../logger';
-import { realpathSync } from 'fs';
+import { realpathSync, type Stats } from 'fs';
 import * as path from 'path';
 import app from '../app';
 import StatusBarItem from '../ui/statusBarItem';
@@ -21,7 +21,8 @@ import {
   migrateLoadedServiceCredentials,
 } from './serviceManager';
 import { reportError, isValidFile, isConfigFile, isInWorkspace } from '../helper';
-import { downloadFile, renameRemote, upload, uploadFile } from '../fileHandlers';
+import { downloadFile, handleCtxFromUri, renameRemote, upload, uploadFile } from '../fileHandlers';
+import { requireSafeLocalPath } from '../helper/safeLocalPath';
 import {
   SAVE_SUPPRESSION_TTL,
   releaseWatcherSuppression,
@@ -165,7 +166,9 @@ async function downloadOnOpen(uri: vscode.Uri) {
   if (config.downloadOnOpen) {
     if (fileService.access && !fileService.access.canAutomate()) return;
     const epoch = fileService.id;
+    let downloadTarget: Stats | null | undefined;
     if (config.downloadOnOpen === 'confirm') {
+      downloadTarget = await requireSafeLocalPath(fileService.baseDir,uri.fsPath,{type:'file',allowMissingLeaf:true}) ?? null;
       const isConfirm = await showConfirmMessage('Do you want SFTP to download this file?');
       if (!isConfirm) return;
     }
@@ -175,7 +178,8 @@ async function downloadOnOpen(uri: vscode.Uri) {
       getFileService(uri) !== fileService)) return;
     logger.info(`[file-open] ${fspath}`);
     try {
-      await withActivityOrigin('open', () => downloadFile(uri));
+      const destination = downloadTarget === undefined ? uri : {...handleCtxFromUri(uri),downloadTarget};
+      await withActivityOrigin('open', () => downloadFile(destination));
     } catch (error) {
       logger.error(error, `download ${fspath}`);
       app.sftpBarItem.updateStatus(StatusBarItem.Status.error);

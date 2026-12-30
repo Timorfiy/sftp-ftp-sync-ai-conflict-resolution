@@ -6,7 +6,7 @@ const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {scenario,ui}=require('./networkLifecycle.fixture');
 const {Journal,Trace,withTrace}=require('../../src/access/trace');
-const {withActivityInvocation,activityStore}=require('../../src/modules/activity');
+const {withActivityInvocation,withActivityOrigin,activityStore}=require('../../src/modules/activity');
 const {digest}=require('../../src/access/storage');
 const handlers=require('../../src/fileHandlers/transfer');
 const conflict=require('../../src/fileHandlers/transfer/conflictCheck');
@@ -463,3 +463,39 @@ describe('T44 T56 Sync only changes the planned destination',()=>{
     });
   });
 });
+
+test.each(['connecting','metadata'].flatMap(phase=>['create','save','delete','open'].map(change=>[phase,change])))(
+  'T44 Download File keeps the initial destination while %s, local %s',async(phase,change)=>{
+    await scenario({manual:false},async f=>{
+      const file='early.txt',path=f.file(file),remote=await f.connect();
+      await f.box.seed('/site/'+file,'service version');
+      if(change!=='create')await f.write(file,'previous');
+      let changed=false;
+      const update=async()=>{
+        if(changed)return;
+        changed=true;
+        if(change==='delete')await fs.unlink(path);
+        else await f.write(file,'user saved a new version');
+      };
+      if(phase==='connecting'){
+        const connect=f.service.getRemoteFileSystem.bind(f.service);
+        jest.spyOn(f.service,'getRemoteFileSystem').mockImplementationOnce(async(...args)=>{
+          await update();
+          return connect(...args);
+        });
+      }else{
+        const stat=remote.lstat.bind(remote);
+        jest.spyOn(remote,'lstat').mockImplementation(async name=>{
+          if(name==='/site/'+file)await update();
+          return stat(name);
+        });
+      }
+      const run=()=>handlers.downloadFile(f.uri(file));
+      await expect(change==='open'?withActivityOrigin('open',run):run()).rejects.toThrow();
+      expect(changed).toBe(true);
+      if(change==='delete')await expect(fs.stat(path)).rejects.toMatchObject({code:'ENOENT'});
+      else expect(await fs.readFile(path,'utf8')).toBe('user saved a new version');
+      expect(f.count('RETR','STOR')).toBe(0);
+      expect(f.p.journal.entries().every(item=>item.status!=='completed')).toBe(true);
+    });
+  });

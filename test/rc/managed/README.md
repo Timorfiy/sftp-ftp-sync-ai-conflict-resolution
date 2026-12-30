@@ -67,7 +67,7 @@ Check each exit code, the corresponding file in `evidence` or `filelab`, the ins
 | `node stage-run.js rc vscode` | First upload, watcher, emergency stop, restart and no replay. |
 | `node installed-upgrade.js rc vscode` | Actual upgrade, rollback, protection against a previous process, reader and conflict. |
 | `node installed-saved-login.js rc vscode` | Save an ephemeral password in 0.10.0, reopen, upgrade and roll back using only the original endpoint. Repeat with the last argument `sftp` for the extra partial SSH configuration check. |
-| `node installed-download-open.js rc vscode` | Open six Local files on four loopback servers. Verify Off, On, Confirm with both choices and disconnected Manual, including card details, RETR counts, disk bytes and Open history. |
+| `node installed-download-open.js rc vscode` | Open seven Local files on four loopback servers. Verify Off, On, Confirm with both choices, an independent edit during the question and disconnected Manual. Check the card details, RETR counts, disk bytes and Open history. |
 | `node installed-profiles.js rc vscode update` | First destinations, two default profiles, confirmation and persisted choice. Also run without `update`. |
 | `node installed-equal-context.js rc vscode` | Equal Local contexts, independent automatic events and scoped MCP selection. Verify recovery after removing one match. |
 | `node installed-watcher.js rc vscode enabled` | Rename, missing source, occupied destination, lost reply and explicit stop. Repeat with `false`, `null` and `other`. |

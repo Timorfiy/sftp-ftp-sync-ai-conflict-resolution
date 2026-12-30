@@ -729,8 +729,10 @@ test('T29 lost legacy response without requestId requires independent verificati
   await fileSession('ftp',{conflictCheck:false},async({root,workspace,project,client,transport,sandbox})=>{
     const file='verified.txt';
     await fs.promises.writeFile(path.join(root,file),'one publication');
+    // Let the real FTP transfer and the durable journal finish before the
+    // client expires. This case must lose the delivery, not cancel the work.
     const lost=await loseFirstReply(transport,options=>client.callTool({
-      name:'upload_files',arguments:{workspace,paths:[file]}},undefined,options));
+      name:'upload_files',arguments:{workspace,paths:[file]}},undefined,options),6000);
     expect(lost.terminal).toBe(true);
     await client.close();
     await project.journal.flush();

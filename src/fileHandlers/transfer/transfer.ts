@@ -367,7 +367,8 @@ async function transferFile(
     const actual = await requireSafeLocalPath(root, localPath, { type: 'file', allowMissingLeaf: !upload });
     const { syncPlan, listedTarget } = config.transferOption;
     if (!upload) {
-      const planned = localDestination(localPath,actual,syncPlan ? listedTarget ?? null : undefined);
+      const planned = config.transferOption.localDestination ??
+        localDestination(localPath,actual,syncPlan ? listedTarget ?? null : undefined);
       planned.check(actual);
       config.transferOption.localDestination = planned;
       if (syncPlan && actual && security.conflictCheck && config.transferOption.reviews) syncPlan.downloads.push(async () => {
@@ -929,7 +930,8 @@ export { TransferOption, SyncOption, TransferDirection };
 
 export async function transfer(
   config: TransferHandleConfig<TransferOption>,
-  collect: (t: TransferTask) => void
+  collect: (t: TransferTask) => void,
+  downloadTarget?: Stats | null
 ) {
   if (accessesConflictState(config)) {
     return;
@@ -939,6 +941,9 @@ export async function transfer(
   );
   const transferOption = {
     ...config.transferOption,
+    localDestination: config.transferDirection === TransferDirection.REMOTE_TO_LOCAL &&
+      stat.type === FileType.File && downloadTarget !== undefined
+      ? localDestination(config.targetFsPath,downloadTarget ?? undefined) : undefined,
     fallbackMode: stat.mode,
     mtime: stat.mtime,
     atime: stat.atime,

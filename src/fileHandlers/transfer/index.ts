@@ -174,7 +174,7 @@ function createTransferHandle(direction: TransferDirection) {
           }
           const transferResult = await collectAndRun(this,lifecycle,scheduler, internal => {
             Object.assign(transferConfig.transferOption,internal);
-            return transfer(transferConfig, task => scheduler.add(task));
+            return transfer(transferConfig, task => scheduler.add(task), this.downloadTarget);
           });
 
           if (isUpload) {
