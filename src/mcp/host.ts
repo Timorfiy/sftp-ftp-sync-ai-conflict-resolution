@@ -108,7 +108,7 @@ export class McpHost {
         }
       });
   }
-  private authorize(p:Project,name:string,input:ToolData) {
+  private authorize(p:Project,name:string,input:ToolData,exchange:Parameters<Invoke>[0]) {
     const state = p.state();
     const legacy = legacyNames.includes(name) && p.legacyFiles;
     if (input.sessionId && input.sessionId !== p.sessionId) blocked('session_revoked','This is no longer the selected session.');
@@ -124,7 +124,7 @@ export class McpHost {
     if (state === 'awaitingGrant') blocked('grant_required','Grant access for the current session.',nextSteps[state]);
     if (!legacy && !input.sessionId) blocked('session_required','Pass the session ID from get_capabilities.');
     if (!legacy && changes.has(name) && !input.requestId) blocked('request_id_required','Use a fresh UUID for this request.');
-    if (p.switching && !continuation.has(name) && !(p.finishing && (
+    if (p.switching && !continuation.has(name) && !this.operations.isRepeat(p,exchange,name,input) && !(p.finishing && (
       name.startsWith('conflicts_') || (name === 'db_transaction' && input.action !== 'begin')))) {
       blocked('switch_pending','A profile switch is pending. Finish or cancel the existing task.');
     }
@@ -194,7 +194,7 @@ export class McpHost {
         {connections:candidates.map(summary)});
     }
     if (name === 'get_capabilities') return {data:capabilities(p,this.handlers.remote)};
-    this.authorize(p,name,input);
+    this.authorize(p,name,input,exchange);
     const guard = p.guard(p.generation,true);
     const check = () => {
       exchange.check();

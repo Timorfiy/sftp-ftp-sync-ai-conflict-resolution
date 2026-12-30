@@ -131,6 +131,7 @@ export interface ServiceConfig
   ignore?: ((fsPath: string) => boolean) | null;
   /** Issued after resolution, never inherited from project JSON. */
   assertCurrent?: (localPath?: string) => void;
+  ownsLocalPath?: (file: string) => boolean;
   targetId?: string;
   targetProfile?: string | null;
   privateBackupConfirmed?: boolean;
@@ -308,8 +309,12 @@ export interface ServiceAccess {
 
 export default class FileService {
   access?: ServiceAccess;
+  /** Resolved by the live registry. A more specific context owns its entire subtree. */
+  ownsLocalPath?: (file: string) => boolean;
   // Remote profiles are self-contained owner records. Only Local JSON uses inheritance.
   completeProfiles = false;
+  readonly dependencies = new Set<string>();
+  usesEditorRemote = false;
   get profile(): string | null {
     return this.access ? this.access.profile : this._config.defaultProfile || app.state.profile || null;
   }
@@ -546,7 +551,7 @@ export default class FileService {
     removeRemoteFs(hostInfo);
   }
 
-  getConfig(useProfile = this.profile): ServiceConfig {
+  getConfig(useProfile = this.profile, recordDependencies = false): ServiceConfig {
     let config = this._config;
     const hasProfile =
       config.profiles && Object.keys(config.profiles).length > 0;
@@ -565,7 +570,8 @@ export default class FileService {
       config = this.completeProfiles ? profile : mergeProfile(config, profile);
     }
 
-    const completeConfig = getCompleteConfig(config, this.workspace);
+    if (recordDependencies && config.remote) this.usesEditorRemote = true;
+    const completeConfig = getCompleteConfig(config, this.workspace, recordDependencies ? this.dependencies : undefined);
     const error =
       this._configValidator && this._configValidator(completeConfig);
     if (error) {
@@ -637,6 +643,7 @@ export default class FileService {
     if (serviceConfig.protocol === 'ftp') {
       serviceConfig.concurrency = 1;
     }
+    serviceConfig.ownsLocalPath = this.ownsLocalPath;
     serviceConfig.ignore = this._createIgnoreFn(fileServiceConfig);
 
     return serviceConfig;

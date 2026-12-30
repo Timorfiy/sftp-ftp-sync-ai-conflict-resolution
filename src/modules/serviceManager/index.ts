@@ -90,6 +90,7 @@ export function createFileService(config: any, workspace: string, attach?: (serv
       entries.add(service);
       byRoot.set(key, entries);
       serviceManager.add(key, entries);
+      service.ownsLocalPath = file => localService(file,service) === service;
       if (entries.size === 1) service.setWatcherService(watcherService);
       else watcherService.dispose(normalizedBasePath);
     }
@@ -114,28 +115,22 @@ export function createFileService(config: any, workspace: string, attach?: (serv
 }
 
 export function getFileService(uri: Uri): FileService {
-  let fileService;
-  if (UResource.isRemote(uri)) {
-    const remoteRoot = app.remoteExplorer.findRoot(uri);
-    if (remoteRoot) {
-      fileService = remoteRoot.explorerContext.fileService;
-    }
-  } else {
-    const key = normalizePathForTrie(uri.fsPath);
-    const entries = serviceManager.findPrefix(key);
-    if (entries?.size === 1) fileService = entries.values().next().value;
-    else if (entries?.size) {
-      const explicit = activeScope()?.service;
-      if (explicit && entries.has(explicit)) fileService = explicit;
-    }
-    const length = fileService ? localPathKey(fileService.baseDir).length : 0;
-    for (const roots of invalid.values()) {
-      for (const root of roots) {
-        if (root.length >= length && (key === root || key.startsWith(root + path.sep))) return undefined as any;
-      }
+  if (UResource.isRemote(uri)) return app.remoteExplorer.findRoot(uri)?.explorerContext.fileService as FileService;
+  return localService(uri.fsPath,activeScope()?.service) as FileService;
+}
+
+function localService(file: string, explicit?: FileService): FileService | undefined {
+  const key = normalizePathForTrie(file);
+  const entries = serviceManager.findPrefix(key);
+  const fileService = entries?.size === 1 ? entries.values().next().value :
+    explicit && entries?.has(explicit) ? explicit : undefined;
+  if (!fileService) return;
+  const length = localPathKey(fileService.baseDir).length;
+  for (const roots of invalid.values()) {
+    for (const root of roots) {
+      if (root.length >= length && (key === root || key.startsWith(root + path.sep))) return;
     }
   }
-
   return fileService;
 }
 

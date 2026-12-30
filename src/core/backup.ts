@@ -582,19 +582,30 @@ export async function deleteManagedBackup(ctx: BackupContext, file: string, id: 
   await setBackupEntries(ctx.config, copy.history, entries.filter(row => row.id !== id));
 }
 
-async function finishCopy(ctx: BackupContext, history: BackupHistory, id: string, restoreId: string | undefined, outcome: CopyOutcome) {
+async function finishCopy(
+  ctx: BackupContext, history: BackupHistory, id: string, outcome: CopyOutcome | 'reviewed', restoreSource?: string
+) {
   if (outcome === 'unknown') return;
   const entries = await backupEntries(ctx.config, history);
-  const latest = entries.find(entry => entry.id === id);
-  if (!latest) throw backupUnavailable();
-  latest.protected = false;
+  const completed = entries.find(entry => entry.id === id);
+  if (!completed) throw backupUnavailable();
+  if (outcome === 'reviewed') ctx.config.assertCurrent?.();
+  completed.protected = false;
+  const latest = entries[entries.length - 1];
+  if (outcome === 'unchanged' && restoreSource) latest.preferredId = restoreSource;
   await setBackupEntries(ctx.config, history, entries);
   // One pending operation protects both its source and rollback, including
   // after restart. Never prune by scanning arbitrary files in a shared folder.
   const limit = ctx.config.backup.versions;
   if (entries.some(entry => entry.protected) || entries.length <= limit || limit <= 0) return;
-  const keep = new Set([id]);
-  if (restoreId && limit > 1) keep.add(restoreId);
+  // Reviews may arrive out of order. Always give priority to the newest
+  // operation, not to the receipt that happened to be reviewed last.
+  // If the restore was refused C is still live. At limit one keep B.
+  // A confirmed replacement instead needs C for rollback. At two keep both.
+  const keep = new Set<string>();
+  for (const candidate of [latest.preferredId, latest.id, latest.restoreId]) {
+    if (candidate && keep.size < limit && entries.some(entry => entry.id === candidate)) keep.add(candidate);
+  }
   const candidates = entries.map(entry => ({
     entry: { fspath: entry.id }, timestamp: new Date(entry.time), priority: entry.priority,
   }));
@@ -634,6 +645,8 @@ export async function prepareBackup(
   const storage = await checkBackupLocation(ctx, true);
   const history = await activeHistory(config, file);
   const entries = await backupEntries(config, history);
+  const restoreId = options.restoreId === 'legacy' ? undefined : options.restoreId;
+  if (restoreId && !entries.some(entry => entry.id === restoreId)) throw backupUnavailable();
   const id = randomUUID();
   const destination = storage.pathResolver.join(storage.root, id + '.bak');
   const required = !!(options.deleting || options.restoreId || ctx.remoteMode || config.remoteMode);
@@ -649,13 +662,32 @@ export async function prepareBackup(
   }
   const entry: BackupEntry = {
     id, time: Date.now(), size: result.size, sha256: result.sha256,
-    priority: options.priority || 'normal', protected: true,
+    priority: options.priority || 'normal', protected: true, restoreId,
   };
   await setBackupEntries(config, history, [...entries, entry]);
   return {
     id, sha256: entry.sha256,
-    finish: outcome => finishCopy(ctx, history, id, options.restoreId, outcome),
+    finish: outcome => finishCopy(ctx, history, id, outcome, restoreId),
   };
+}
+
+/** An absent target has no rollback to protect the history. Pin the verified
+ * source itself and put its existing ID in the journal before opening a file. */
+export async function protectRestoreSource(
+  ctx: BackupContext, file: string, id: string, sha256: string
+): Promise<PreparedBackup> {
+  for (const history of await backupHistories(ctx.config, file)) {
+    const entries = await backupEntries(ctx.config, history);
+    const selected = entries.find(entry => entry.id === id);
+    if (!selected) continue;
+    if (selected.sha256 !== sha256) throw backupUnavailable();
+    if (selected.protected) throw codeError('backup_protected', 'Review the unfinished operation before restoring this backup.');
+    ctx.config.assertCurrent?.();
+    selected.protected = true;
+    await setBackupEntries(ctx.config, history, entries);
+    return { id, sha256, finish: outcome => finishCopy(ctx, history, id, outcome, id) };
+  }
+  throw backupUnavailable();
 }
 
 /** Return a private streamable source. No FTP RETR/STOR interleaving and no
@@ -667,18 +699,31 @@ export async function snapshotBackup(fs: FileSystem, name: string, sha256: strin
   return { temp, release: () => localFs.unlink(temp) };
 }
 
-export async function releaseReviewedBackup(config: ServiceConfig, remotePath: string, backupId: string): Promise<void> {
-  const release = reservePaths(config, [remotePath]);
-  try {
-    for (const history of await backupHistories(config, remotePath)) {
-      const entries = await backupEntries(config, history);
-      const reviewed = entries.find(entry => entry.id === backupId);
-      if (!reviewed) continue;
-      reviewed.protected = false;
-      await setBackupEntries(config, history, entries);
+export async function releaseReviewedBackup(
+  config: ServiceConfig, remotePath: string, backupId: string, context?: BackupContext
+): Promise<void> {
+  config.assertCurrent?.();
+  assertChild(config.remotePath, remotePath);
+  if (!context && !(config.remoteMode && config.backup.location === 'local')) throw backupUnavailable();
+  if (context && (context.config.targetId !== config.targetId || context.config.remotePath !== config.remotePath ||
+      context.config.backup.location !== config.backup.location || context.config.backup.folder !== config.backup.folder)) {
+    throw backupUnavailable();
+  }
+  const ctx = context ? { ...context, config } : { config, localBasePath: backupPrivateRoot(), remoteFs: localFs };
+  for (const history of await backupHistories(config, remotePath, backupId)) {
+    const entries = await backupEntries(config, history);
+    if (!entries.some(entry => entry.id === backupId)) continue;
+    const release = reservePaths(config, [history.originalPath]);
+    try {
+      // The path could have moved while its index was being read. Never
+      // prune a different incarnation at the old name or under a stale lock.
+      const { copy } = await requireManagedBackup(ctx, history.originalPath, backupId);
+      if (copy.history.id !== history.id) throw backupUnavailable();
+      await finishCopy(ctx, history, backupId, 'reviewed');
       return;
-    }
-  } finally { release(); }
+    } finally { release(); }
+  }
+  throw backupUnavailable();
 }
 
 /**

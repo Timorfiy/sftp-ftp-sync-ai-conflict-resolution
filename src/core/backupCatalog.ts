@@ -11,12 +11,18 @@ export interface BackupEntry {
   sha256: string;
   protected: boolean;
   priority: 'normal' | 'conflict';
+  /** Source of a restore; this entry is the independently verified rollback. */
+  restoreId?: string;
+  /** A failed restore can outlive an earlier hold. Preserve its chosen source first. */
+  preferredId?: string;
 }
 
 export interface BackupHistory {
   id: string;
   originalPath: string;
   deleted: boolean;
+  /** A pending journal step keeps its original path when its file moves. */
+  movedReviews?: string[];
 }
 
 interface Catalog {
@@ -80,7 +86,9 @@ async function readIndex(config: ServiceConfig, listing = false): Promise<Catalo
   const data = JSON.parse(checked.data.toString('utf8')) as Catalog;
   if (data.target !== config.targetId || !Array.isArray(data.histories)) throw invalidCatalog();
   for (const row of data.histories) {
-    if (!uuid.test(row.id) || typeof row.originalPath !== 'string' || typeof row.deleted !== 'boolean') throw invalidCatalog();
+    if (!uuid.test(row.id) || typeof row.originalPath !== 'string' || typeof row.deleted !== 'boolean' ||
+        (row.movedReviews !== undefined && (!Array.isArray(row.movedReviews) ||
+          row.movedReviews.some(id => !uuid.test(id))))) throw invalidCatalog();
     assertChild(config.remotePath, row.originalPath);
   }
   if (listing) lastListing = {file,serverRoot:config.remotePath,sha256:checked.sha256,data};
@@ -91,10 +99,12 @@ function invalidCatalog(): Error {
   return codeError('backup_unavailable', 'The backup index is damaged. Keep the saved copies and restore the private index.');
 }
 
-export async function backupHistories(config: ServiceConfig, file?: string): Promise<BackupHistory[]> {
+export async function backupHistories(config: ServiceConfig, file?: string, reviewId?: string): Promise<BackupHistory[]> {
   if (!config.targetId || !config.backup) return [];
   const { histories } = await readIndex(config,true);
-  return histories.filter(row => file ? row.originalPath === file : row.deleted).map(row=>({...row}));
+  return histories.filter(row => file
+    ? row.originalPath === file || (reviewId && row.movedReviews?.includes(reviewId))
+    : row.deleted).map(({ id, originalPath, deleted }) => ({ id, originalPath, deleted }));
 }
 
 export async function activeHistory(config: ServiceConfig, file: string): Promise<BackupHistory> {
@@ -125,6 +135,8 @@ export async function recordBackupChange(config: ServiceConfig, from: string, to
         const next = to + history.originalPath.slice(from.length);
         const previous = index.histories.find(row => row.originalPath === next && !row.deleted);
         if (previous && previous !== history) previous.deleted = true;
+        const held = (await backupEntries(config, history)).filter(entry => entry.protected);
+        history.movedReviews = held.length ? held.map(entry => entry.id) : undefined;
         history.originalPath = next;
       } else {
         history.deleted = true;
@@ -151,7 +163,9 @@ export async function backupEntries(config: ServiceConfig, history: BackupHistor
   if (data === undefined) return [];
   if (data.history !== history.id || !Array.isArray(data.entries) || data.entries.some(entry =>
     !uuid.test(entry.id) || !sha.test(entry.sha256) || !Number.isSafeInteger(entry.size) ||
-    entry.size < 0 || !Number.isSafeInteger(entry.time) || typeof entry.protected !== 'boolean')) {
+    entry.size < 0 || !Number.isSafeInteger(entry.time) || typeof entry.protected !== 'boolean' ||
+    (entry.restoreId !== undefined && (!uuid.test(entry.restoreId) || entry.restoreId === entry.id)) ||
+    (entry.preferredId !== undefined && !uuid.test(entry.preferredId)))) {
     throw invalidCatalog();
   }
   return data.entries;

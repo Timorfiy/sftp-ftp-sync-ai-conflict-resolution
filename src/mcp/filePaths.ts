@@ -155,7 +155,7 @@ async function entry(fs: FileSystem, name: string, casePeer?: string): Promise<F
       if (alias && (!casePeer || alias.name !== posix.basename(casePeer))) {
         throw new FileCheckError('Another remote entry differs only by spelling or case.');
       }
-      if (fs instanceof FTPFileSystem && !alias && !await fs.confirmsMissing(name)) {
+      if (fs instanceof FTPFileSystem && !await fs.confirmsMissing(name)) {
         throw new FileCheckError('FTP listing and SIZE disagree. Cannot safely determine file identity.');
       }
       return undefined;

@@ -129,7 +129,7 @@ export class RemoteMcp {
     return remoteFiles(p,{owner:ctx.owner,ownerSignal:ctx.ownerSignal,signal:ctx.signal,check,
       encoding:file=>textEncoding(p,file)});
   }
-  private async refresh(p:Project, file:string, bytes?:Buffer) {
+  private async refresh(p:Project, file:string, bytes?:Buffer|null) {
     try { await this.documents.changed(p,file,bytes); }
     catch {
       const trace = currentTrace();
@@ -299,7 +299,7 @@ export class RemoteMcp {
           await this.refresh(p,to);
         } else Object.assign(result,await files.remove(from,revision));
         ++confirmed;
-        await this.refresh(p,from);
+        await this.refresh(p,from,null);
       } catch (e) {
         const error=failure(e);
         const status = error.status === 'unknown' ? 'unknown' : error.status === 'cancelled' ? 'cancelled'

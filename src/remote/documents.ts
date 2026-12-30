@@ -297,7 +297,11 @@ export class RemoteDocuments implements vscode.Disposable {
     const original = this.cache.get(cacheId(b));
     const { text } = decodeText(content.local, content.encoding);
     const saved = await this.cache.update(b, () => content, check);
-    if (saved !== original) await this.provider.refresh(saved, text, discardVersion);
+    // Reload and Discard can target editor-only input. Identical cached bytes
+    // still require replacing the exact document version the owner approved.
+    if (saved !== original || (discardVersion !== undefined && this.provider.document(saved)?.isDirty)) {
+      await this.provider.refresh(saved, text, discardVersion);
+    }
     return saved;
   }
 
@@ -320,7 +324,7 @@ export class RemoteDocuments implements vscode.Disposable {
     try {
       const check = this.guard(p, b);
       const unchanged = previous ? this.provider.checkpoint(previous) : () => {
-        if (this.cache.get(id)) fail('local_changed');
+        if (this.cache.get(id) || this.provider.document(b)?.isDirty) fail('local_changed');
       };
       const server = await this.read(p, b);
       let encoding = textEncoding(p, file);
@@ -344,10 +348,11 @@ export class RemoteDocuments implements vscode.Disposable {
   }
 
   assertClean(p: Project, file: string) {
-    const id = cacheId(binding(p, file));
+    const b = binding(p, file);
+    const id = cacheId(b);
     const meta = this.cache.get(id);
     if (this.opening.has(id) || this.publishing.has(id) || this.cache.busy(id) ||
-      (meta && (meta.status !== 'clean' || this.provider.document(meta)?.isDirty))) fail('dirty_remote_buffer');
+      (meta && meta.status !== 'clean') || this.provider.document(b)?.isDirty) fail('dirty_remote_buffer');
   }
 
   async savedConflict(p: Project, file: string): Promise<Buffer | undefined> {
@@ -358,8 +363,27 @@ export class RemoteDocuments implements vscode.Disposable {
     if (this.target(meta) === p && textEncoding(p, file) === meta.encoding) return copy.local;
   }
 
-  /** A failed editor refresh cannot change the confirmed result of a transfer. */
-  async changed(p: Project, file: string, bytes?: Buffer): Promise<void> {
+  private async forgetRemoved(p: Project, meta: Metadata) {
+    const id = cacheId(meta);
+    // Keep the clean base just until unlink completes. An editor event can
+    // arrive after the last synchronous check but before the filesystem reply.
+    const copy = this.provider.document(meta) && await this.cache.read(meta);
+    await this.cache.remove(meta, () => {
+      requireTrust();
+      if (this.target(meta) !== p || this.provider.document(meta)?.isDirty ||
+        this.opening.has(id) || this.publishing.has(id)) fail('local_changed');
+    });
+    if (copy && this.provider.document(meta)?.isDirty) {
+      const restored = await this.cache.update(meta, () => ({
+        local: copy.local, base: copy.base, encoding: meta.encoding, status: 'conflict',
+      }),
+        () => { if (this.cache.get(id) || !this.owner(meta)) fail('local_changed'); });
+      this.notify(restored);
+    } else this.provider.removed(meta);
+  }
+
+  /** null is a confirmed removal. An omitted payload requests a normal refresh. */
+  async changed(p: Project, file: string, bytes?: Buffer | null): Promise<void> {
     const id = cacheId(binding(p, file));
     this.versions.delete(id);
     let meta: Metadata | undefined;
@@ -370,6 +394,7 @@ export class RemoteDocuments implements vscode.Disposable {
         await this.mark(meta, 'conflict');
         return;
       }
+      if (bytes === null) return await this.forgetRemoved(p, meta);
       const current = meta;
       if (!this.provider.isOpen(meta)) {
         await this.cache.remove(meta, () => { if (this.inUse(current)) fail('local_changed'); });
@@ -378,13 +403,24 @@ export class RemoteDocuments implements vscode.Disposable {
       }
       const check = this.guard(p, meta);
       const unchanged = this.provider.checkpoint(meta);
-      const local = bytes ?? (await this.read(p, meta)).bytes;
+      let local = bytes;
+      if (!local) {
+        try { local = (await this.read(p, meta)).bytes; }
+        catch (error) {
+          if (error.code !== 'not_found') throw error;
+          check();
+          unchanged();
+          return await this.forgetRemoved(p, meta);
+        }
+      }
       await this.install(meta, { local, base: local, encoding: textEncoding(p, file) }, () => { check(); unchanged(); });
     } catch (error) {
-      if (meta && this.owner(meta)) {
+      if (meta && this.owner(meta) && (bytes !== null || error.code === 'local_changed')) {
         await this.mark(meta, error.code === 'local_changed' ? 'conflict' : 'verify').catch(() => undefined);
       }
-      if (!this.disposed) void vscode.window.showWarningMessage('The server changed. Review the cached document before saving.');
+      if (!this.disposed) void vscode.window.showWarningMessage(bytes === null ?
+        'The server file was removed. Keep new edits and review the cached document.' :
+        'The server changed. Review the cached document before saving.');
     }
   }
 
@@ -620,11 +656,7 @@ export class RemoteDocuments implements vscode.Disposable {
     check();
     const { base } = await this.cache.read(meta);
     this.versions.delete(cacheId(meta));
-    const prior = this.cache.get(cacheId(meta));
-    const restored = await this.install(meta, { base, local: base, encoding: meta.encoding }, check, version);
-    if (prior === restored && this.provider.document(meta)?.isDirty) {
-      await this.provider.refresh(restored, decodeText(base, meta.encoding).text, version);
-    }
+    await this.install(meta, { base, local: base, encoding: meta.encoding }, check, version);
   }
 
   private state(meta: Metadata): State | undefined {

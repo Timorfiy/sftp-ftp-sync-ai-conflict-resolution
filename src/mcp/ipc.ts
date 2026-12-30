@@ -20,6 +20,8 @@ export interface Exchange {
   readonly owner: string;
   readonly channel: Channel;
   readonly signal: AbortSignal;
+  /** Settles after this call's last access check and local write attempt. */
+  readonly replied?: Promise<void>;
   check(): void;
 }
 export interface Delivery {
@@ -167,7 +169,8 @@ export async function listen(invoke: Invoke, mismatch: () => void = () => undefi
       }
       const {sequence,name,input} = parsed.data;
       ++pending;
-      const active = exchange;
+      let finishReply!: () => void;
+      const active = {...exchange, replied:new Promise<void>(resolve => { finishReply = resolve; })};
       void Promise.resolve().then(async () => {
         check();
         const result = await invoke(active,name,validateCall(name,input));
@@ -178,7 +181,7 @@ export async function listen(invoke: Invoke, mismatch: () => void = () => undefi
         if (!socket.destroyed && !socket.writableEnded) {
           try { send({sequence,data:rejected(error)}); } catch { socket.destroy(); }
         }
-      }).finally(()=>{--pending;});
+      }).finally(()=>{ finishReply(); --pending; });
     });
   });
   await new Promise<void>((resolve,reject)=>{

@@ -146,7 +146,10 @@ export class ActivityStore {
     const now = this.clock();
     const key = JSON.stringify([connection.key, label, origin]);
     const previous = this.groups.get(this.background.get(key) || '');
-    if (origin !== 'manual' && previous && !previous.cancelRequested && !groupAttentionCount(previous) && now - previous.lastArrivalAt <= 1000) {
+    // Independent MCP invocations are separately cancellable even when two
+    // requests use the same tool on the same connection in the same second.
+    const background = !owner && (origin === 'watcher' || origin === 'save' || origin === 'open');
+    if (background && previous && !previous.cancelRequested && !groupAttentionCount(previous) && now - previous.lastArrivalAt <= 1000) {
       previous.endedAt = undefined;
       previous.updatedAt = now;
       previous.lastArrivalAt = now;
@@ -158,7 +161,7 @@ export class ActivityStore {
       items: new Map(), connections: new Map(), issues: [], issueConnections: new Map(), issueContexts: new Map(), cancellations: new Set(),
     };
     this.groups.set(group.id, group);
-    if (origin !== 'manual') this.background.set(key, group.id);
+    if (background) this.background.set(key, group.id);
     return group;
   }
   discover(group: ActivityGroup, connection: ActivityConnection, kind: ActivityKind, localPath: string, remotePath: string, index?: number): ActivityItem {

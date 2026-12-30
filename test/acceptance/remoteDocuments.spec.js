@@ -8,6 +8,7 @@ jest.mock('../../src/remote/files', () => ({ remoteFiles: jest.fn() }));
 const ui = require('vscode');
 const { remoteFiles } = require('../../src/remote/files');
 const { RemoteDocuments } = require('../../src/remote/documents');
+const { removeRemoteFile, renameRemoteFile } = require('../../src/remote/fileActions');
 const { codeError, digest } = require('../../src/access/storage');
 const { encodeText, textEncoding } = require('../../src/remote/text');
 
@@ -62,7 +63,7 @@ describe('Remote document state and controlled provider races', () => {
     writes = [];
     service = {
       read: jest.fn(async name => snapshot(name)),
-      stat: jest.fn(async name => files.has(name) ? snapshot(name) : undefined),
+      stat: jest.fn(async name => files.has(name) ? {...snapshot(name),type:'file'} : undefined),
       write: jest.fn(async (name, bytes, options) => {
         if (options.mode !== 'replace' || options.expectedRevision !== snapshot(name).revision) {
           throw codeError('stale_revision', 'Changed');
@@ -189,6 +190,22 @@ describe('Remote document state and controlled provider races', () => {
     expect(service.write).toHaveBeenCalledTimes(1);
   });
 
+  test.each(['reloadFromServer','discardLocalChanges'])(
+    'T48: %s replaces editor-only input after confirmation even when cached and published bytes match', async command => {
+      await docs.open(project,file);
+      ui.replace('new keyboard input');
+      await ui.call(command);
+      expect(ui.current().text).toBe('new keyboard input');
+      expect(ui.current().isDirty).toBe(true);
+      ui.answers.push(command === 'reloadFromServer' ? 'Reload from Server' : 'Discard Local Changes');
+      await ui.call(command);
+      expect(ui.current().text).toBe(original.replace(/\r\n/g,'\n'));
+      expect(ui.current().isDirty).toBe(false);
+      expect(docs.list(project)).toEqual([]);
+      expect(files.get(file).equals(Buffer.from(original))).toBe(true);
+      expect(writes).toEqual([]);
+    });
+
   test('T48: a reload racing newer keyboard input never replaces that input', async () => {
     await docs.open(project, file);
     const started = deferred(), gate = deferred();
@@ -203,6 +220,19 @@ describe('Remote document state and controlled provider races', () => {
     expect(writes).toEqual([]);
     expect(ui.failures.at(-1)).toMatch(/changed/);
   });
+
+  test.each([['utf-8',false],['utf-8',true],['windows-1251',false]])(
+    'T20: a whole-document formatter prepends one LF without shifting existing breaks in %s BOM %s',
+    async (encoding,bom) => {
+      project.saved.encoding = encoding;
+      files.set(file, encodeText(original,encoding,bom));
+      await docs.open(project,file);
+      await docs.provider.opened.get(ui.current().uri.authority).ready;
+      ui.replace('line\n'+ui.current().getText());
+      expect(await ui.current().save()).toBe(true);
+      await ui.call('saveToServer');
+      expect(files.get(file)).toEqual(encodeText('line\n'+original,encoding,bom));
+    });
 
   test('T20: an unrepresentable Auto Save preserves the last valid bytes and the input in the editor', async () => {
     project.saved.encoding = 'windows-1251';
@@ -231,6 +261,123 @@ describe('Remote document state and controlled provider races', () => {
     expect(ui.current().getText()).toBe(original.replace(/\r\n/g, '\n'));
     expect(service.read).toHaveBeenCalledTimes(1);
   });
+
+  test.each(['delete','move'])('T22: confirmed %s retires only the clean source and permits a new file at that name', async action => {
+    const to='other/renamed.php';
+    Object.assign(project.config,{host:'127.0.0.1',port:22,username:'test',remotePath:'/site',
+      backup:{enabled:false,versions:0,location:'local',onDelete:false}});
+    project.refresh=jest.fn();
+    service.remove=jest.fn(async name=>{files.delete(name);return {status:'deleted'};});
+    service.move=jest.fn(async(from,target)=>{
+      files.set(target,files.get(from));files.delete(from);return {status:'moved'};
+    });
+    await docs.open(project,file);
+    const stale=ui.current().uri;
+    await docs.provider.opened.get(stale.authority).ready;
+    const deleted=[];
+    const subscription=ui.provider.onDidChangeFile(events=>deleted.push(...events));
+    const oldInput=ui.window.showInputBox;
+    try {
+      if(action==='move'){
+        ui.window.showInputBox=async()=>to;
+        ui.answers.push('Move File');
+        await renameRemoteFile(project,docs,file);
+        expect(files.get(to)).toEqual(Buffer.from(original));
+      }else{
+        ui.answers.push('Delete File');
+        await removeRemoteFile(project,docs,file);
+      }
+    } finally {ui.window.showInputBox=oldInput;subscription.dispose();}
+    expect(project.refresh).toHaveBeenCalledTimes(1);
+    expect(deleted).toEqual([{type:ui.FileChangeType.Deleted,uri:stale}]);
+    expect(service.read).toHaveBeenCalledTimes(1);
+    expect(files.has(file)).toBe(false);
+    expect(docs.list(project)).toEqual([]);
+    expect(docs.activeFile()).toBeUndefined();
+    await expect(ui.provider.readFile(stale)).rejects.toThrow();
+    expect(()=>docs.assertClean(project,file)).not.toThrow();
+    files.set(file,Buffer.from('different server file'));
+    await docs.open(project,file);
+    await ui.settle();
+    expect(ui.current().getText()).toBe('different server file');
+    expect(docs.list(project)).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+
+  test('T22: a clean source with a definite not_found does not need verification', async()=>{
+    await docs.open(project,file);
+    files.delete(file);
+    await docs.changed(project,file);
+    expect(docs.list(project)).toEqual([]);
+    expect(()=>docs.assertClean(project,file)).not.toThrow();
+  });
+
+  test('T22: an unavailable source is not proof of deletion', async()=>{
+    await docs.open(project,file);
+    service.read.mockRejectedValueOnce(codeError('permission_denied','Unavailable'));
+    await docs.changed(project,file);
+    expect(docs.list(project)[0].status).toBe('verify');
+    expect(()=>docs.assertClean(project,file)).toThrow(error('dirty_remote_buffer'));
+    expect(ui.current().getText()).toBe(original.replace(/\r\n/g,'\n'));
+  });
+
+  test('T22: closing a clean tab during removal does not create a conflict',async()=>{
+    await docs.open(project,file);
+    await docs.provider.opened.get(ui.current().uri.authority).ready;
+    files.delete(file);
+    const remove=docs.cache.remove.bind(docs.cache);
+    jest.spyOn(docs.cache,'remove').mockImplementationOnce(async(...args)=>{
+      ui.close();
+      await remove(...args);
+    });
+    await docs.changed(project,file,null);
+    expect(docs.list(project)).toEqual([]);
+    expect(()=>docs.assertClean(project,file)).not.toThrow();
+    expect(ui.failures).toEqual([]);
+  });
+
+  test('T22: a failed cache cleanup never turns confirmed absence into an uncertain server effect',async()=>{
+    await docs.open(project,file);
+    await docs.provider.opened.get(ui.current().uri.authority).ready;
+    files.delete(file);
+    jest.spyOn(docs.cache,'remove').mockRejectedValueOnce(codeError('EBUSY','Busy'));
+    await docs.changed(project,file,null);
+    expect(ui.failures.at(-1)).toMatch(/server file was removed/i);
+    expect(docs.list(project)).toEqual([]);
+    expect(()=>docs.assertClean(project,file)).not.toThrow();
+    expect(writes).toEqual([]);
+  });
+
+  test.each(['before refresh','during cleanup','after last check'])(
+    'T22: input %s is preserved after a confirmed removal', async step=>{
+      await docs.open(project,file);
+      await docs.provider.opened.get(ui.current().uri.authority).ready;
+      files.delete(file);
+      const later='a newer draft';
+      const started=deferred(),wait=deferred();
+      const pause=async()=>{started.release();await wait.promise;};
+      const remove=docs.cache.remove.bind(docs.cache);
+      if(step==='before refresh')ui.replace(later);
+      else jest.spyOn(docs.cache,'remove').mockImplementationOnce(async(...args)=>{
+        if(step==='during cleanup')await pause();
+        await remove(...args);
+        if(step==='after last check')await pause();
+      });
+      const closing=docs.changed(project,file,null);
+      if(step!=='before refresh'){
+        try {await started.promise;ui.replace(later);}
+        finally {wait.release();}
+      }
+      await closing;
+      expect(ui.current().getText()).toBe(later);
+      expect(ui.current().isDirty).toBe(true);
+      expect(docs.list(project)[0].status).toBe('conflict');
+      expect(()=>docs.assertClean(project,file)).toThrow(error('dirty_remote_buffer'));
+      expect(await ui.current().save()).toBe(true);
+      expect(await docs.savedConflict(project,file)).toEqual(Buffer.from(later));
+      expect(files.has(file)).toBe(false);
+      expect(writes).toEqual([]);
+    });
 
   test('T25: known clean files update, but agent notifications cannot overwrite local changes', async () => {
     await docs.open(project, file);

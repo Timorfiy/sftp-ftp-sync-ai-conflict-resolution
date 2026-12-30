@@ -107,6 +107,12 @@ export class Job implements OperationContext {
     this.legacy = !project.isRemote && this.group === 'files';
     this.trace = new Trace(project.journal,project.traceTarget(),'AI',tool,()=>this.check(),
       {operationId:this.operationId,requestId:this.requestId});
+    if (this.group === 'db' && /^[a-f\d-]{36}$/i.test(input.databaseId)) {
+      this.trace.entry.databaseId = input.databaseId;
+      if (tool === 'db_transaction' && ['begin','commit','rollback'].includes(input.action)) {
+        this.trace.entry.transactionAction = input.action;
+      }
+    }
     const revoke = () => { this.controller.abort(); this.expire(); };
     this.ownerSignal.addEventListener('abort',revoke,{once:true});
     this.detach = () => {
@@ -145,6 +151,21 @@ export class Job implements OperationContext {
   async confirmed() {
     this.sent = false;
     await this.trace.mark(this.tool,'confirmed');
+  }
+  recordDatabaseOutcome(receipt: ToolData) {
+    if (this.group !== 'db') return;
+    // Whitelist primitive metadata. The transaction handle, SQL, parameters,
+    // rows and server messages are deliberately never copied to Activity.
+    const entry = this.trace.entry;
+    entry.transactionState = ['none','active','committed','rolledBack','unknown'].includes(receipt.transactionState)
+      ? receipt.transactionState : undefined;
+    entry.transactionChange = ['implicitCommit','ended','endedAfterError','restarted','boundaryRechecked','chained']
+      .includes(receipt.transactionChange) ? receipt.transactionChange : undefined;
+    entry.previousTransactionState = ['committed','rolledBack','unknown'].includes(receipt.previousTransactionState)
+      ? receipt.previousTransactionState : undefined;
+    entry.verified = receipt.verified === false ? false : undefined;
+    entry.verifyPreviousChanges = receipt.verifyPreviousChanges === true ? true : undefined;
+    entry.affectedRows = Number.isSafeInteger(receipt.affectedRows) && receipt.affectedRows >= 0 ? receipt.affectedRows : undefined;
   }
   async refused() {
     this.sent = false;
@@ -240,12 +261,28 @@ export class Job implements OperationContext {
     const cancelledBatch = this.legacy && Array.isArray(value.files) &&
       value.files.some((file:ToolData)=>file.status==='cancelled') &&
       value.files.every((file:ToolData)=>['cancelled','uploaded','deleted','moved','renamed'].includes(file.status));
-    const stoppedBeforeSend = this.signal.aborted && failed && !this.sent &&
+    const stoppedBeforeSend = this.signal.aborted && failed && !this.sent && !this.trace.entry.transactionState &&
       this.trace.entry.items.every(item=>['not_sent','skipped','conflict','refused'].includes(item.state));
-    const state = value.status === 'unknown' || value.unknown ? 'unknown'
+    // The client may disappear or lose access after the server acknowledged a
+    // statement. Delivery stays closed. Keep the known server result on disk.
+    const acknowledged = this.group === 'db' && this.trace.entry.items.some(item=>item.state==='confirmed');
+    const deliveryLost = acknowledged && this.ownerSignal.aborted;
+    const keepAcknowledgement = () => {
+      delete this.trace.entry.error;
+      this.trace.entry.interrupted = true;
+      this.trace.entry.warning ??= 'delivery_interrupted';
+      if (this.trace.entry.transactionState === 'active') this.trace.entry.verifyPreviousChanges = true;
+    };
+    if (deliveryLost) keepAcknowledgement();
+    const state = deliveryLost ? 'completed' : value.status === 'unknown' || value.unknown ? 'unknown'
       : stoppedBeforeSend || cancelledBatch || value.status === 'cancelled' ? 'cancelled'
         : value.status === 'denied' ? 'denied' : failed ? 'failed' : 'completed';
     if (!this.dryRun) await this.trace.finish(state);
+    if (!this.dryRun && acknowledged && !deliveryLost && this.ownerSignal.aborted) {
+      // The final flush is itself an asynchronous delivery boundary.
+      keepAcknowledgement();
+      await this.project.journal.save(this.trace.entry).catch(()=>{this.trace.entry.warning='activity_write_failed';});
+    }
     if (this.trace.entry.warning) value.warnings = [this.trace.entry.warning];
     this.progress = undefined;
     this.inFlight = false;
@@ -360,6 +397,11 @@ export class Operations {
     if (job?.owner === exchange.owner && local.includes(job.project)) return job.project;
     return undefined;
   }
+  isRepeat(project:Project, exchange:Exchange, name:string, input:ToolData) {
+    const receipt = input.requestId && this.receipts.get(input.requestId);
+    return !!receipt && !receipt.lifetime.aborted && receipt.owner===exchange.owner &&
+      receipt.session===project.sessionId && receipt.signature===normalizedRequest(name,input);
+  }
   private find(project: Project, exchange: Exchange, id: string, group: Group): Job {
     const job = this.jobs.get(id);
     if (!job) return missing();
@@ -420,7 +462,12 @@ export class Operations {
     this.jobs.set(job.operationId,job);
     if (input.requestId) this.receipts.set(input.requestId,{owner:job.owner,signature,session:job.session,operationId:job.operationId,lifetime:p.aiSignal});
     // Register the receipt synchronously, before any approval, I/O or queue wait.
-    void p.track(job.run(action,admission)).catch(()=>job.expire());
+    // Finish and Switch must not retire the generation between a confirmed
+    // transaction and the final IPC authorization check for that same call.
+    // Revocation and Emergency Disconnect still invalidate it synchronously.
+    const work = job.run(action,admission);
+    const completion = exchange.replied ? Promise.all([work,exchange.replied]).then(()=>undefined) : work;
+    void p.track(completion).catch(()=>job.expire());
     return {data:await job.wait(input.timeoutSeconds,true),check:job.checkAccess};
   }
 }

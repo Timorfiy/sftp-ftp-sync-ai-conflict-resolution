@@ -188,9 +188,8 @@ suite.each(pairs)('T24 %s with %s copies',(mode,location)=>{
         expect(unknown).toMatchObject({status:'unknown',items:[{state:'unknown',backupId:held.id}]});
         await expect(deleteManagedBackup(f.context(),absolute,chosen.id)).rejects.toMatchObject({code:'backup_protected'});
         expect(await f.bytes(file)).toEqual(B);
-        await releaseReviewedBackup(f.p.config,absolute,held.id);
-        const old=(await f.versionsFor(file)).find(copy=>copy.sha256===digest(A));
-        if(old)await deleteManagedBackup(f.context(),absolute,old.id);
+        await releaseReviewedBackup(f.p.config,absolute,held.id,f.context());
+        expect((await f.versionsFor(file)).some(copy=>copy.sha256===digest(A))).toBe(false);
       }
       const retained=await f.items(file);
       expect(retained.map(v=>v.sha256).sort()).toEqual([digest(B),digest(C)].sort());

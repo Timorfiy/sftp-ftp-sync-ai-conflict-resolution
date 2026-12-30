@@ -1,4 +1,5 @@
 import { backup, FileType, fileOperations, upath } from '../core';
+import { FTPFileSystem } from '../core/fs';
 import { assertChild, changeRemote, inspectPath } from '../core/fs/guardedPath';
 import { codeError } from '../access/storage';
 import { currentTrace } from '../access/trace';
@@ -63,7 +64,9 @@ export const renameRemote = createFileHandler<RenameOption>({
 
     const caseOnly = srcParent === destParent && src.toLowerCase() === dest.toLowerCase();
     const inspect = async (name: string) => {
-      if (caseOnly) {
+      // FTPFileSystem.lstat checks a missing exact spelling with SIZE. A
+      // case peer in LIST must not bypass that independent check.
+      if (caseOnly && !(remoteFs instanceof FTPFileSystem)) {
         await inspectPath(remoteFs, srcParent, FileType.Directory, check);
         const entries = await remoteFs.list(srcParent);
         if (!entries.some(entry => entry.name === upath.basename(name))) return;

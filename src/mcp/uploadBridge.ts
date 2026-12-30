@@ -73,7 +73,12 @@ export function planLocal(candidates: Project[], tool: string, input: ToolData):
     const sitePath = path.relative(p.service.baseDir,file).replace(/\\/g,'/');
     return {project:p,guard:p.guard(p.generation,true,p.sessionId,p.legacyFiles && !input.sessionId),file,relative,sitePath};
   });
-  const primary = explicit || targets.find(t=>t)?.project || (candidates.length===1 ? candidates[0] : undefined);
+  // An old, unscoped batch can include inaccessible paths. Its first path
+  // must not decide whether another eligible legacy service can participate.
+  const compatible = !input.sessionId && !explicit && targets.find(t=>t?.project.legacyFiles &&
+    ['granted','readyToConnect'].includes(t.project.state()));
+  const primary = explicit || (compatible && compatible.project) || targets.find(t=>t)?.project ||
+    (candidates.length===1 ? candidates[0] : undefined);
   if (!primary) throw new OperationError('connection_required','Choose an unambiguous Local service.','blocked');
   if (tool === 'upload_files') {
     const seen = new Set<string>();
@@ -141,7 +146,8 @@ export async function runLocal(plan:Plan, job:Job, runner:UploadRunner=runMcpUpl
   try {
     for (const [i,item] of data.files.entries()) {
       const target = targets[i];
-      if (!target || (!target.project.legacyFiles && target.project !== project) ||
+      if (!target || (target.project !== project && (!target.project.legacyFiles ||
+          !['granted','readyToConnect'].includes(target.project.state()))) ||
           !permitted(target.project,target.sitePath,job.tool)) {
         item.status = data.version === 1 ? 'skipped' : 'blocked';
         item.message = 'Excluded by project configuration or file permissions.';

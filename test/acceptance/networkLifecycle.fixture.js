@@ -89,7 +89,7 @@ async function quietLink(fixture) {
 }
 
 async function setup({mode='ftp',manual=true,remote=false,keepalive=0,timeout=4000,quiet=false,stall,legacyInterval,
-  hooks,watch=false,backup=false,loadBackup=false}={}) {
+  hooks,watch=false,backup=false,loadBackup=false,separateSsh,database}={}) {
   const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'net-state-'));
   const storage=path.join(root,'private'),folder=path.join(root,'workspace');
   await fs.mkdir(folder);await fs.mkdir(storage);
@@ -106,6 +106,7 @@ async function setup({mode='ftp',manual=true,remote=false,keepalive=0,timeout=40
   });
   const settings={protocol:ssh?'sftp':'ftp',name:'Network fixture',host:'127.0.0.1',port,
     username:box.credentials.username,password:'secretStorage',connectTimeout:timeout,keepalive,
+    ...(separateSsh?{ssh:separateSsh}:{}),
     ...(legacyInterval===undefined?{}:{ftpKeepAliveInterval:legacyInterval}),
     ...(secure?{secure:true,secureOptions:{ca:await fs.readFile(require.resolve('../fixtures/ftp-test-cert.pem'),'utf8')}}:{}),
     // The Windows loopback SFTP fixture reports 0666 for regular files.
@@ -147,7 +148,7 @@ async function setup({mode='ftp',manual=true,remote=false,keepalive=0,timeout=40
     const current=()=>({...base,sessionId:p.sessionId});
     async function sdk() {
       if(!host) {
-        host=new McpHost({all:[p],stores:[store]},{
+        host=new McpHost({all:[p],stores:[store]},{database,
           remote:new RemoteMcp({assertClean(){},list:()=>[],changed:async()=>{}}),
         });
         ipc=await listen(host.invoke);
@@ -187,4 +188,4 @@ async function scenario(config,action){
   try {return await action(f);} finally {await f.close();}
 }
 
-module.exports={setup,scenario,rounds,long,report,summarize,now,until,ui};
+module.exports={setup,scenario,rounds,long,report,summarize,now,until,ui,quietLink};

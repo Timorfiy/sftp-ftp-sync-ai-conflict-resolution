@@ -35,13 +35,22 @@ export interface Entry extends TraceTarget {
   reviewed?: boolean;
   exitCode?: number;
   affectedRows?: number;
+  databaseId?: string;
+  transactionAction?: 'begin' | 'commit' | 'rollback';
+  transactionState?: 'none' | 'active' | 'committed' | 'rolledBack' | 'unknown';
+  transactionChange?: 'implicitCommit' | 'ended' | 'endedAfterError' | 'restarted' | 'boundaryRechecked' | 'chained';
+  previousTransactionState?: 'committed' | 'rolledBack' | 'unknown';
+  verified?: false;
+  verifyPreviousChanges?: true;
+  interrupted?: true;
   cancelledItems?: number;
   warning?: string;
   error?: string;
   phase?: 'awaitingApproval' | 'running' | 'cancelRequested';
 }
-function needsReview(entry: Entry): boolean {
-  return !entry.reviewed && ['unknown', 'pending', 'conflict'].includes(entry.status);
+export function needsReview(entry: Entry): boolean {
+  return !entry.reviewed && (!!entry.interrupted || !!entry.verifyPreviousChanges ||
+    ['unknown', 'pending', 'conflict'].includes(entry.status));
 }
 function safePath(value: string) {
   return redactText(value.replace(/[\p{Cc}]/gu, '')).slice(0, 4096);
@@ -81,9 +90,13 @@ export class Journal {
       if (entry.status === 'pending') {
         for (const item of entry.items) if (item.state === 'sending') item.state = 'unknown';
         const confirmed = entry.items.filter(item => item.state === 'confirmed').length;
-        entry.status = (/^(ssh_|db_)/.test(entry.action) && confirmed > 0) || entry.items.some(item => item.state === 'unknown') ? 'unknown'
+        const missingOutcome = confirmed > 0 && (entry.action.startsWith('ssh_') ||
+          (entry.action.startsWith('db_') && !entry.transactionState));
+        entry.status = missingOutcome || entry.items.some(item => item.state === 'unknown') ? 'unknown'
           : entry.items.some(item => item.state === 'conflict') ? 'conflict'
             : confirmed > 0 ? (confirmed === entry.items.length ? 'completed' : 'partial') : 'cancelled';
+        if (entry.status === 'partial') entry.interrupted = true;
+        if (entry.transactionState === 'active' || entry.transactionState === 'unknown') entry.verifyPreviousChanges = true;
         entry.ended = Date.now();
         delete entry.phase;
         await writePrivate(this.file(id), entry);

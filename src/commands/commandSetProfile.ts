@@ -35,7 +35,7 @@ export function progressSummary(entries: Entry[], final = false) {
 export async function setProfile(project: Project, prepare?: () => Promise<void>,
   resources?: () => {tunnels:number; transactions:number}) {
   const profiles = project.service.getAvailableProfiles();
-  if (!profiles.length) {
+  if (!profiles.length && !project.missingProfile) {
     void vscode.window.showInformationMessage(project.label + ' · No other profile is configured.');
     return;
   }

@@ -1,4 +1,5 @@
 import type { Project } from './project';
+import type { Entry } from './trace';
 
 export const displayPolicy: Record<string, string> = {
   onConnect:'On Connect', manual:'Manual', disabled:'Disabled', policyRequired:'not configured',
@@ -23,6 +24,34 @@ export function compactName(name:string, max=20) {
 export function treeCaption(project: Project) {
   return [project.environment,compactName(project.saved.label,18),
     project.profile && project.profile!==project.environment ? compactName(project.profile,14) : undefined].filter(Boolean).join(' · ');
+}
+export function automationSummary(project: Project) {
+  const {watcher,uploadOnSave} = project.config;
+  const upload = !!(watcher?.files && watcher.autoUpload);
+  const remove = !!(watcher?.files && watcher.autoDelete);
+  const on = (value:unknown) => value ? 'on' : 'off';
+  return {
+    files: ['Upload on save ' + on(uploadOnSave),'Watcher ' + on(upload || remove),
+      'Legacy MCP ' + (project.legacyFiles ? 'active (includes delete and move)' : 'off'),project.saved.encoding].join(' · '),
+    events: ['Watcher upload ' + on(upload),'delete ' + on(remove),'Auto rename ' + on(watcher?.autoRename)].join(' · '),
+    status: !project.canAutomate() ? 'Paused' : upload || remove || uploadOnSave || watcher?.autoRename ? 'Enabled' : 'Off',
+  };
+}
+
+export function outcomeDetails(entry: Entry) {
+  const label = (value: string) => value.replace(/([a-z])([A-Z])/g,'$1 $2').toLowerCase();
+  return [
+    entry.transactionAction?.toUpperCase(),
+    entry.transactionState && 'Transaction ' + label(entry.transactionState),
+    entry.transactionChange && label(entry.transactionChange),
+    entry.previousTransactionState && 'Previous transaction ' + label(entry.previousTransactionState),
+    entry.verified === false ? 'Not independently verified' : undefined,
+    entry.verifyPreviousChanges && 'Check prior changes',
+    entry.interrupted && (entry.status==='partial' ? 'Interrupted batch' : 'Review delivery'),
+    entry.affectedRows !== undefined ? entry.affectedRows + (entry.affectedRows===1?' row affected':' rows affected') : undefined,
+    entry.databaseId && 'Database ID ' + entry.databaseId,
+    entry.reviewed && 'Reviewed',
+  ].filter(Boolean).join(' · ');
 }
 
 /** Only display hints for this node. Actions always recheck the selected project. */

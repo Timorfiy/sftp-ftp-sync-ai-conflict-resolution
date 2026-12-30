@@ -650,13 +650,13 @@ const { activityStore } = require('../../src/modules/activity');
 const { recordRemoteBaseline, getRemoteBaseline, wasRemoteRemoved } = require('../../src/fileHandlers/transfer/remoteBaseline');
 const { createHash } = require('crypto');
 
-async function fileSession(protocol, options, run) {
+async function fileSession(protocol, options, run, ftpOptions = {}) {
   const temp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sftp-files-'));
   const root = path.join(temp, 'project');
   const second = path.join(temp, 'second');
   await Promise.all([root, second].map(dir => fs.promises.mkdir(dir)));
   const secure = protocol === 'ftps' ? true : protocol === 'implicit' ? 'implicit' : false;
-  const server = protocol === 'sftp' ? await startSFTPServer() : await startFTPServer({ secure });
+  const server = protocol === 'sftp' ? await startSFTPServer() : await startFTPServer({ secure, ...ftpOptions });
   const sandbox = server.sandbox;
   const config = {
     ...serviceConfig(protocol === 'sftp' ? protocol : 'ftp', server.port),
@@ -790,7 +790,7 @@ for (const protocol of ['ftp', 'sftp', 'ftps', 'implicit']) {
       expect(await call('delete_files', { paths })).toMatchObject({ ok: true, deleted: 1, notFound: 1 });
       expect(await call('delete_files', { paths })).toMatchObject({ ok: true, deleted: 0, notFound: 2 });
       expect(await fs.promises.readFile(path.join(root, rename[0].to), 'utf8')).toBe('edited bytes');
-    });
+    }, {exactSizeNames:true});
   }, 90000);
 }
 

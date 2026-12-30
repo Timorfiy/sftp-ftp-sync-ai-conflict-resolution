@@ -1,6 +1,6 @@
 'use strict';
 const {run,until}=require('./generationMatrix.fixture');
-const {uploadFile,sync2Remote}=require('../../src/fileHandlers/transfer');
+const {uploadFile,uploadFolder,sync2Remote}=require('../../src/fileHandlers/transfer');
 const {remoteBackupsProvider}=require('../../src/modules/remoteBackups');
 const restore=require('../../src/commands/commandRemoteBackupsRestore').default.handleCommand;
 const monitor=require('../../src/modules/fileActivityMonitor').default;
@@ -10,6 +10,54 @@ const suite=process.env.SFTP_SYNC_TEST_LAB?describe:describe.skip;
 jest.setTimeout(30000);
 
 suite('T44 lock scope on one OpenSSH endpoint',()=>{
+  test('L3 a folder conflict holds no path lock and rechecks the accepted remote bytes',()=>run(async f=>{
+    const a=await f.add('Primary','DEV',{conflict:true});
+    const sibling=await f.add('Second');
+    const sdk=await f.client();
+    await f.initialize();
+    await f.fx.sftp.mkdir(a.site+'/work');
+    await f.seed(a,'work/topic.txt','a different version on the server');
+    await a.text('work/topic.txt','draft');
+    const pending=uploadFolder(a.uri('work')).then(()=>true,error=>error.code);
+    await until(async()=>{
+      const {conflicts}=await sdk.call('conflicts_list',a.initial);
+      return conflicts?.some(row=>row.status==='pending');
+    },'waiting for the file decision');
+    const item=(await sdk.call('conflicts_list',a.initial)).conflicts[0];
+    const competitor=await sibling.text('work/other.txt','separate');
+    const outcome=await uploadFile(competitor).then(()=>true,error=>error.code);
+    const prepared=await sdk.change('conflicts_submit_local',a.initial,{
+      conflictId:item.conflictId,expectedRevision:item.revision,
+      expectedLocalSha256:item.local.sha256,content:'owner-merged'});
+    expect(prepared.ok).toBe(true);
+    const finished=await sdk.change('conflicts_resolve',a.initial,{
+      conflictId:item.conflictId,expectedRevision:prepared.revision,action:'upload'});
+    expect(finished.ok).toBe(true);
+    expect(await pending).toBe(true);
+    expect(outcome).toBe(true);
+    expect((await f.data('work/other.txt')).toString()).toBe('separate');
+    expect((await f.data('work/topic.txt')).toString()).toBe('owner-merged');
+  }));
+
+  test('L4 a rejected pre-upload hook never reserves a whole folder while awaiting approval',()=>run(async f=>{
+    const a=await f.add('Primary');
+    const sibling=await f.add('Second');
+    await f.fx.sftp.mkdir(a.site+'/work');
+    await a.text('work/topic.txt','draft');
+    a.service._config.hooks={preUpload:'node --version'};
+    const gate=f.barrier();
+    f.ui.decide=async()=>{await gate.pause();return undefined;};
+    const pending=uploadFolder(a.uri('work')).then(()=>true,()=>false);
+    await gate.waiting;
+    const competitor=await sibling.text('work/other.txt','separate');
+    const outcome=await uploadFile(competitor).then(()=>true,error=>error.code);
+    gate.release();
+    expect(await pending).toBe(false);
+    expect(outcome).toBe(true);
+    expect(a.writes).toHaveLength(0);
+    expect((await f.data('work/other.txt')).toString()).toBe('separate');
+  }));
+
   test('L1 manual holder excludes manual writes, save, watcher, MCP, restoration and sync across roots',()=>run(async f=>{
     const a=await f.add('Primary','DEV',{backups:true});
     const same=await f.add('DifferentRoot','DEV',{save:true});

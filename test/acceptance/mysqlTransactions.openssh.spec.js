@@ -114,6 +114,26 @@ suite('Interactive transactions on MySQL 8 through one OpenSSH connection',()=>{
     expect((await f.query('ROLLBACK',undefined,restarted.transactionId)).transactionState).toBe('rolledBack');
   },15000);
 
+  test('T35 T36 disconnect after COMMIT AND CHAIN loses only the new transaction',async()=>{
+    const tx=await start();
+    await f.query('UPDATE '+table+' SET n=n+1',undefined,tx);
+    expect(f.registered.size).toBe(1);
+    const [disconnect]=f.registered;
+    const job=f.context('first',{confirmed:disconnect});
+    job.recordDatabaseOutcome=jest.fn();
+    await expect(f.query('COMMIT AND CHAIN',undefined,tx,f.database,job)).rejects.toMatchObject({
+      code:'db_connection_lost',result:{transactionState:'unknown',previousTransactionState:'committed',
+        transactionChange:'chained',verifyPreviousChanges:true},
+    });
+    expect(job.counts.confirmed).toBe(1);
+    expect(job.recordDatabaseOutcome.mock.calls[0][0]).toMatchObject({
+      transactionState:'active',transactionChange:'chained',previousTransactionState:'committed',
+    });
+    expect(f.registered.size).toBe(0);
+    expect(await sum()).toBe(9);
+    await expect(f.transaction('commit',tx)).rejects.toMatchObject({code:'transaction_unavailable'});
+  },15000);
+
   test('T36 successful and failed DDL can commit prior work without any automatic replay',async()=>{
     const extra='disposable.'+objectName('ddl');
     try{

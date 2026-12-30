@@ -165,17 +165,17 @@ export default function createFileHandler<T>(
       } else {
         await handlerOption.handle.call(handleCtx, invokeOption);
       }
-    // } catch (error) {
-    //   reportError(error, `when ${handlerOption.name} ${target.localFsPath}`);
-    //   Object.defineProperty(error, 'reported', {
-    //     configurable: false,
-    //     enumerable: false,
-    //     value: true,
-    //   });
-    //   throw error;
     };
     const dispatch = async () => {
-    if (tracked) {
+      if (!tracked) {
+        app.sftpBarItem.startSpinner();
+        try { await execute(); } finally { app.sftpBarItem.stopSpinner(); }
+        return;
+      }
+      const run = () => withActivityOperation(handlerOption.name, activityConnection(handleCtx), execute);
+      // These handlers own a scheduler and reserve the path after sign-in
+      // and the pre-hook decision, then release it before the post-hook.
+      if (/^(upload|download|sync)/.test(handlerOption.name)) return run();
       const paths = [target.remoteFsPath];
       if (handlerOption.name === 'rename') {
         const { newLocalPath, newRemotePath } = invokeOption;
@@ -183,12 +183,8 @@ export default function createFileHandler<T>(
         else if (newLocalPath) paths.push(toRemotePath(newLocalPath, handleCtx.fileService.baseDir, handleCtx.config.remotePath));
       }
       const release = reserveRemotePaths(handleCtx, paths, false);
-      try { await withActivityOperation(handlerOption.name, activityConnection(handleCtx), execute); }
+      try { await run(); }
       finally { release(); }
-    } else {
-      app.sftpBarItem.startSpinner();
-      try { await execute(); } finally { app.sftpBarItem.stopSpinner(); }
-    }
     };
     if (fileService?.access) {
       config.assertCurrent?.(target.localFsPath);

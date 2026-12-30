@@ -11,6 +11,27 @@ describe('download watcher regression (simulated VS Code events, real local file
   beforeEach(async () => { reset(); box = await sandbox(); box.watch(); });
   afterEach(async () => { await box.close(); });
 
+  test.each([true,false])('T42 delete and recreate never queues a stale deletion, autoUpload=%s', async autoUpload => {
+    watcher.create(box.root,{files:'**/*',autoUpload,autoDelete:true});
+    const file=path.join(box.root,'updated.php');
+    await fs.promises.writeFile(file,'initial');
+    await fs.promises.unlink(file);
+    box.emit('delete',file);
+    await fs.promises.writeFile(file,'new bytes');
+    box.emit('create',file);
+    await box.flush();
+    expect(upload).toHaveBeenCalledTimes(autoUpload?1:0);
+    expect(removeRemote).not.toHaveBeenCalled();
+  });
+
+  test('T42 an unverifiable local path never authorizes a watcher deletion', async () => {
+    const file=path.join(box.root,'unavailable.txt');
+    const stat=jest.spyOn(fs.promises,'lstat').mockRejectedValueOnce(Object.assign(new Error('Unavailable'),{code:'EACCES'}));
+    try { box.emit('delete',file); await box.flush(); }
+    finally { stat.mockRestore(); }
+    expect(removeRemote).not.toHaveBeenCalled();
+  });
+
   test('does not reupload a repeated event dispatched after the pending task is removed', async () => {
     const file = path.join(box.root, 'file.txt');
     let renamed;

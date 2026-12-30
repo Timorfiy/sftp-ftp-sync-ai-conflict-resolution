@@ -32,6 +32,7 @@ interface QueuedFile {
   ignore?: (fsPath: string) => boolean;
   owner?: FileService;
   generation?: number;
+  serviceId?: number;
 }
 const uploadQueue = new Map<string, QueuedFile>();
 const deleteQueue = new Map<string, QueuedFile>();
@@ -39,7 +40,7 @@ const deleteQueue = new Map<string, QueuedFile>();
 function current(file: QueuedFile): boolean {
   const { owner, generation, uri } = file;
   if (!owner) return true;
-  return !!owner.access && owner.access.generation === generation && owner.access.canAutomate() &&
+  return !!owner.access && owner.id === file.serviceId && owner.access.generation === generation && owner.access.canAutomate() &&
     getFileService(uri) === owner;
 }
 
@@ -139,8 +140,12 @@ async function drainDeletes() {
     const { uri } = file;
     const fspath = uri.fsPath;
     try {
+      // Replacing a file atomically can look like delete + create. A
+      // missing notification is not proof the path is still absent.
+      try { await fs.promises.lstat(fspath); continue; }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
       if (await isDownloadWatcherSuppressed(fspath) ||
-          !isWatched(fspath) || isWatcherSuppressed(fspath)) {
+          !isWatched(fspath) || isWatcherSuppressed(fspath) || isConflictPathActive(fspath)) {
         continue;
       }
       if (!current(file)) continue;
@@ -158,7 +163,7 @@ const debouncedUpload = debounce(doUpload, ACTION_INTEVAL, { trailing: true, max
 const debouncedDelete = debounce(doDelete, ACTION_INTEVAL, { trailing: true, maxWait: 1500 });
 
 function uploadHandler(uri: vscode.Uri, ignore?: (fsPath: string) => boolean, owner?: FileService) {
-  const file = { uri, ignore, owner, generation: owner?.access?.generation };
+  const file = { uri, ignore, owner, serviceId:owner?.id, generation: owner?.access?.generation };
   if (!current(file)) return;
   if (!isValidFile(uri)) {
     return;
@@ -182,7 +187,9 @@ function uploadHandler(uri: vscode.Uri, ignore?: (fsPath: string) => boolean, ow
     return;
   }
 
-  uploadQueue.set(localPathKey(uri.fsPath), file);
+  const key = localPathKey(uri.fsPath);
+  deleteQueue.delete(key);
+  uploadQueue.set(key, file);
   debouncedUpload();
 }
 
@@ -250,7 +257,7 @@ function createWatcher(
         return;
       }
 
-      const file = { uri, owner, generation: owner?.access?.generation };
+      const file = { uri, owner, serviceId:owner?.id, generation: owner?.access?.generation };
       if (!current(file)) return;
       deleteQueue.set(localPathKey(uri.fsPath), file);
       debouncedDelete();

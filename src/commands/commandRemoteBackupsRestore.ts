@@ -4,7 +4,7 @@ import { COMMAND_REMOTE_BACKUPS_RESTORE } from '../constants';
 import { BackupVersion, backupContext, checkedBackupSource, remoteBackupsProvider, resolveBackup } from '../modules/remoteBackups';
 import { checkCommand } from './abstract/createCommand';
 import localFs from '../core/localFs';
-import { hashStream, prepareBackup, snapshotBackup } from '../core/backup';
+import { hashStream, prepareBackup, protectRestoreSource, snapshotBackup } from '../core/backup';
 import { FileType } from '../core/fs';
 import { changeRemote, inspectPath } from '../core/fs/guardedPath';
 import TransferTask, { TransferDirection } from '../core/transferTask';
@@ -117,10 +117,10 @@ export default checkCommand({
           if (!before && !await inspectPath(remoteFs, parent, FileType.Directory, guard)) {
             await changeRemote(parent, guard, () => remoteFs.ensureDir(parent));
           }
-          const rollback = copyRequired ? await prepareBackup(ctx, name, {
+          const protection = copyRequired ? await prepareBackup(ctx, name, {
             expectedSha256: before, restoreId: item.id || 'legacy',
-          }) : undefined;
-          if (copyRequired && !rollback) throw new Error('Cannot verify a rollback copy. Nothing was restored.');
+          }) : item.id ? await protectRestoreSource(ctx, name, item.id, sha256) : undefined;
+          if (copyRequired && !protection) throw new Error('Cannot verify a rollback copy. Nothing was restored.');
           try {
             const task = new TransferTask(
               { fsPath: snapshot.temp, fileSystem: localFs }, { fsPath: name, fileSystem: remoteFs },
@@ -128,16 +128,16 @@ export default checkCommand({
                 serviceConfig: { ...config, assertCurrent: guard }, localBasePath: service.baseDir,
                 useTempFile: config.useTempFile, openSsh: config.openSsh, perserveTargetMode: true,
                 atime: 0, mtime: 0, expectedRemoteSha256: before, createOnly: !before,
-                restore: { localPath: file, backupId: rollback?.id, sha256 },
+                restore: { localPath: file, backupId: protection?.id, sha256 },
               } }
             );
             await task.run();
           } catch (error) {
-            await rollback?.finish(error.code === 'outcome_unknown' ? 'unknown' : 'unchanged')
-              .catch(() => logger.warn('Review the protected rollback copy.'));
+            await protection?.finish(error.code === 'outcome_unknown' ? 'unknown' : 'unchanged')
+              .catch(() => logger.warn('Review the protected backup.'));
             throw error;
           }
-          await rollback?.finish('confirmed').catch(() => logger.warn('Restore confirmed. Review the retained copies.'));
+          await protection?.finish('confirmed').catch(() => logger.warn('Restore confirmed. Review the retained copies.'));
           try {
             const stat = await remoteFs.lstat(name);
             await recordRemoteBaseline(config, name, { ...stat, sha256 });

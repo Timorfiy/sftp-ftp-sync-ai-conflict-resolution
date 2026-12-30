@@ -15,6 +15,8 @@ export interface OperationContext {
   check(): void;
   approve(title: string, details: string): Promise<void>;
   beforeSend(): Promise<void>;
+  /** Persist only safe server acknowledgements, even if delivery is later revoked. */
+  recordDatabaseOutcome?(receipt: ToolData): void;
   confirmed(): Promise<void>;
   refused(): Promise<void>;
   output(stdout: string, stderr: string, truncated: boolean): void;

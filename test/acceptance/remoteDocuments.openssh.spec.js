@@ -10,6 +10,7 @@ const { RemoteDocuments } = require('../../src/remote/documents');
 const { encodeText } = require('../../src/remote/text');
 const { digest } = require('../../src/access/storage');
 const { remoteFiles } = require('../../src/remote/files');
+const { removeRemoteFile, renameRemoteFile } = require('../../src/remote/fileActions');
 const { listManagedBackups } = require('../../src/core/backup');
 const suite = process.env.SFTP_SYNC_TEST_LAB ? describe : describe.skip;
 
@@ -33,6 +34,57 @@ suite('editor provider with real OpenSSH storage', () => {
   }, 20000);
 
   test.each([['utf-8', false], ['utf-8', true], ['windows-1251', false]])(
+    'T20: a formatter shifts mixed separators in %s BOM %s, verifying the published and backup bytes',
+    async (encoding,bom) => {
+      project.saved.encoding=encoding;
+      const file='formatter-'+encoding+'-'+bom+'.php';
+      const source='<?php\r\n// Первая\n// Вторая\r\necho 41;';
+      const bytes=text=>encodeText(text,encoding,bom);
+      const files=remoteFiles(project);
+      await files.write(file,bytes(source),{mode:'create'});
+      await docs.open(project,file);
+      await docs.provider.opened.get(ui.current().uri.authority).ready;
+      ui.replace('line\n'+ui.current().getText());
+      expect(await ui.current().save()).toBe(true);
+      expect((await files.read(file,512)).bytes).toEqual(bytes(source));
+      await ui.call('saveToServer');
+      expect((await files.read(file,512)).bytes).toEqual(bytes('line\n'+source));
+      const [copy]=await listManagedBackups(fx.backupContext,fx.publicDir+'/'+file);
+      expect(copy.sha256).toBe(digest(bytes(source)));
+      ui.close();
+    },25000
+  );
+
+  test.each(['delete','move'])('T22: %s retires a clean open model and the name can be reused',async action=>{
+    project.saved.encoding='utf-8';
+    const file=action+'.txt',to='renamed.txt';
+    const files=remoteFiles(project);
+    await files.write(file,Buffer.from('initial'),{mode:'create'});
+    await docs.open(project,file);
+    project.refresh=jest.fn();
+    const oldInput=ui.window.showInputBox;
+    try {
+      if(action==='move'){
+        ui.window.showInputBox=async()=>to;
+        ui.answers.push('Move File');
+        await renameRemoteFile(project,docs,file);
+        expect((await files.read(to,512)).bytes.toString()).toBe('initial');
+      }else{
+        ui.answers.push('Delete File');
+        await removeRemoteFile(project,docs,file);
+      }
+    } finally {ui.window.showInputBox=oldInput;}
+    expect(await files.stat(file)).toBeUndefined();
+    expect(docs.list(project).some(row=>row.path===file)).toBe(false);
+    expect(()=>docs.assertClean(project,file)).not.toThrow();
+    await files.write(file,Buffer.from('new owner version'),{mode:'create'});
+    await docs.open(project,file);
+    await ui.settle();
+    expect(ui.current().getText()).toBe('new owner version');
+    ui.close();
+  },25000);
+
+  test.each([['utf-8', false], ['utf-8', true], ['windows-1251', false]])(
     'T20/T21/T48: %s with BOM %s preserves mixed EOLs, native backup and parallel edits',
     async (encoding, bom) => {
       project.saved.encoding = encoding;
@@ -44,6 +96,12 @@ suite('editor provider with real OpenSSH storage', () => {
       const files = remoteFiles(project);
       await files.write(file, bytes(source), { mode: 'create', createParents: true });
       await docs.open(project, file);
+      ui.replace('editor-only draft');
+      ui.answers.push('Reload from Server');
+      await ui.call('reloadFromServer');
+      expect(ui.current().isDirty).toBe(false);
+      expect(ui.current().text).toBe(source.replace(/\r\n/g,'\n'));
+      expect((await files.read(file,512)).bytes.equals(bytes(source))).toBe(true);
       ui.replace(edited);
       expect(await ui.current().save()).toBe(true);
       expect((await files.read(file, 512)).bytes.equals(bytes(source))).toBe(true);

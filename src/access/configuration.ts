@@ -12,6 +12,7 @@ import { resolvePath } from '../helper/paths';
 import { getUserSetting } from '../host';
 import { BASE_IGNORE_PATTERNS } from '../modules/ignorePresets';
 import { ftpsOptions } from './transportOptions';
+import { localIdentity } from './state';
 
 type Options = Record<string, any>;
 type Destination = Options & { protocol: string; host: string; username: string; port: number };
@@ -266,6 +267,7 @@ export function validateConfiguration(configuration: unknown, profile?: string):
   const warnings: ConfigurationIssue[] = [];
   const unchecked = new Set<string>();
   const entries = Array.isArray(configuration) ? configuration : [configuration];
+  const identities = new Set<string>();
   if (!entries.length) errors.push({ path: '$', message: 'No connections.', fix: 'Supply at least one connection.' });
   entries.forEach((value, index) => {
     const prefix = Array.isArray(configuration) ? '[' + index + '].' : '';
@@ -275,6 +277,12 @@ export function validateConfiguration(configuration: unknown, profile?: string):
     const bad = shapeErrors(value, false);
     append(errors, bad);
     if (bad.length || !record(value)) return;
+    const key = localIdentity(value);
+    if (identities.has(key)) {
+      errors.push({path:prefix+'name',message:'Duplicate service name and context.',
+        fix:'Choose distinct connection names for services in the same context.'});
+    }
+    identities.add(key);
     const profiles = value.profiles ?? {};
     const names = Object.keys(profiles);
     for (const [field, selected] of [['defaultProfile', value.defaultProfile], ['profile', profile]]) {

@@ -68,6 +68,7 @@ Check each exit code, the corresponding file in `evidence` or `filelab`, the ins
 | `node installed-upgrade.js rc vscode` | Actual upgrade, rollback, protection against a previous process, reader and conflict. |
 | `node installed-profiles.js rc vscode update` | First destinations, two default profiles, confirmation and persisted choice. Also run without `update`. |
 | `node installed-watcher.js rc vscode enabled` | Rename, missing source, occupied destination, lost reply and explicit stop. Repeat with `false`, `null` and `other`. |
+| `node installed-boundaries.js rc vscode` | Watcher deletion versus recreation, nested services, ignore-file ownership, name changes and a missing last profile. |
 | `node installed-local-selection.js rc vscode` | Start typing in a real local document while the approved pre-upload hook waits. Inspect unsaved text, disk, server and the next multi-selection. |
 | `node installed-mcp.js rc vscode` | Registration, context, two clients, deduplication, verification, command output and revocation. |
 | `node installed-ssh.js rc vscode full` | Real SSH, terminal selection, file transfer, diagnostics. Repeat with `noSftp`. |

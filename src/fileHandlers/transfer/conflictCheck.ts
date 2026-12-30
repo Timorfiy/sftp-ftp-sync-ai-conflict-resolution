@@ -103,6 +103,7 @@ export function createConflictLifecycle(
         throw codeError('file_access_denied','A create-only grant cannot review or overwrite an existing file.');
       }
       if (!remote) {
+        context.checkedRemote = null;
         return;
       }
 
@@ -115,6 +116,7 @@ export function createConflictLifecycle(
         ? (await hashStream(await context.targetFs.get(context.targetFsPath)) === baseline.sha256 ? undefined : 'remote-changed')
         : detectUploadConflict(local, remote, baseline);
       if (!reason) {
+        context.checkedRemote = {size:remote.size,mtime:remote.mtime};
         return;
       }
 

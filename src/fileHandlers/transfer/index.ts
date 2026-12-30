@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { refreshRemoteExplorer } from '../shared';
-import createFileHandler, { FileHandlerContext } from '../createFileHandler';
-import { transfer, sync, TransferOption, SyncOption, TransferDirection } from './transfer';
+import createFileHandler, { FileHandlerContext, reserveRemotePaths } from '../createFileHandler';
+import { transfer, sync, TransferOption, SyncOption, TransferDirection, TransferLifecycleOption } from './transfer';
 import { runHook } from '../../modules/hooks';
 import { remoteBackupsProvider } from '../../modules/remoteBackups';
 import { withRetry } from '../../helper';
@@ -14,7 +14,7 @@ import {
 } from '../../core/transferOperation';
 import { reportError } from '../../helper';
 import { TypedFailure } from '../../errors/actionable';
-import { activityPrepared, activityStore, currentActivity } from '../../modules/activity';
+import { activityPrepared, activityStore, currentActivity, settleActivityChildren } from '../../modules/activity';
 import { currentTrace } from '../../access/trace';
 import logger from '../../logger';
 
@@ -44,15 +44,32 @@ async function refreshTree(...args: Parameters<typeof refreshRemoteExplorer>) {
   catch { followUpWarning('Transfer confirmed. Refresh Remote Explorer.'); }
 }
 
-async function collectAndRun(scheduler, collect: () => Promise<unknown>): Promise<TransferOperationResult> {
+async function collectAndRun(ctx:FileHandlerContext, lifecycle:TransferLifecycleOption,
+  scheduler, collect: () => Promise<unknown>): Promise<TransferOperationResult> {
+  const claim = () => reserveRemotePaths(ctx,[ctx.target.remoteFsPath],false);
+  let release: (() => void) | undefined;
+  const reviews = lifecycle.reviews || [];
   try {
+    release = claim();
     await collect();
+    if (reviews.length) {
+      // Collection can create directories or remove extraneous sync files.
+      // Finish those steps first. During review the scheduler is paused, so
+      // other callers can use this directory without overlapping a mutation.
+      release();
+      release = undefined;
+      await settleActivityChildren(reviews.map(review=>review.prepare()));
+      ctx.config.assertCurrent?.(ctx.target.localFsPath);
+      release = claim();
+      reviews.length = 0;
+    }
     activityPrepared();
     return await scheduler.run();
   } catch (error) {
     scheduler.stop?.();
+    await Promise.allSettled(reviews.splice(0).map(review=>review.fail(error)));
     throw error;
-  }
+  } finally { release?.(); }
 }
 
 function reportTransferWarnings(
@@ -93,7 +110,7 @@ function createTransferHandle(direction: TransferDirection) {
     const isUpload = direction === TransferDirection.LOCAL_TO_REMOTE;
     const preHook = isUpload ? 'preUpload' : 'preDownload';
     const postHookType = isUpload ? 'postUpload' : 'postDownload';
-    const lifecycle = createConflictLifecycle(this, currentActivity()?.origin === 'watcher');
+    const lifecycle:TransferLifecycleOption = {...createConflictLifecycle(this, currentActivity()?.origin === 'watcher'),reviews:[]};
     const operation = new TransferOperation();
 
     this.config.assertCurrent?.(localFsPath);
@@ -137,7 +154,7 @@ function createTransferHandle(direction: TransferDirection) {
               transferDirection: TransferDirection.LOCAL_TO_REMOTE,
             };
           }
-          const transferResult = await collectAndRun(scheduler, () => transfer(transferConfig, task => scheduler.add(task)));
+          const transferResult = await collectAndRun(this,lifecycle,scheduler, () => transfer(transferConfig, task => scheduler.add(task)));
 
           if (isUpload) {
             refreshBackups();
@@ -204,7 +221,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
 
     option.filePerm = this.config.filePerm;
     option.dirPerm = this.config.dirPerm;
-    const lifecycle = createConflictLifecycle(this, true);
+    const lifecycle:TransferLifecycleOption = {...createConflictLifecycle(this, true),reviews:[]};
     const operation = new TransferOperation();
 
     let result: TransferOperationResult;
@@ -216,7 +233,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
             this.config.concurrency,
             operation
           );
-          const transferResult = await collectAndRun(scheduler, () => sync(
+          const transferResult = await collectAndRun(this,lifecycle,scheduler, () => sync(
             {
               srcFsPath: localFsPath,
               srcFs: localFs,
@@ -294,7 +311,7 @@ export const sync2Local = createFileHandler<SyncOption>({
       protocol: this.config.protocol,
     };
     const workspacePath = this.fileService.workspace;
-    const lifecycle = createConflictLifecycle(this, true);
+    const lifecycle:TransferLifecycleOption = {...createConflictLifecycle(this, true),reviews:[]};
     const operation = new TransferOperation();
 
     await runHook('preSync', hooks, hookCtx, workspacePath);
@@ -306,7 +323,7 @@ export const sync2Local = createFileHandler<SyncOption>({
           this.config.concurrency,
           operation
         );
-        await collectAndRun(scheduler, () => sync(
+        await collectAndRun(this,lifecycle,scheduler, () => sync(
           {
             srcFsPath: remoteFsPath,
             srcFs: remoteFs,

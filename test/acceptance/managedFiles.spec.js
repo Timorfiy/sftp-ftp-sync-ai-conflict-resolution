@@ -198,9 +198,10 @@ test('T24 restore B over C with limit two, unknown hold survives restart and blo
     initBackupCatalog(storage);
     expect(await listManagedBackups(ctx, file)).toHaveLength(3);
     await expect(deleteManagedBackup(ctx, file, B.id)).rejects.toMatchObject({ code: 'backup_protected' });
-    await releaseReviewedBackup(config, file, held.id);
-    await deleteManagedBackup(ctx, file, held.id);
+    await releaseReviewedBackup(config, file, held.id, ctx);
     expect(await listManagedBackups(ctx, file)).toHaveLength(2);
+    await deleteManagedBackup(ctx, file, held.id);
+    expect(await listManagedBackups(ctx, file)).toHaveLength(1);
   }));
 
 test('T24 disabled and zero keep nothing, ordinary backup error warns, mandatory copy blocks deletion', () =>
@@ -271,6 +272,43 @@ test('T24 isolation, move, recreation, profile switch, corrupt backup and forged
     await fs.writeFile(item.backupPath, Buffer.alloc(original.length));
     await expect(requireManagedBackup(ctx, next, copy.id)).rejects.toMatchObject({ code: 'backup_unavailable' });
     await expect(backupContentProvider.provideTextDocumentContent({ path: item.backupPath })).rejects.toThrow('Backups');
+  }));
+
+test.each(['ftp','explicit'])('T22 %s case-only destination hidden by LIST needs independent absence',mode=>
+  fixture(mode,async({remote,context,sandbox,count})=>{
+    const dest='/site/DOCUMENT.txt';
+    // On a case-sensitive filesystem create the distinct hidden name, too.
+    // A case-insensitive server resolving the alias is equally ambiguous.
+    if(!await sandbox.exists(dest))await sandbox.seed(dest,binary);
+    const prior=await sandbox.read(dest);
+    const {inspectRemote}=require('../../src/mcp/filePaths');
+    await expect(inspectRemote(remote,'/site',dest,file)).rejects.toBeDefined();
+    await expect(renameRemote(context(),{newRemotePath:dest})).rejects.toBeDefined();
+    expect(count('SIZE')).toBeGreaterThanOrEqual(2);
+    expect(count('RNTO','STOR')).toBe(0);
+    expect(await sandbox.read(file)).toEqual(original);
+    expect(await sandbox.read(dest)).toEqual(prior);
+  },{omittedName:'DOCUMENT.txt'}));
+
+test.each(['ftp','sftp'])('T42 %s recheck disappearance after watcher delete preflight',mode=>
+  fixture(mode,async({remote,context,sandbox,count,local})=>{
+    const {withActivityOrigin}=require('../../src/modules/activity');
+    await fs.unlink(local);
+    let restored=false;
+    const stat=remote.lstat.bind(remote);
+    remote.lstat=async name=>{
+      const state=await stat(name);
+      if(name===file&&!restored){
+        restored=true;
+        await fs.writeFile(local,changed);
+      }
+      return state;
+    };
+    await expect(withActivityOrigin('watcher',()=>removeRemote(context()))).rejects.toMatchObject({code:'local_changed'});
+    expect(restored).toBe(true);
+    expect(count('DELE','UNLINK','REMOVE')).toBe(0);
+    expect(await sandbox.read(file)).toEqual(original);
+    expect(await fs.readFile(local)).toEqual(changed);
   }));
 
 test('T22 hidden destination and ambiguous FTP 550 cannot become a safe missing name', async () => {
@@ -436,6 +474,35 @@ test.each(['sftp', 'ftp'])('T02 T24 %s: staged mode refuses a public-only layout
     expect(await sandbox.read(file + '.new')).toEqual(binary);
     expect(await sandbox.read(file)).toEqual(original);
   }));
+
+test.each(['ftp','explicit'])('T02 %s hidden files and directories survive a download sync with delete',async mode=>{
+  const {sync}=require('../../src/fileHandlers/transfer/transfer');
+  for(const kind of ['file','missing-but-denied','directory','verified-missing']) {
+    const name=kind==='directory'?'.hidden':'.htaccess';
+    await fixture(mode,async({root,remote,config,sandbox,count})=>{
+      const location=path.join(root,name);
+      if(kind==='directory')await fs.mkdir(location);
+      const local=kind==='directory'?path.join(location,'inside.txt'):location;
+      await fs.writeFile(local,changed);
+      const source='/site/'+name;
+      if(kind==='directory')await sandbox.seed(source+'/inside.txt',original);
+      if(kind==='file')await sandbox.seed(source,original);
+      if(kind==='missing-but-denied')sandbox.deny(source);
+      const run=sync({srcFs:remote,srcFsPath:'/site',targetFs:localFs,targetFsPath:root,
+        transferDirection:TransferDirection.REMOTE_TO_LOCAL,
+        transferOption:{serviceConfig:config,localBasePath:root,perserveTargetMode:true,delete:true}},()=>{});
+      if(kind==='verified-missing'){
+        await run;
+        await expect(fs.stat(local)).rejects.toMatchObject({code:'ENOENT'});
+      }else{
+        await expect(run).rejects.toBeDefined();
+        expect(await fs.readFile(local)).toEqual(changed);
+      }
+      expect(count('SIZE')).toBeGreaterThan(0);
+      expect(count('RNTO','DELE','STOR')).toBe(0);
+    },{hideDotFiles:true});
+  }
+});
 
 test('T18 T24 sync delete keeps protected children and does not promise deletion copies', () =>
   fixture('sftp', async ({ root, remote, config, sandbox, count }) => {

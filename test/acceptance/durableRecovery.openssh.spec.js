@@ -26,7 +26,13 @@ async function recover(f,packet){
   await reopened.clearCompleted();
   const second=new Journal(root,f.p.connectionId);
   await second.load();
-  expect(second.entries()).toHaveLength(['unknown','conflict'].includes(entry.status)?1:0);
+  expect(second.entries()).toHaveLength(['unknown','conflict','partial'].includes(entry.status)?1:0);
+  if(entry.status==='partial'){
+    expect(second.entries()[0]).toMatchObject({operationId:packet.id,requestId:packet.requestId,interrupted:true});
+    await second.review(packet.id);
+    await second.clearCompleted();
+    expect(second.entries()).toHaveLength(0);
+  }
   return entry;
 }
 

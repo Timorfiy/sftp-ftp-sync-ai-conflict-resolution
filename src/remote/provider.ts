@@ -3,8 +3,8 @@ import { posix } from 'path';
 import * as vscode from 'vscode';
 import { codeError, digest } from '../access/storage';
 import { trusted } from '../access/guards';
-import { cacheId, Metadata, WorkingCopies } from './cache';
-import { LineEndings } from './endings';
+import { Binding, cacheId, Metadata, WorkingCopies } from './cache';
+import { LineEndings, normalizedLines } from './endings';
 import { decodeText, encodeText, Encoding } from './text';
 
 export const scheme = 'sftp-sync-remote';
@@ -13,7 +13,7 @@ const snapshotLimit = 32 * 1024 * 1024;
 const bom = Buffer.from([0xef, 0xbb, 0xbf]);
 const missing = () => vscode.FileSystemError.FileNotFound('Reopen the working copy from the original connection.');
 const changed = () => codeError('local_changed', 'The document changed. Review the current version and try again.');
-const modelHash = (text: string) => digest(text.replace(/\r\n?/g, '\n'));
+const modelHash = (text: string) => digest(normalizedLines(text));
 
 export function documentUri(meta: Metadata) {
   // The opaque authority isolates profiles and byte-distinct POSIX names.
@@ -120,7 +120,7 @@ export class WorkingFileProvider implements vscode.FileSystemProvider, vscode.Di
       } else {
         const reason = event.reason === vscode.TextDocumentChangeReason.Undo ? 'undo'
           : event.reason === vscode.TextDocumentChangeReason.Redo ? 'redo' : undefined;
-        state.endings?.update(event.contentChanges, reason);
+        state.endings?.update(event.contentChanges, reason, () => doc.getText());
       }
       state.replacement = undefined;
     }
@@ -131,7 +131,7 @@ export class WorkingFileProvider implements vscode.FileSystemProvider, vscode.Di
     }
   }
 
-  document(meta: Metadata) {
+  document(meta: Binding) {
     const doc = this.opened.get(cacheId(meta))?.document;
     return doc && !doc.isClosed ? doc : undefined;
   }

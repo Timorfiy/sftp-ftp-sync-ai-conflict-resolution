@@ -1,3 +1,4 @@
+import * as path from 'path';
 import {
   FileSystem,
   FileEntry,
@@ -24,7 +25,8 @@ import { localPathKey } from '../../helper/localPaths';
 import { requireSafeLocalPath } from '../../helper/safeLocalPath';
 import { activeScope } from '../../access/scope';
 import { codeError } from '../../access/storage';
-import { changeRemote, inspectPath } from '../../core/fs/guardedPath';
+import { changeRemote, inspectPath, statOrMissing } from '../../core/fs/guardedPath';
+import { FTPFileSystem } from '../../core/fs';
 import { recordBackupChange } from '../../core/backup';
 
 export interface FileTransferContext {
@@ -41,9 +43,11 @@ export interface FileTransferContext {
   conflictReport?: ConflictReportRef;
   expectedRemoteSha256?: string;
   expectedLocalSha256?: string;
+  checkedRemote?: TransferTaskTransferOption['checkedRemote'];
 }
 
 export interface TransferLifecycleOption {
+  reviews?: {prepare(): Promise<void>; fail(error: unknown): Promise<void>}[];
   serviceConfig?: TransferTaskTransferOption['serviceConfig'];
   localBasePath?: string;
   agentUpload?: boolean;
@@ -222,6 +226,11 @@ function assertListedEntry(entry: FileEntry, parent: string, fs: FileSystem) {
   }
 }
 
+function ownsChild(config: BaseTransferHandleConfig, name: string) {
+  const root = localPathForTransfer(config.transferDirection, config.srcFsPath, config.targetFsPath);
+  return config.transferOption.serviceConfig?.ownsLocalPath?.(path.join(root,name)) !== false;
+}
+
 async function transferFolder(
   config: TransferHandleConfig<TransferOption>,
   collect: (t: TransferTask) => void
@@ -257,6 +266,7 @@ async function transferFolder(
   await settleActivityChildren(
     fileEntries.map(async file => {
       if (transferOption.serviceConfig?.assertCurrent) assertListedEntry(file, srcFsPath, srcFs);
+      if (!ownsChild(config,file.name)) return;
       if (transferOption.ignore?.(file.fspath)) return;
       const accurateFile = await sourceOperation(
         config.transferDirection,
@@ -323,12 +333,25 @@ async function transferFile(
     localPathForTransfer(config.transferDirection, config.srcFsPath, config.targetFsPath),
     config.transferDirection === TransferDirection.LOCAL_TO_REMOTE ? config.targetFsPath : config.srcFsPath);
 
-  if (config.transferOption.beforeFileTransfer) {
-    await config.transferOption.beforeFileTransfer(lifecycleContext);
+  const {beforeFileTransfer,reviews,afterFileTransferError} = config.transferOption;
+  const prepare = async () => {
+    security?.assertCurrent?.(localPath);
+    await beforeFileTransfer?.(lifecycleContext);
+    enqueueTransfer(config,fileType,collect,lifecycleContext);
+  };
+  if (reviews && beforeFileTransfer && security?.conflictCheck &&
+      config.transferDirection === TransferDirection.LOCAL_TO_REMOTE) {
+    reviews.push({prepare, fail: async error => { await afterFileTransferError?.(lifecycleContext,error); }});
+    return;
   }
+  await prepare();
+}
 
+function enqueueTransfer(config: TransferHandleConfig<InternalTransferOption>, fileType: FileType,
+  collect: (t: TransferTask) => void, lifecycleContext: FileTransferContext) {
   const transferOption = {
     ...config.transferOption,
+    checkedRemote: lifecycleContext.checkedRemote,
     mtime: lifecycleContext.sourceMtime,
     sourceSize: lifecycleContext.sourceSize,
     expectedRemoteSha256: lifecycleContext.expectedRemoteSha256,
@@ -435,7 +458,8 @@ async function removeFile(
   fs: FileSystem,
   fileType: FileType,
   option,
-  direction: TransferDirection
+  direction: TransferDirection,
+  requireAbsent: () => Promise<void>
 ) {
   if (
     direction === TransferDirection.REMOTE_TO_LOCAL &&
@@ -472,17 +496,20 @@ async function removeFile(
       // syncOption.delete deliberately does not promise deletion backups,
       // but it must not recursively remove excluded or newly appeared files.
       if (fileType === FileType.Directory) {
+        await requireAbsent();
         for (const child of await fs.list(file)) {
           assertListedEntry(child, file, fs);
-          await removeFile(child.fspath, fs, child.type, option, direction);
+          await removeFile(child.fspath, fs, child.type, option, direction, requireAbsent);
         }
       }
       check();
       const remove = () => fileType === FileType.Directory ? fs.rmdir(file, false) : fs.unlink(file);
       if (remote) {
-        await changeRemote(file, check, remove);
+        await changeRemote(file, check, remove, {preflight:requireAbsent});
         await recordBackupChange(security, file).catch(() => logger.warn('Refresh the backup history after sync.'));
       } else {
+        await requireAbsent();
+        check();
         suppressWatcherFor(file);
         await remove();
       }
@@ -527,6 +554,10 @@ async function _sync(
     if (transferOption.serviceConfig?.assertCurrent) {
       for (const file of srcFileEntries) assertListedEntry(file, srcFsPath, srcFs);
       for (const file of desFileEntries) assertListedEntry(file, targetFsPath, targetFs);
+      // Exclude the nested service on BOTH sides. Filtering just the source
+      // would turn its unchanged counterpart into a sync-delete candidate.
+      srcFileEntries = srcFileEntries.filter(entry => ownsChild(config,entry.name));
+      desFileEntries = desFileEntries.filter(entry => ownsChild(config,entry.name));
     }
     const srcFileTable = toHash(srcFileEntries, 'id', fileEntry => ({
       ...fileEntry,
@@ -712,15 +743,23 @@ async function _sync(
       });
     }
 
-    // side-effect
+    // A server can omit an existing name (including a directory) from LIST.
+    // Confirm absence again for the same source before deleting a counterpart.
+    const requireAbsent = (target: string) => async () => {
+      const source = srcFs.pathResolver.join(srcFsPath,targetFs.pathResolver.basename(target));
+      transferOption.serviceConfig?.assertCurrent?.(localPathForTransfer(transferDirection,source,target));
+      const absent = srcFs instanceof FTPFileSystem ? await srcFs.confirmsMissing(source)
+        : !await statOrMissing(srcFs,source);
+      if (!absent) throw codeError('source_changed','Sync could not confirm the source is missing. Refresh the folder before deleting files.');
+    };
     await settleActivityChildren(
       fileMissed.map(file =>
-        removeFile(file, targetFs, FileType.File, transferOption, transferDirection)
+        removeFile(file, targetFs, FileType.File, transferOption, transferDirection, requireAbsent(file))
       )
     );
     await settleActivityChildren(
       dirMissed.map(file =>
-        removeFile(file, targetFs, FileType.Directory, transferOption, transferDirection)
+        removeFile(file, targetFs, FileType.Directory, transferOption, transferDirection, requireAbsent(file))
       )
     );
 

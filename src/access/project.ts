@@ -32,6 +32,7 @@ export class Project implements ServiceAccess {
   private disposed = false;
   private transports = new Map<string, Transport>();
   private lifetime = new AbortController();
+  private fileTasks = new AbortController();
   private agents = new AbortController();
   private compatibility = new AbortController();
   private services = new Map<string,AbortController>();
@@ -58,7 +59,7 @@ export class Project implements ServiceAccess {
     this.missingProfile = !!saved.profile && !profiles.includes(saved.profile);
     if (this.missingProfile) this.initialProfile = null;
     for (const profile of [null, ...profiles]) {
-      const config = service.getConfig(profile);
+      const config = service.getConfig(profile,true);
       const key = this.identity(config, profile);
       const label = JSON.stringify(profile);
       let policy = saved.targets[key];
@@ -164,6 +165,7 @@ export class Project implements ServiceAccess {
     const previous = this.lifetime;
     this.lifetime = new AbortController();
     this.newAccess();
+    this.retireFileTasks(event);
     previous.abort(event);
     this.pause = false;
     this.cancelSwitch();
@@ -176,6 +178,12 @@ export class Project implements ServiceAccess {
     this.transports.clear();
     for (const transport of transports) transport.close();
     this.changed(event);
+  }
+
+  private retireFileTasks(reason: ProjectChange) {
+    const previous = this.fileTasks;
+    this.fileTasks = new AbortController();
+    previous.abort(reason);
   }
 
   private loss(key: string, instance: Transport) {
@@ -204,12 +212,17 @@ export class Project implements ServiceAccess {
     }
     // A separate FTP control connection and a console can fail independently.
     const family = key === this.targetId ? 'files' : 'ssh';
+    this.stopService(family);
     if (family === 'ssh') {
+      for (const service of [...this.services.keys()]) if (service.startsWith('db:')) this.stopService(service);
       for (const terminal of this.terminals.keys()) terminal.dispose();
       this.terminals.clear();
-    } else this.service.cancelTransferTasks();
+    } else {
+      this.service.renewTreeIdentity();
+      this.retireFileTasks('lost');
+      this.service.cancelTransferTasks();
+    }
     for (const resource of [...this.resources]) if (resource.service === family) resource.close();
-    this.newAccess();
     this.changed('lost');
   }
 
@@ -232,10 +245,10 @@ export class Project implements ServiceAccess {
   state(): string {
     if (!trusted()) return 'untrusted';
     if (!this.active || this.blocked || this.missingProfile || !this.policy.targetConfirmed) return 'blocked';
+    if (this.policy.aiAccess === 'disabled') return 'disabled';
     if (this.policy.revoked) return 'revoked';
     if (this.legacyFiles) return this.connected ? 'granted' : 'readyToConnect';
     if (!this.policy.aiAccess) return 'policyRequired';
-    if (this.policy.aiAccess === 'disabled') return 'disabled';
     if (!this.connected) return !this.manual && this.policy.aiAccess === 'onConnect' ? 'readyToConnect' : 'disconnected';
     if (this.policy.aiAccess === 'manual' && !this.granted) return 'awaitingGrant';
     return 'granted';
@@ -514,6 +527,7 @@ export class Project implements ServiceAccess {
     return this.folder.save();
   }
   dispose() {
+    if (this.disposed) return;
     this.disposed = true;
     this.endGeneration('closed');
   }
@@ -545,8 +559,13 @@ export class Project implements ServiceAccess {
     if (source !== 'User' && !this.canAutomate()) throw codeError('automation_paused', 'Automatic transfers are paused.');
     if (!finalSave) config.assertCurrent?.();
     if (config.requireManualConnection && !this.filesConnected) throw codeError('session_required', 'Connect the project first.');
-    const check = this.guard();
-    const scope = { service: this.service, ai: false, signal: this.signal, check, approveLocal: this.approveLocal.bind(this) };
+    const guard = this.guard();
+    const signal = this.fileTasks.signal;
+    const check = () => {
+      guard();
+      if (signal.aborted) throw codeError('session_revoked','The file connection has closed. Review the current destination.');
+    };
+    const scope = { service: this.service, ai: false, signal, check, approveLocal: this.approveLocal.bind(this) };
     return this.track(inScope(scope, async () => {
       config.assertCurrent?.();
       if (currentTrace() || !/^(?:upload|sync|removeRemote|rename|move|create|download|restore)/.test(action)) return fn();

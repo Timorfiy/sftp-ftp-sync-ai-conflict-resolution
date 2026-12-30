@@ -30,7 +30,7 @@ export function checkLocal(service: FileService, config: ServiceConfig, file: st
   privateRoot: string, ai: boolean, dirty = true) {
   const relative = path.relative(service.baseDir, file);
   const backup = config.backup;
-  if (!localPathContains(service.baseDir, file) || localPathContains(privateRoot, file) ||
+  if (!localPathContains(service.baseDir, file) || config.ownsLocalPath?.(file) === false || localPathContains(privateRoot, file) ||
     protectedPath(relative, ai) || service.isConnectionFile(file, config) ||
     (backup?.folder && backup.location === 'local' && localPathContains(path.resolve(service.baseDir, backup.folder), file))) {
     throw codeError('protected_path', 'This path is protected. Choose a regular project file.');

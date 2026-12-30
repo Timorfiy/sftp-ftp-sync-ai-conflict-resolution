@@ -58,6 +58,12 @@ export class ResultPages {
   private clipped = false;
   private omittedSet = false;
 
+  /** Same count as the first response page, available before any page can be delivered. */
+  get affectedRows(): number | undefined {
+    const count = this.pages[0]?.affectedRows;
+    return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+  }
+
   private start(extra: ToolData = {}) {
     const page: ToolData = {status:'ready', resultSet:this.set, columns:this.columns, rows:[], rowCount:0, ...extra};
     const amount = bytes(page);

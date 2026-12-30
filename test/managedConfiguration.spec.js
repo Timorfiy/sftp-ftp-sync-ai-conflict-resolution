@@ -26,6 +26,12 @@ for (const name of ['definitions', 'ftp.schema', 'sftp.schema', 'simple-config.s
 const checkSchema = editor.getSchema(uri + 'config.schema.json');
 
 describe('T58: static schema, editor and MCP preflight agree', () => {
+  test('duplicate Local names in the same resolved context are rejected before activation',()=>{
+    const same={...site,context:'.',host:'other.invalid'};
+    expect(validateConfiguration([site,same])).toMatchObject({valid:false,errors:[{path:'[1].name'}]});
+    expect(validateConfiguration([site,{...same,name:'Other'}]).valid).toBe(true);
+    expect(validateConfiguration([site,{...same,context:'child'}]).valid).toBe(true);
+  });
   const valid = [
     createNewConfigTemplate(),
     [createNewConfigTemplate(), ftp],

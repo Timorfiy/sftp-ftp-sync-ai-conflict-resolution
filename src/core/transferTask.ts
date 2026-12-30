@@ -65,6 +65,7 @@ export interface TransferOption {
   serviceConfig?: ServiceConfig;
   agentUpload?: boolean;
   expectedRemoteSha256?: string;
+  checkedRemote?: {mtime:number; size:number} | null;
   expectedLocalSha256?: string;
   createOnly?: boolean;
   ensureUploadParent?: () => Promise<void>;
@@ -357,6 +358,11 @@ export default class TransferTask implements Task {
       if (config?.assertCurrent) {
         const previous = await inspectPath(fs, target, FileType.File, check);
         existing = !!previous;
+        const checked = option.checkedRemote;
+        if (checked !== undefined && (checked === null ? existing :
+          !previous || checked.size !== previous.size || checked.mtime !== previous.mtime)) {
+          throw codeError('conflict','The server file changed during review. Compare the current versions.');
+        }
         if (!existing && option.ensureUploadParent) {
           await option.ensureUploadParent();
           if (await inspectPath(fs,target,FileType.File,check)) {

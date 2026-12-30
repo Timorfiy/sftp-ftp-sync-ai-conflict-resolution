@@ -71,6 +71,26 @@ function ended(req:Request, priorStatus:number, currentStatus:number): ToolData 
   return {transactionState:'unknown',transactionChange:'ended',verifyPreviousChanges:true};
 }
 
+function activeState(req:Request, rotate:boolean): ToolData {
+  if (!rotate) return {transactionState:'active'};
+  return {
+    transactionState:'active',
+    transactionChange:req.intent === 'begin' ? 'restarted' : req.intent === 'opaque' ? 'boundaryRechecked' : 'chained',
+    previousTransactionState:req.intent === 'rollback' ? 'rolledBack' : req.intent === 'opaque' ? 'unknown' : 'committed',
+  };
+}
+
+// Keep the acknowledgement independent of access to the result pages and transaction handle.
+function record(job:OperationContext, state:ToolData, affectedRows?:number) {
+  const receipt:ToolData = {transactionState:state.transactionState};
+  if (state.transactionChange) receipt.transactionChange = state.transactionChange;
+  if (state.previousTransactionState) receipt.previousTransactionState = state.previousTransactionState;
+  if (state.verified === false) receipt.verified = false;
+  if (state.verifyPreviousChanges || state.previousTransactionState === 'unknown') receipt.verifyPreviousChanges = true;
+  if (affectedRows !== undefined) receipt.affectedRows = affectedRows;
+  job.recordDatabaseOutcome?.(receipt);
+}
+
 // A routine can COMMIT AND CHAIN while the protocol's IN_TRANS bit stays set.
 // Compare this session's own statement counters only for indirect execution.
 // If the counters cannot prove continuity, use a fresh handle or stop.
@@ -202,16 +222,11 @@ export class MysqlAdapter {
     return tx;
   }
 
-  private active(tx:Transaction, req:Request, rotate:boolean) {
-    const state: ToolData = {transactionState:'active'};
-    if (rotate) {
+  private active(tx:Transaction, state:ToolData) {
+    if (state.transactionChange) {
       this.transactions.delete(tx.id);
       tx.id = randomUUID();
       this.transactions.set(tx.id,tx);
-      state.transactionChange = req.intent === 'begin' ? 'restarted' :
-        req.intent === 'opaque' ? 'boundaryRechecked' : 'chained';
-      state.previousTransactionState = req.intent === 'rollback' ? 'rolledBack' :
-        req.intent === 'opaque' ? 'unknown' : 'committed';
     }
     clearTimeout(tx.timer);
     tx.timer = setTimeout(()=>tx.session.close(),idleMs);
@@ -293,7 +308,7 @@ export class MysqlAdapter {
         control.check();
         if (error instanceof DriverFault && error.refused) {
           if (tx && session.live && (prior & inTransaction)) {
-            this.active(tx,req,false);
+            this.active(tx,activeState(req,false));
             retained = true;
           }
           throw new OperationError('db_parameters_unsupported',
@@ -315,34 +330,64 @@ export class MysqlAdapter {
         let result;
         try {result = await prepared.execute();}
         catch (error) {
-          if (!(error instanceof DriverFault) || !error.refused) throw lost(req,error,deadline.signal.aborted);
+          const uncertain = {transactionState:'unknown',verifyPreviousChanges:true};
+          if (!(error instanceof DriverFault) || !error.refused) {
+            record(job,uncertain);
+            throw lost(req,error,deadline.signal.aborted);
+          }
+          // Persist the refusal before inspecting the connection. In particular,
+          // a failed DDL statement may already have committed the previous work.
+          const refused = tx ? uncertain : {transactionState:'none'};
+          record(job,refused);
           await job.refused();
-          if (!tx) throw serverError(error,{transactionState:'none'});
+          if (!tx) throw serverError(error,refused);
           // ERR packets carry no fresh status flags. This constant expression
           // references no table and cannot start another InnoDB transaction.
           try {await session.inspect('SELECT 1',control);}
-          catch {throw serverError(error,{transactionState:'unknown',verifyPreviousChanges:true});}
+          catch {throw serverError(error,uncertain);}
           if (session.status & inTransaction) {
             const observed = await observedRequest(req,session,control,before);
-            if (!session.live) throw serverError(error,{transactionState:'unknown',verifyPreviousChanges:true});
+            if (!session.live) throw serverError(error,uncertain);
+            const state = activeState(observed,req.intent === 'opaque' && observed.intent !== 'other');
+            record(job,state);
             retained = true;
-            throw serverError(error,this.active(tx,observed,req.intent === 'opaque' && observed.intent !== 'other'));
+            throw serverError(error,this.active(tx,state));
           }
-          throw serverError(error,error.code === 'ER_LOCK_DEADLOCK' ?
+          const state = error.code === 'ER_LOCK_DEADLOCK' ?
             {transactionState:'rolledBack',rolledBack:true} :
-            {transactionState:'unknown',verifyPreviousChanges:true,transactionChange:'endedAfterError'});
+            {...uncertain,transactionChange:'endedAfterError'};
+          record(job,state);
+          throw serverError(error,state);
         }
 
         const status = session.status;
+        const outcome = (statement:Request) => status & inTransaction
+          ? activeState(statement,!!tx && ['begin','commit','rollback','opaque'].includes(statement.intent))
+          : ended(statement,prior,status);
+        let state = outcome(req);
+        record(job,state,result.affectedRows);
         await job.confirmed();
         if (job.ownerSignal.aborted) throw revoked();
-        const observed = await observedRequest(req,session,control,before);
-        if (!(status & inTransaction)) return result.finish(ended(observed,prior,status));
-        if (!session.live) throw lost(req,undefined,false);
-        const rotate = !!tx && ['begin','commit','rollback','opaque'].includes(observed.intent);
+        if (before) {
+          const observed = await observedRequest(req,session,control,before);
+          if (job.ownerSignal.aborted) throw revoked();
+          if (observed !== req) {
+            state = outcome(observed);
+            record(job,state,result.affectedRows);
+          }
+        }
+        if (!(status & inTransaction)) return result.finish(state);
+        if (!session.live) {
+          // Acknowledged COMMIT AND CHAIN can lose the *new* transaction.
+          const closed = {...state,transactionState:'unknown',verifyPreviousChanges:true};
+          record(job,closed,result.affectedRows);
+          throw new OperationError('db_connection_lost',
+            'The statement completed but its transaction connection closed. Verify the effects before new work.',
+            'unknown',closed);
+        }
         const lease = tx || this.hold(p,db,job,session);
         retained = true;
-        return result.finish(this.active(lease,observed,rotate));
+        return result.finish(this.active(lease,state));
       } finally {prepared.close();}
     } finally {
       clearTimeout(timer);

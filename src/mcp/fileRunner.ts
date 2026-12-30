@@ -6,7 +6,7 @@ import { activityConnection, reserveRemotePaths } from '../fileHandlers/createFi
 import { prepareDeletion } from '../fileHandlers/remove';
 import { changeRemote, inspectPath, serverRefused } from '../core/fs/guardedPath';
 import { withFileDispatch } from '../core/fs/dispatch';
-import { beforeChange, changeConfirmed, changeRejected } from '../access/trace';
+import { beforeChange, changeConfirmed, changeRejected, currentTrace } from '../access/trace';
 import { refreshAfterRename } from '../fileHandlers/rename';
 import { refreshRemoteParent } from '../fileHandlers/shared';
 import { sameMetadata } from '../fileHandlers/transfer/conflictCheck';
@@ -258,6 +258,8 @@ export const runMcpFiles: RemoteFileRunner = async (workspace, job, save, signal
     workspace, basePath: workspace, remotePath: '', protocol: '' };
   const label = 'MCP ' + job.kind + (job.dryRun ? ' (dry run)' : '');
   const group = activityStore.begin(label, 'ai', connections.find(Boolean) || fallback, true);
+  const record = currentTrace()?.entry;
+  if (record) group.receipt = {connectionId:record.connectionId,operationId:record.operationId};
   group.entered = true;
   const cancel = () => activityStore.cancel(group.id);
   signal.addEventListener('abort', cancel, { once: true });

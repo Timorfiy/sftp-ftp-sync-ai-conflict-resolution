@@ -6,7 +6,7 @@ const path=require('node:path');
 const assert=require('node:assert/strict');
 const {randomUUID}=require('node:crypto');
 const iconv=require('iconv-lite');
-const {Installed,resource,root,write,waitFor,sleep,sha256,stage,editor,choose,text,lab}=require('./stage-run');
+const {Installed,resource,root,write,waitFor,sleep,sha256,stage,editor,choose,text,lab,ui,start}=require('./stage-run');
 const {setRemote,remoteLogin,setting,openFile,remoteDigest,saveKey}=require('./installed-remote');
 const {connect}=require('./installed-mcp');
 const {readArchive,writeArchive}=require(path.join(root,'test/rc/artifacts'));
@@ -24,10 +24,12 @@ const report=async point=>{record.checks.push(point);await write(output,record);
 const expectServer=(row,source)=>assert.equal(remoteDigest(row.name,'dev'),sha256(encode(source,row.codec)),'Unexpected server bytes');
 const waitServer=async(row,source)=>waitFor(()=>remoteDigest(row.name,'dev')===sha256(encode(source,row.codec)),row.codec+' confirmed publication',12000);
 const extra=[
+ "let addHeading=false;",
  "context.subscriptions.push(vscode.languages.registerDocumentFormattingEditProvider({scheme:'sftp-sync-remote',language:'php'}, {",
  " provideDocumentFormattingEdits(d) {",
  "   const text=d.getText();",
  "   if(!d.uri.path.split('/').pop().startsWith('e20-'))return [];",
+ "   if(addHeading)return [vscode.TextEdit.replace(new vscode.Range(d.positionAt(0),d.positionAt(text.length)),'<!-- Heading -->'+(d.eol===vscode.EndOfLine.CRLF?'\\r\\n':'\\n')+text)];",
  "   return [vscode.TextEdit.replace(new vscode.Range(d.positionAt(0),d.positionAt(text.length)),text.replace('  41;', ' 41;'))];",
  " }}));",
 ].join('\n');
@@ -43,12 +45,13 @@ class EditorProfile extends Installed {
        " const d=vscode.window.activeTextEditor?.document;",
        " if(!d || d.uri.scheme!=='sftp-sync-remote'||!['undo','redo','editor.action.formatDocument','workbench.action.files.saveAll'].includes(request.command))throw Error('Missing fixture document');",
        " await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');",
-       " await vscode.commands.executeCommand(request.command);return true;",
+       " addHeading=request.command==='editor.action.formatDocument'&&request.addHeading===true;",
+       " try {await vscode.commands.executeCommand(request.command);return true;}finally{addHeading=false;}",
        "}",
        "if(request.op==='editorDiagnostics'){",
        " const d=vscode.window.activeTextEditor?.document;",
        " return {active:d?.uri.scheme==='sftp-sync-remote', nameMatches:d?.uri.path==='/'+request.name, opaque:/^[a-f0-9]{64}$/.test(d?.uri.authority||''),",
-       " encoding:d?.encoding,autoSave:vscode.workspace.getConfiguration('files').get('autoSave'),",
+       " encoding:d?.encoding,eol:d?.eol===vscode.EndOfLine.CRLF?'CRLF':'LF',autoSave:vscode.workspace.getConfiguration('files').get('autoSave'),",
        " autoSaveDelay:vscode.workspace.getConfiguration('files').get('autoSaveDelay'),",
        " history:vscode.workspace.getConfiguration('workbench.localHistory').get('enabled')};",
        "}",
@@ -136,6 +139,13 @@ async function runCase(cell,row) {
  assert(diagnostics.nameMatches&&diagnostics.opaque&&diagnostics.autoSave==='afterDelay');
  result.editor=diagnostics;
  await check('open',initial);
+ await auto(cell,'off');
+ assert((await edit(cell,'41;','39;')).dirty);
+ const reload=await start(cell,'reloadFromServer');
+ await ui(cell,'Reload from Server');
+ await cell.done(reload);
+ await check('Reload editor-only draft, unchanged server',initial);
+ await auto(cell,'afterDelay');
  const updated=initial.replace('Первый','Второй');
  await edit(cell,'Первый','Второй');
  await check('Auto Save',updated);
@@ -143,6 +153,12 @@ async function runCase(cell,row) {
  await action(cell,'redo');await check('Redo',updated);
  const formatted=updated.replace('  41;', ' 41;');
  await action(cell,'editor.action.formatDocument');await check('Format Document',formatted);
+ const headed='<!-- Heading -->'+(diagnostics.eol==='CRLF'?'\r\n':'\n')+formatted;
+ await cell.probe({op:'nativeEditCommand',command:'editor.action.formatDocument',addHeading:true});
+ await check('Formatter adds a line before mixed endings',headed);
+ await action(cell,'undo');await check('Undo formatter heading',formatted);
+ await action(cell,'redo');await check('Redo formatter heading',headed);
+ await action(cell,'undo');await check('Remove heading before publication',formatted);
  await auto(cell,'off');
  const programmed=formatted.replace('41;','42;');
  await edit(cell,'41;','42;');await cell.probe({op:'remoteSave'});await check('Document.save',programmed);

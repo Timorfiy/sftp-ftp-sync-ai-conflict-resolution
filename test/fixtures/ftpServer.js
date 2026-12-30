@@ -27,6 +27,8 @@ module.exports = async function startFTPServer({
   denyProtP = false,
   ambiguousMissing = false,
   hideDotFiles = false,
+  omittedName,
+  exactSizeNames = false,
   wrongIdentity = false,
   stallCommand,
   port: requestedPort = 0,
@@ -146,7 +148,7 @@ module.exports = async function startFTPServer({
             : [{ name: path.basename(localPath) }];
           const lines = [];
           for (const entry of entries) {
-            if (hideDotFiles && entry.name.startsWith('.')) continue;
+            if ((hideDotFiles && entry.name.startsWith('.')) || entry.name === omittedName) continue;
             const entryPath = stat.isDirectory() ? path.join(localPath, entry.name) : localPath;
             lines.push(listLine(entry.name, await fs.promises.lstat(entryPath), mdtm));
           }
@@ -219,7 +221,13 @@ module.exports = async function startFTPServer({
           const target = argument.replace(/^-[^\s]+(?:\s+|$)/, '') || cwd;
           await withData('list', target);
         } else if (verb === 'SIZE') {
-          const stat = await fs.promises.stat(sandbox.assertAllowed(absolute(argument)));
+          const local = sandbox.assertAllowed(absolute(argument));
+          // A case-sensitive file service on a case-insensitive test host.
+          // Check actual names on disk independently of the visible LIST.
+          if (exactSizeNames && !(await fs.promises.readdir(path.dirname(local))).includes(path.basename(local))) {
+            throw Object.assign(new Error('File not found'), {code:'ENOENT'});
+          }
+          const stat = await fs.promises.stat(local);
           reply(`213 ${stat.size}`);
         } else if (verb === 'MDTM') {
           if (!mdtm) return reply('502 MDTM not supported');

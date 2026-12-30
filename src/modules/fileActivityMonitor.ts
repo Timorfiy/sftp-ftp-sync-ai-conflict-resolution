@@ -164,14 +164,14 @@ async function downloadOnOpen(uri: vscode.Uri) {
   const config = fileService.getConfig();
   if (config.downloadOnOpen) {
     if (fileService.access && !fileService.access.canAutomate()) return;
-    const epoch = fileService.access?.generation;
+    const epoch = fileService.id;
     if (config.downloadOnOpen === 'confirm') {
       const isConfirm = await showConfirmMessage('Do you want SFTP to download this file?');
       if (!isConfirm) return;
     }
 
     const fspath = uri.fsPath;
-    if (fileService.access && (!fileService.access.canAutomate() || fileService.access.generation !== epoch ||
+    if (fileService.access && (!fileService.access.canAutomate() || fileService.id !== epoch ||
       getFileService(uri) !== fileService)) return;
     logger.info(`[file-open] ${fspath}`);
     try {
@@ -211,7 +211,7 @@ function suppressWatcherForRename(e: vscode.FileWillRenameEvent) {
 async function handleFileRename(e: vscode.FileRenameEvent) {
   const files = e.files.map(pair => {
     const service = getFileService(pair.oldUri);
-    return { ...pair, service, generation: service?.access?.generation };
+    return { ...pair, service, generation: service?.id };
   });
   for (const { oldUri, newUri, service, generation } of files) {
     if (!isValidFile(oldUri) || !isInWorkspace(oldUri.fsPath)) {
@@ -219,7 +219,7 @@ async function handleFileRename(e: vscode.FileRenameEvent) {
     }
 
     const fileService = getFileService(oldUri);
-    if (service !== fileService || generation !== fileService?.access?.generation || !autoRenameEnabled(fileService)) {
+    if (service !== fileService || generation !== fileService?.id || !autoRenameEnabled(fileService)) {
       continue;
     }
 
@@ -256,7 +256,7 @@ async function handleFileRename(e: vscode.FileRenameEvent) {
       suppressWatcherFor(newUri.fsPath);
       if (error?.code === 'SOURCE_NOT_FOUND_TARGET_FREE' && config.watcher?.autoUpload && config.watcher.files &&
         path.matchesGlob(path.relative(fileService.baseDir, newUri.fsPath), config.watcher.files) &&
-        (!fileService.access || (fileService.access.canAutomate() && generation === fileService.access.generation))) {
+        (!fileService.access || (fileService.access.canAutomate() && generation === fileService.id))) {
         // Keep the rename claim until the watcher's late CREATE has passed.
         // This is the single authorized fallback, never an overwrite.
         try {

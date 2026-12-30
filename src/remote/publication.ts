@@ -5,7 +5,7 @@ import { codeError } from '../access/storage';
 import { beforeChange, changeConfirmed, changeRejected, currentTrace } from '../access/trace';
 import {
   BackupContext, checkBackupLocation, CopyOutcome, prepareBackup, PreparedBackup, recordBackupChange, recordBackupCreation,
-  requireManagedBackup,
+  protectRestoreSource, requireManagedBackup,
 } from '../core/backup';
 import { FileType, FileStats } from '../core/fs/fileSystem';
 import { changeRemote, inspectPath, serverRefused, unknownTransfer } from '../core/fs/guardedPath';
@@ -295,7 +295,10 @@ export async function commitFile(
     if (stat && method === 'safe' && !required(session) && await session.hash(file, stat, true) !== expected) return stale();
     await createParents(session, missing, created);
     const copy = expected ? await protect(session, file, expected) : undefined;
-    await publish(session, file, source, stat, method, expected, copy);
+    const protection = !copy && session.options.restoreId
+      ? await protectRestoreSource(address(session), name, session.options.restoreId, source.sha256)
+      : copy;
+    await publish(session, file, source, stat, method, expected, protection);
     session.observe(method === 'safe' ? 'safeReplace' : method === 'direct' ? 'directReplace' : 'create');
     if (session.options.restoreId) session.observe('restore');
     if (!stat) await recordBackupCreation(session.config, name).catch(() => warn('backup_history_failed'));

@@ -90,6 +90,7 @@ interface Folder {
   release?: () => Promise<void>;
   releasePath: () => void;
   ready: boolean;
+  localReloads?: number;
   watchers: vscode.Disposable[];
   queue: SerialWrites;
   services: Map<string, { project: Project; signature: string }>;
@@ -127,7 +128,7 @@ export class Projects implements ProjectHost {
 
   canUse(project: Project) {
     const folder = this.folders.get(localPathKey(project.service.workspace));
-    return !this.disposed && !!folder?.ready && !!folder.release &&
+    return !this.disposed && !!folder?.ready && !!folder.release && (!folder.localReloads || project.isRemote) &&
       folder.services.get(project.connectionId)?.project === project;
   }
   legacyCredential(project: Project, config: ServiceConfig): boolean {
@@ -233,15 +234,24 @@ export class Projects implements ProjectHost {
     this.refresh();
     this.listeners.fire({event:'roots'});
   }
-  reload(workspace: string, dependenciesChanged = false) {
+  reload(workspace: string, dependency: string | boolean = false) {
     const folder = this.folders.get(localPathKey(workspace));
     if (!folder || !folder.release || this.disposed || folder.store.failed) return Promise.resolve();
-    folder.ready = false;
+    // A changed input is invalid immediately, before the next asynchronous
+    // read. It does not own the other connections in this workspace.
+    if (dependency) {
+      for (const {project} of folder.services.values()) {
+        const service = project.service;
+        const affected = dependency === true ? service.usesEditorRemote :
+          [...service.dependencies].some(file=>localPathKey(file)===localPathKey(dependency));
+        if (affected) project.dispose();
+      }
+    } else folder.localReloads = (folder.localReloads || 0) + 1;
     app.fsCache.clear();
     return folder.queue.run(async () => {
       try {
         requireTrust();
-        await this.load(folder, dependenciesChanged);
+        await this.load(folder);
         folder.failed = undefined;
         folder.ready = true;
       } catch {
@@ -256,6 +266,7 @@ export class Projects implements ProjectHost {
         setInvalidContexts(workspace, ['.']);
         void vscode.window.showErrorMessage('SFTP · Local services paused. Fix the project configuration or private storage.');
       } finally {
+        if (!dependency) folder.localReloads = (folder.localReloads || 1) - 1;
         this.refresh();
         this.listeners.fire({event:'roots'});
       }
@@ -268,12 +279,12 @@ export class Projects implements ProjectHost {
     const config = getConfigPath(folder.store.workspace);
     for (const file of new Set([config, ...dependencies])) {
       const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(path.dirname(file), path.basename(file)));
-      const reload = () => { void this.reload(folder.store.workspace, file !== config); };
+      const reload = () => { void this.reload(folder.store.workspace, file === config ? false : file); };
       folder.watchers.push(watcher, watcher.onDidChange(reload), watcher.onDidCreate(reload), watcher.onDidDelete(reload));
     }
   }
 
-  private async load(folder: Folder, dependenciesChanged: boolean) {
+  private async load(folder: Folder) {
     const {store} = folder;
     const state = store.state;
     const workspace = store.workspace;
@@ -281,7 +292,6 @@ export class Projects implements ProjectHost {
     if (this.disposed || !this.folders.has(localPathKey(workspace))) return;
     const {configs, errors} = loaded;
     folder.configurations = configs;
-    this.watch(folder, loaded.dependencies || []);
     const before = JSON.stringify(state);
     const needed = new Map<string, {config: any; saved: SavedConnection; signature: string; risk: boolean}>();
     const indexes = new Set<string>();
@@ -293,6 +303,7 @@ export class Projects implements ProjectHost {
         warning.endColumn ?? 1), warning.message, vscode.DiagnosticSeverity.Warning));
     }
     const defaults = new Set(configs.map(c => c.defaultProfile).filter(Boolean));
+    const currentKeys = new Set(configs.map(localIdentity));
     for (const raw of configs) {
       const key = localIdentity(raw);
       if (indexes.has(key) || configs.filter(c => localIdentity(c) === key).length > 1) {
@@ -304,8 +315,22 @@ export class Projects implements ProjectHost {
       indexes.add(key);
       let saved = state.connections.find(c => c.localKey === key);
       if (!saved) {
-        saved = newConnection(raw.name || path.basename(workspace), key, raw.defaultProfile);
-        state.connections.push(saved);
+        // A display-name edit must not turn a blocked Manual service into a
+        // fresh Automatic one. Preserve the binding only for an unambiguous
+        // in-place rename with every other setting unchanged.
+        const previous = state.connections.filter(c=>c.localKey && !currentKeys.has(c.localKey) &&
+          (localIdentity({context:raw.context,name:c.label})===c.localKey || localIdentity({context:raw.context})===c.localKey));
+        const prior = previous.length===1 && previous[0].fileMode==='local' ? previous[0] : undefined;
+        const oneContext = configs.filter(c=>localIdentity({context:c.context})===localIdentity({context:raw.context})).length===1;
+        if (prior && oneContext && folder.services.get(prior.id)?.signature===digest(JSON.stringify({...raw,name:prior.label}))) {
+          saved = prior;
+          saved.label = raw.name || path.basename(workspace);
+          saved.localKey = key;
+        } else {
+          saved = newConnection(raw.name || path.basename(workspace), key, raw.defaultProfile);
+          saved.blocked = previous.length>0;
+          state.connections.push(saved);
+        }
       }
       if (saved.fileMode === 'remote') continue;
       const risk = [...defaults].some(other => other !== saved!.profile && raw.profiles?.[String(other)]);
@@ -318,9 +343,10 @@ export class Projects implements ProjectHost {
       }
       needed.set(saved.id, {config: remoteConfig(saved), saved, signature: digest(JSON.stringify([saved.remote,saved.remoteProfiles])), risk:false});
     }
+    const order = [...needed.keys()];
     for (const [id, current] of folder.services) {
       const target = needed.get(id);
-      if (target && current.signature === target.signature && !dependenciesChanged && !current.project.retired && target.saved.fileMode ===
+      if (target && current.signature === target.signature && !current.project.retired && target.saved.fileMode ===
           (current.project.isRemote ? 'remote' : 'local')) {
         needed.delete(id);
         continue;
@@ -351,6 +377,10 @@ export class Projects implements ProjectHost {
           saved.label + ' could not be activated. Verify the profile, route, paths and private storage.', vscode.DiagnosticSeverity.Error));
       }
     }
+    // Replacing a single service must not move that row below its neighbours.
+    folder.services = new Map(order.filter(id=>folder.services.has(id)).map(id=>[id,folder.services.get(id)!]));
+    const dependencies = [...folder.services.values()].flatMap(({project})=>[...project.service.dependencies]);
+    this.watch(folder,[...(loaded.dependencies || []), ...dependencies]);
     if (before !== JSON.stringify(state)) await store.save();
     setInvalidContexts(workspace, invalid);
     this.diagnostics.set(vscode.Uri.file(getConfigPath(workspace)), diagnostics);

@@ -57,7 +57,7 @@ async function changeFile(p:Project, documents:Documents, from:string, action:'d
       if (result.status !== 'deleted') throw codeError('stale_revision','The source disappeared before deletion. Refresh Remote Explorer.');
     }
     try {
-      await documents.changed(p,from);
+      await documents.changed(p,from,null);
       if (to) await documents.changed(p,to);
       p.refresh();
     } catch {

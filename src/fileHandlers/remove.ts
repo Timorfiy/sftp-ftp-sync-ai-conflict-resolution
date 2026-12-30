@@ -1,4 +1,7 @@
 import * as path from 'path';
+import { lstatSync } from 'fs';
+import { currentActivity } from '../modules/activity';
+import { codeError } from '../access/storage';
 import { refreshRemoteExplorer } from './shared';
 import { backup, FileType, FileSystem } from '../core';
 import { assertChild, changeRemote, inspectPath } from '../core/fs/guardedPath';
@@ -66,6 +69,15 @@ export const removeRemote = createFileHandler<FileHandleOption & { skipDir?: boo
     const { config, target, fileService } = this;
     const root = target.remoteFsPath;
     assertChild(config.remotePath, root);
+    const beforeDispatch = currentActivity()?.origin === 'watcher' ? () => {
+      // A replacement may have appeared while the server was listing files,
+      // creating backups or waiting for the control connection. Fail closed
+      // on every result except a definite ENOENT, including a broken link.
+      if (lstatSync(target.localFsPath, {throwIfNoEntry:false})) {
+        throw codeError('local_changed','The local path was recreated. Review the remote file before deleting it.');
+      }
+    } : undefined;
+    beforeDispatch?.();
     if (isConflictStatePathOrAncestor(target.localFsPath)) throw new Error('Private conflict state is protected.');
     const fs = await fileService.getRemoteFileSystem(config);
     if (option.skipDir && (await inspectPath(fs, root))?.type === FileType.Directory) return;
@@ -104,7 +116,7 @@ export const removeRemote = createFileHandler<FileHandleOption & { skipDir?: boo
         const check = () => config.assertCurrent?.(toLocalPath(name, config.remotePath, fileService.baseDir));
         try {
           await changeRemote(name, check, () => type === FileType.Directory ? fs.rmdir(name, false) : fs.unlink(name), {
-            sha256, backupId: prepared.get(name)?.id,
+            sha256, backupId: prepared.get(name)?.id, beforeDispatch,
             preflight: async () => {
               const stat = await inspectPath(fs, name, type, check);
               if (!stat || (sha256 && await backup.hashStream(await fs.get(name)) !== sha256)) {

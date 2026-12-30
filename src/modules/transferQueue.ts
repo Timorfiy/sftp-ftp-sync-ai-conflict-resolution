@@ -6,6 +6,7 @@ import { redactText } from '../security/redaction';
 import type { Projects } from '../access/registry';
 import type { Project } from '../access/project';
 import type { Entry } from '../access/trace';
+import { outcomeDetails } from '../access/presentation';
 import { trusted } from '../access/guards';
 import { COMMAND_ACTIVITY_OPEN, COMMAND_ACTIVITY_DETAILS, COMMAND_ACTIVITY_FILTER, COMMAND_ACTIVITY_CANCEL } from '../constants';
 
@@ -23,7 +24,8 @@ export type QueueItem = { id: string; type: 'group'; group: ActivityGroup }
   | DateRow | SavedRow | { id:string; type:'step'; index:number; parent:SavedRow };
 
 function attention(entry: Entry) {
-  return !entry.reviewed && (!!entry.warning || ['unknown','failed','partial','conflict'].includes(entry.status));
+  return !entry.reviewed && (!!entry.warning || !!entry.verifyPreviousChanges ||
+    ['unknown','failed','partial','conflict'].includes(entry.status));
 }
 function showAction(name: string) {
   if (name==='ssh_exec') return 'SSH command';
@@ -36,9 +38,9 @@ function detail(entry: Entry) {
   return [entry.source,entry.profile || 'Base',entry.environment,entry.phase || entry.status,
     entry.ended ? (entry.ended-entry.time)+' ms' : undefined,
     entry.exitCode !== undefined ? 'Exit ' + entry.exitCode : undefined,
-    entry.affectedRows !== undefined ? entry.affectedRows+(entry.affectedRows===1?' row affected':' rows affected') : undefined,
+    outcomeDetails(entry),
     entry.cancelledItems ? entry.cancelledItems+' cancelled' : undefined,
-    entry.warning,entry.error,entry.reviewed?'Reviewed':undefined].filter(Boolean).join(' · ');
+    entry.warning,entry.error].filter(Boolean).join(' · ');
 }
 
 export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>, vscode.Disposable {
@@ -163,7 +165,7 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
           tooltip:redactText([details,label,item.sha256].filter(Boolean).join('\n')),contextValue:'activityStep',command};
       }
       const when = new Date(entry.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
-      return {id:node.id,label:redactText(when+' · '+entry.source+' · '+showAction(entry.action)),
+      return {id:node.id,label:redactText(when+' · '+entry.source+' · '+(entry.transactionAction?.toUpperCase() || showAction(entry.action))),
         description:redactText([project.saved.label,entry.profile || 'Base',entry.environment,entry.phase || entry.status].join(' · ')),
         tooltip:redactText([project.saved.label,details,entry.requestId,entry.operationId].filter(Boolean).join('\n')),
         iconPath:new vscode.ThemeIcon(attention(entry)?'warning':!entry.ended?'sync~spin':entry.status==='completed'?'check':'circle-slash'),

@@ -6,6 +6,7 @@ import { getFileService } from '../modules/serviceManager';
 import { setProfile } from '../commands/commandSetProfile';
 import { systemSsh } from '../commands/commandOpenSshConnection';
 import { remoteBackupsProvider } from '../modules/remoteBackups';
+import { backupContext } from '../modules/remoteBackups/backupItem';
 import { testSsh } from '../ssh/diagnostics';
 import { manageSshActions } from '../ssh/commands';
 import type { Tunnels } from '../ssh/tunnels';
@@ -18,6 +19,7 @@ import { releaseReviewedBackup } from '../core/backup';
 import { redactText, redactedErrorMessage } from '../security/redaction';
 import { requireTrust, trusted } from './guards';
 import { Project } from './project';
+import { needsReview } from './trace';
 import { Projects } from './registry';
 import { checkChoice, choose, confirm, Dismissed, endpoint } from './choices';
 import { permissions, setup, setOptions } from './setup';
@@ -25,7 +27,7 @@ import { codeError } from './storage';
 import { COMMAND_NAMESPACE } from '../constants';
 import type { RemoteDocuments } from '../remote/documents';
 import { fileCapabilities, replacementState, pendingRemoteCleanup, cleanupRemoteStages } from '../remote/files';
-import { compactName, displayPolicy, projectDescription, projectStatus } from './presentation';
+import { automationSummary, compactName, displayPolicy, outcomeDetails, projectDescription, projectStatus } from './presentation';
 
 type Action = (project: Project, target?: any) => Promise<unknown>;
 type Item = {label:string; description?:string; detail?:string; run?: () => Promise<unknown>};
@@ -134,12 +136,12 @@ export class ProjectControls {
     else if (target?.resource) candidate = this.projects.all.find(p => p.service.id === target.resource.remoteId);
     else if (target instanceof vscode.Uri) candidate = this.projects.find(getFileService(target));
     else if (!target && this.projects.all.length === 1) candidate = this.projects.all[0];
-    else if (!target && this.documents.activeProject()) candidate = this.documents.activeProject();
     else if (!target && this.projects.all.length) {
       const chosen = await vscode.window.showQuickPick(this.projects.all.map(p => ({
-        label:p.label, description:projectDescription(p), detail:p.service.workspace + ' · ' + endpoint(p), project:p,
+        label:p.label, description:projectDescription(p), detail:p.service.workspace + ' · ' + endpoint(p), project:p, check:checkChoice(p),
       })), {title:'Choose a connection and profile',matchOnDescription:true,matchOnDetail:true});
       if (!chosen) return;
+      chosen.check();
       candidate = chosen.project;
     }
     if (!candidate?.active) throw codeError('connection_required', 'No current destination. Choose Set Up Project Access or refresh the tree.');
@@ -228,10 +230,14 @@ export class ProjectControls {
     }
     add('projectSettings', 'Project Settings', 'File mode, profiles, directories, encoding and backups', p.environment);
     add('activity.history', 'Activity History', 'Review unfinished changes and request IDs', String(p.journal.entries().length));
-    rows.push({label: 'Files · ' + (p.isRemote ? 'Remote' : 'Local'),description:config.remotePath,detail:p.isRemote ?
-      'Ctrl+S · ' + (p.saved.saveBehavior === 'server' ? 'Save to server' : 'Save locally') + ' · ' + p.saved.encoding :
-      'Upload on save ' + (config.uploadOnSave ? 'on' : 'off') + ' · Watcher ' + (config.watcher?.files && config.watcher.autoUpload ? 'on' : 'off') +
-      ' · Legacy MCP ' + (p.legacyFiles ? 'active (includes delete and move)' : 'off') + ' · ' + p.saved.encoding});
+    if (p.isRemote) {
+      rows.push({label:'Files · Remote',description:config.remotePath,
+        detail:'Ctrl+S · ' + (p.saved.saveBehavior === 'server' ? 'Save to server' : 'Save locally') + ' · ' + p.saved.encoding});
+    } else {
+      const settings = automationSummary(p);
+      rows.push({label:'Files · Local',description:config.remotePath,detail:settings.files},
+        {label:'Automatic file events',description:settings.status,detail:settings.events});
+    }
     rows.push({label:'Backups', description:config.backup.enabled && config.backup.versions > 0 ? config.backup.location + ' · ' + config.backup.versions : 'Off',
       detail:'Delete protection ' + (config.backup.enabled && config.backup.versions && config.backup.onDelete ? 'on' : 'off')});
     const check = checkChoice(p);
@@ -358,7 +364,7 @@ export class ProjectControls {
     const check = checkChoice(p);
     const entries = p.journal.entries();
     const rows = entries.map(entry => ({
-      label:new Date(entry.time).toLocaleString() + ' · ' + entry.source + ' · ' + entry.action,
+      label:new Date(entry.time).toLocaleString() + ' · ' + entry.source + ' · ' + (entry.transactionAction?.toUpperCase() || entry.action),
       description:[entry.profile || 'Base',entry.environment,entry.status,
         entry.cancelledItems ? entry.cancelledItems+' cancelled' : undefined].filter(Boolean).join(' · '),
       detail:[entry.requestId,entry.operationId,entry.batchId,entry.reviewed ? 'Reviewed' : undefined].filter(Boolean).join(' · '), entry,
@@ -369,9 +375,10 @@ export class ProjectControls {
     if (!item) return;
     check();
     const {entry} = item;
-    const review = !entry.reviewed && entry.ended && ['unknown','conflict'].includes(entry.status);
+    const review = entry.ended && needsReview(entry);
     const choice = await vscode.window.showQuickPick([
       {label:entry.source + ' · ' + entry.action, description:entry.phase || entry.status, detail:entry.warning || entry.error},
+      ...(outcomeDetails(entry) ? [{label:outcomeDetails(entry)}] : []),
       ...(!entry.ended && entry.source==='AI' && this.operations ?
         [{label:'Request Cancellation', detail:'Stop this job only. Check the result before retrying.', stop:true}] : []),
       ...entry.items.map(step => ({label:[step.path,step.destination].filter(Boolean).join(' → '), description:step.state, detail:step.sha256})),
@@ -395,7 +402,30 @@ export class ProjectControls {
       if (p.targetId !== entry.targetId) throw new Error('Select the original profile before reviewing this result.');
       for (const step of entry.items) {
         check();
-        if (step.backupId) await releaseReviewedBackup(p.config, step.path, step.backupId);
+        if (step.state !== 'unknown' || !step.backupId) continue;
+        const selected = p.config;
+        const config = selected.backup.location === 'local' ? {
+          ...selected,
+          // Reviewing a local copy is allowed after Disconnect. This check is
+          // for local storage only. Never pass it to a transport.
+          assertCurrent: () => {
+            check();
+            if (p.targetId !== entry.targetId || p.missingProfile || !p.policy.targetConfirmed || p.switching) {
+              throw codeError('target_changed','Select and confirm the original profile before reviewing its copies.');
+            }
+          },
+        } : selected;
+        if (config.backup.location === 'remote' && !p.filesConnected) {
+          throw codeError('session_required','Connect to the original file service before reviewing server backups.');
+        }
+        const release = async () => {
+          const ctx = await backupContext(p.service,config);
+          check();
+          await releaseReviewedBackup(config,step.path,step.backupId!,ctx);
+        };
+        if (config.backup.location === 'local') await release();
+        else await p.run(config,'review backup',step.path,release);
+        check();
       }
       await p.journal.review(entry.operationId);
     }
