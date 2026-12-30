@@ -37,9 +37,11 @@ export async function downloadSelected(root:LocalRoot, config:ServiceConfig,
   const options = {selectedType:selected.type,...(includeIgnored ? {ignore:null} : {})};
   if (selected.type===FileType.Directory) return downloadFolder(ctx,options);
   await downloadFile(ctx,options);
-  root.check();
-  config.assertCurrent?.(uri.fsPath);
-  try { await showTextDocument(uri); }
+  try {
+    root.check();
+    config.assertCurrent?.(uri.fsPath);
+    await showTextDocument(uri);
+  }
   catch { /* The download is complete even if the editor cannot display it. */ }
 }
 

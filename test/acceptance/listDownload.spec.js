@@ -23,6 +23,33 @@ afterEach(()=>{
 });
 
 describe.each(commands)('T41 T44 Local %s',(name,command)=>{
+  test.each(['picker','stream'])('T47 revoking only AI access during %s leaves a personal download active',async phase=>{
+    await scenario({},async f=>{
+      const file='chosen.txt',uri=await f.write(file,'local');
+      await f.box.seed('/site/'+file,'service version');
+      const remote=await f.connect();
+      const revision=f.service.id;
+      const read=remote.get.bind(remote);
+      host.getActiveTextEditor=()=>({document:{uri}});
+      host.showTextDocument=jest.fn();
+      jest.spyOn(ui.window,'showQuickPick').mockImplementation(async rows=>{
+        if(phase==='picker')await f.p.revoke();
+        return select(rows,file);
+      });
+      jest.spyOn(remote,'get').mockImplementation(async(...args)=>{
+        if(phase==='stream')await f.p.revoke();
+        return read(...args);
+      });
+      await command.handleCommand();
+      expect(f.p.state()).toBe('revoked');
+      expect(f.service.id).toBe(revision);
+      expect(f.count('RETR')).toBe(1);
+      expect(f.p.journal.entries()).toMatchObject([{status:'completed'}]);
+      expect(await fs.readFile(f.file(file),'utf8')).toBe('service version');
+      expect(host.showTextDocument).toHaveBeenCalledTimes(1);
+    });
+  });
+
   test('selecting a folder downloads its children without opening a text document',async()=>{
     await scenario({},async f=>{
       await f.connect();
@@ -88,6 +115,24 @@ describe.each(commands)('T41 T44 Local %s',(name,command)=>{
       expect(host.showTextDocument).toHaveBeenCalledTimes(phase==='stable'?1:0);
     });
   });
+});
+
+describe.each(commands.slice(0,2))('T43 explicit selection in %s',(_name,command)=>{
+  test.each([['.','/site'],['','.'],['..','/site'],['','@root']])(
+    'name "%s" at "%s" never implies approval to download the whole folder',async(name,remotePath)=>{
+      await scenario({name,remotePath},async f=>{
+        const file='untouched.txt';
+        await f.write(file,'original');
+        await f.box.seed((remotePath==='.'?'':remotePath)+'/'+file,'server version');
+        await f.connect();
+        const pick=jest.spyOn(ui.window,'showQuickPick').mockResolvedValue(undefined);
+        await command.handleCommand();
+        expect(pick).toHaveBeenCalledTimes(1);
+        expect(pick.mock.calls[0][0].some(row=>row.label===file)).toBe(true);
+        expect(f.count('RETR','STOR','DELE')).toBe(0);
+        expect(await fs.readFile(f.file(file),'utf8')).toBe('original');
+      });
+    });
 });
 
 test('T43 browsing back to the same remote path on a different service keeps the file on the selected site',async()=>{

@@ -1,13 +1,63 @@
 'use strict';
 // Two independent Local services share the same remote folder and file name.
 const {record,report,cellSetup,waitFor,write,root,choose,waitText,start}=require('./stage-run');
-const {execute}=require('./installed-mcp');
+const {execute,policy}=require('./installed-mcp');
+const {escape}=require('./installed-remote');
 const fs=require('node:fs/promises');
 const path=require('node:path');
 const assert=require('node:assert/strict');
 const ftp=require(path.join(root,'test/fixtures/ftpServer'));
 
+async function anonymousRoot(cell){
+  record.case='T43 T47 anonymous relative root and personal download after AI revocation';
+  const candidate=await cellSetup(cell);
+  const server=await ftp();
+  const name='chosen-file.txt',file=path.join(cell.workspace,name);
+  const count=()=>server.sandbox.operations.filter(o=>o.operation==='RETR').length;
+  try{
+    await fs.mkdir(path.dirname(cell.configFile));
+    await write(cell.configFile,{protocol:'ftp',host:'127.0.0.1',port:server.port,
+      ...server.sandbox.credentials,remotePath:'.',uploadOnSave:false,downloadOnOpen:false,
+      conflictCheck:false,watcher:{files:false},backup:{enabled:false}});
+    await fs.writeFile(file,'local original');
+    await server.sandbox.seed('/'+name,'chosen bytes');
+    record.installation=await cell.launch();
+    assert.equal(record.installation.sha256,candidate.sha);
+    await cell.descriptor();
+    const client=await cell.mcp('launcher',true);
+    const ws=(await client.run('conflicts_workspaces',{})).workspaces[0];
+    const id=ws.connections[0].connectionId;
+    await policy(cell,'On Connect','Read and Search',id);
+    const caps=()=>client.run('get_capabilities',{workspace:ws.bucket,connectionId:id});
+    for(const action of ['list','listAll']){
+      const visit=await start(cell,action);
+      await waitText(cell,name);
+      await escape(cell);
+      await cell.done(visit);
+      assert.equal(count(),0);
+      assert.equal(await fs.readFile(file,'utf8'),'local original');
+    }
+    record.cancelledWithoutReads=2;
+    const visit=await start(cell,'list');
+    await waitText(cell,name);
+    assert.equal((await caps()).state,'granted');
+    await cell.command('sftpSyncAI.revokeAiAccess',[id]);
+    assert.equal((await caps()).state,'revoked');
+    await choose(cell,name);
+    await cell.done(visit);
+    assert.equal(count(),1);
+    assert.equal(await fs.readFile(file,'utf8'),'chosen bytes');
+    assert.equal((await caps()).state,'revoked');
+    record.personalReads=count();
+    await cell.command('sftpSyncAI.emergencyDisconnect');
+    await waitFor(()=>!server.activeConnections,'close anonymous root session');
+    record.completed=new Date().toISOString();
+    await report('Both cancellations and the personal download were verified');
+  }finally{await server.close();}
+}
+
 async function run(cell){
+  if(process.argv[4]==='root')return anonymousRoot(cell);
   record.case='T41 T43 T44 List selection across Local services with the same remote path';
   const candidate=await cellSetup(cell);
   const boxes=[];

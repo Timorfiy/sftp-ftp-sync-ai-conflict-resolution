@@ -43,9 +43,14 @@ export class LocalRoot {
   readonly check: () => void;
   constructor(readonly service: FileService) {
     const revision = service.id;
-    const check = service.access && checkChoice(service.access as Project);
+    const project = service.access as Project | undefined;
+    const environment = project?.environment;
+    // A personal file choice survives changes to the agent's permissions.
+    // An FTP loss can retire only the file connection, leaving SSH alive.
+    const check = project?.guard();
     this.check = () => {
-      if (service.id !== revision || service.access?.isRemote) {
+      if (service.id !== revision || service.access !== project || project?.isRemote ||
+          project?.environment !== environment) {
         throw codeError('session_revoked','The file connection changed. Select the destination again.');
       }
       check?.();

@@ -73,7 +73,7 @@ Check each exit code, the corresponding file in `evidence` or `filelab`, the ins
 | `node installed-watcher.js rc vscode enabled` | Rename, missing source, occupied destination, lost reply and explicit stop. Repeat with `false`, `null` and `other`. |
 | `node installed-boundaries.js rc vscode` | Watcher deletion versus recreation, nested services, ignore-file ownership, name changes and a missing last profile. |
 | `node installed-local-selection.js rc vscode` | Start typing in a real local document while the approved pre-upload hook waits. Inspect unsaved text, disk, server and the next multi-selection. |
-| `node installed-list.js rc vscode` | Browse back to a second Local service with the same root. Check List, List All and List Active Folder, the actual bytes and all three server reads. |
+| `node installed-list.js rc vscode` | Browse back to a second Local service with the same root. Check all three List commands and an explicit project upload. Repeat with the last argument `root` for cancellation on an unnamed relative root and a personal file choice after AI revocation. |
 | `node installed-mcp.js rc vscode` | Registration, context, two clients, deduplication, verification, command output and revocation. |
 | `node installed-ssh.js rc vscode full` | Real SSH, terminal selection, file transfer, diagnostics. Repeat with `noSftp`. |
 | `node installed-route.js rc vscode` | Two loopback SSH test servers. Change each host key separately, restore it, then edit the alias configuration while connected. Verify server counters and old access. |

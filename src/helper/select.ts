@@ -1,163 +1,77 @@
+import { posix } from 'path';
 import * as vscode from 'vscode';
 import { FileSystem, FileType } from '../core';
-import * as path from 'path';
 
-const ROOT = '@root';
-
-interface IFileLookUp<T> {
-  [x: string]: T[];
-}
-
-interface IFilePickerOption {
+interface FilePickerOptions {
   type?: FileType;
   openSingleRoot?: boolean;
-}
-
-interface FileListChildItem extends FileListItem {
-  parentFsPath: string;
 }
 
 interface FileListItem {
   name: string;
   fsPath: string;
   type: FileType;
-  index?: number;
-
   description: string;
   detail?: string;
-
   getFs: (folder: string) => Promise<FileSystem>;
   filter?: (item: {fsPath: string}) => boolean;
 }
 
-async function showFiles<T extends FileListChildItem>(
-  fileLookUp: IFileLookUp<T>,
-  parent: T | null,
-  files: T[],
-  option: IFilePickerOption = {}
-): Promise<T | undefined> {
-  let avalibleFiles = files;
-  let filter;
-  if (option.type === FileType.Directory) {
-    filter = file => file.type === FileType.Directory;
-  } else {
-    // don't show SymbolicLink
-    filter = file => file.type !== FileType.SymbolicLink;
-  }
-  if (parent && parent.filter) {
-    const parentFilter = parent.filter;
-    const oldFilter = filter;
-    filter = file => {
-      return oldFilter(file) && parentFilter(file);
-    };
-  }
-  avalibleFiles = avalibleFiles.filter(file => {
-    if (file.parentFsPath === ROOT) {
-      return true;
-    }
-
-    if (file.name === '.' || file.name === '..') {
-      return true;
-    }
-
-    return filter(file);
-  });
-
-  const items = avalibleFiles
-    .map(file => ({
-      value: file,
-      label: file.name,
-      description: file.description,
-      detail: file.parentFsPath === ROOT ? file.detail : undefined,
-    }))
-    .sort((l, r) => {
-      if (l.value.type === r.value.type) {
-        return l.label.localeCompare(r.label);
-      } else if (l.value.type === FileType.Directory) {
-        // dir goes to first
-        return -1;
-      } else {
-        return 1;
-      }
-    });
-
-  const result = !parent && option.openSingleRoot && items.length===1 ? items[0] : await vscode.window.showQuickPick(items, {
-    placeHolder: 'Select a target...',matchOnDescription:true,matchOnDetail:true,
-  });
-
-  if (result === undefined) {
-    return;
-  }
-
-  // no limit or limit to dir, so we can choose current folder
-  const allowChooseFolder = option.type === undefined || option.type === FileType.Directory;
-
-  if (allowChooseFolder) {
-    if (result.label === '.') {
-      return result.value;
-    }
-  }
-
-  // select a file
-  if (result.value.type === FileType.File) {
-    return result.value;
-  }
-
-  const selectedValue = result.value;
-  const selectedPath = selectedValue.fsPath;
-  // One picker can browse several services with the same remote root.
-  const key = selectedPath === ROOT ? ROOT : JSON.stringify([selectedValue.index,selectedPath]);
-  const nextItems = fileLookUp[key];
-  if (nextItems !== undefined) {
-    return showFiles(fileLookUp, selectedValue, nextItems, option);
-  }
-  const fileSystem = await selectedValue.getFs(selectedPath);
-
-  return fileSystem.list(selectedPath).then(subFiles => {
-    const subItems = subFiles.map(file =>
-      Object.assign({}, selectedValue, {
-        name: path.basename(file.fspath) + (file.type === FileType.Directory ? '/' : ''),
-        fsPath: file.fspath,
-        parentFsPath: selectedPath,
-        type: file.type,
-        description: '',
-      })
-    );
-
-    subItems.unshift(
-      Object.assign({}, selectedValue, {
-        name: '..',
-        fsPath: selectedValue.parentFsPath,
-        parentFsPath: '#will never reach here, cause the dir has alreay be cached#',
-        type: FileType.Directory,
-        description: 'go back',
-      })
-    );
-
-    if (allowChooseFolder) {
-      subItems.unshift(
-        Object.assign({}, selectedValue, {
-          name: '.',
-          fsPath: selectedPath,
-          parentFsPath: selectedValue.parentFsPath,
-          type: FileType.Directory,
-          description: 'choose current folder',
-        })
-      );
-    }
-
-    fileLookUp[key] = subItems;
-    return showFiles(fileLookUp, selectedValue, subItems, option);
-  });
+interface Row<T> extends vscode.QuickPickItem {
+  value: T;
+  action: 'open' | 'select' | 'back';
 }
 
-export function listFiles<T extends FileListItem>(
+// Labels and paths come from real services. A service called "." must never
+// behave as the user's explicit "choose current folder" action.
+export async function listFiles<T extends FileListItem>(
   items: T[],
-  option?: IFilePickerOption
-): Promise<T & FileListChildItem | undefined> {
-  const baseItems = items.map(item => Object.assign({}, item, { parentFsPath: ROOT }));
-  const fileLookUp = {
-    [ROOT]: baseItems,
-  };
-  return showFiles(fileLookUp, null, baseItems, option);
+  options: FilePickerOptions = {}
+): Promise<T | undefined> {
+  const rows = (entries: T[]): Row<T>[] => entries
+    .filter(item => item.type === FileType.Directory ||
+      (item.type === FileType.File && options.type !== FileType.Directory))
+    .map((item): Row<T> => ({
+      value: item, label: item.name, description: item.description, detail: item.detail,
+      action: item.type === FileType.Directory ? 'open' : 'select',
+    }))
+    .sort((a,b) => a.value.type === b.value.type ? a.label.localeCompare(b.label)
+      : a.value.type === FileType.Directory ? -1 : 1);
+
+  // Cache by the selected object, not the path. Two services can show the
+  // same absolute path while returning entirely different children.
+  const children = new Map<T, Row<T>[]>();
+  const levels = [rows(items)];
+  let first = true;
+  while (levels.length) {
+    const current = levels[levels.length-1];
+    const choice = first && options.openSingleRoot && current.length === 1 && current[0].action === 'open'
+      ? current[0] : await vscode.window.showQuickPick(current, {
+        placeHolder: 'Select a target...', matchOnDescription: true, matchOnDetail: true,
+      });
+    first = false;
+    if (!choice) return;
+    if (choice.action === 'back') {
+      levels.pop();
+      continue;
+    }
+    const selected = choice.value;
+    if (choice.action === 'select') return selected;
+
+    let next = children.get(selected);
+    if (!next) {
+      const fs = await selected.getFs(selected.fsPath);
+      const entries = await fs.list(selected.fsPath);
+      next = rows(entries.map(file => ({
+        ...selected, name: posix.basename(file.fspath) + (file.type === FileType.Directory ? '/' : ''),
+        fsPath: file.fspath, type: file.type, description: '', detail: undefined,
+      })).filter(file => !selected.filter || selected.filter(file)));
+      next.unshift({action:'back', value:selected, label:'..', description:'go back'});
+      if (options.type === undefined || options.type === FileType.Directory) {
+        next.unshift({action:'select', value:selected, label:'.', description:'choose current folder'});
+      }
+      children.set(selected,next);
+    }
+    levels.push(next);
+  }
 }

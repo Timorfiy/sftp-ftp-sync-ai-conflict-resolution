@@ -89,7 +89,8 @@ async function quietLink(fixture) {
 }
 
 async function setup({mode='ftp',manual=true,remote=false,keepalive=0,timeout=4000,quiet=false,stall,legacyInterval,
-  hooks,watch=false,backup=false,loadBackup=false,separateSsh,database,profiles}={}) {
+  hooks,watch=false,backup=false,loadBackup=false,separateSsh,database,profiles,
+  name='Network fixture',remotePath='/site'}={}) {
   const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'net-state-'));
   const storage=path.join(root,'private'),folder=path.join(root,'workspace');
   await fs.mkdir(folder);await fs.mkdir(storage);
@@ -104,7 +105,7 @@ async function setup({mode='ftp',manual=true,remote=false,keepalive=0,timeout=40
   const state=new Map(),store=new FolderStore(storage,folder,{
     get:(key,fallback)=>state.get(key)||fallback,update:async(key,value)=>state.set(key,value),
   });
-  const settings={protocol:ssh?'sftp':'ftp',name:'Network fixture',host:'127.0.0.1',port,
+  const settings={protocol:ssh?'sftp':'ftp',...(name?{name}:{}),host:'127.0.0.1',port,
     ...(profiles?{profiles}:{}),
     username:box.credentials.username,password:'secretStorage',connectTimeout:timeout,keepalive,
     ...(separateSsh?{ssh:separateSsh}:{}),
@@ -113,13 +114,20 @@ async function setup({mode='ftp',manual=true,remote=false,keepalive=0,timeout=40
     // The Windows loopback SFTP fixture reports 0666 for regular files.
     // Production POSIX attribute preservation is exercised on OpenSSH.
     ...(remote && process.platform==='win32'?{filePerm:666}:{}),
-    remotePath:'/site',uploadOnSave:watch,conflictCheck:false,useTempFile:false,concurrency:1,
+    remotePath,uploadOnSave:watch,conflictCheck:false,useTempFile:false,concurrency:1,
     watcher:{files:watch?'**/*':false,autoUpload:watch,autoDelete:false,autoRename:false},
     backup:{enabled:backup,location:'local',versions:2,folder:'copies',onDelete:true},...(hooks?{hooks}:{})};
   const service=new FileService(folder,folder,settings);
   const saved=newConnection('Network fixture',remote?undefined:'a'.repeat(64));
   store.state.connections.push(saved);
-  const p=new Project(service,store,saved,owner,false);
+  let p;
+  try { p=new Project(service,store,saved,owner,false); }
+  catch(error){
+    await relay?.close();
+    await server.close();
+    await fs.rm(root,{recursive:true,force:true});
+    throw error;
+  }
   const expected=serviceSecretKey(p.targetId,JSON.stringify([0,'127.0.0.1',port,settings.username,'password']));
   owner.secrets.get=async name=>{
     ++metrics.reads;
