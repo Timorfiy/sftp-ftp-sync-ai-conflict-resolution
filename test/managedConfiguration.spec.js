@@ -106,6 +106,38 @@ describe('T58: static schema, editor and MCP preflight agree', () => {
     expect(() => getConfigurationSchema(undefined, 'other')).toThrow();
   });
 
+  test('T58 T60 each section returns only the shared definitions needed by that section', () => {
+    const full = getConfigurationSchema();
+    expect(full.$defs).toEqual(definitions.$defs);
+    for (const protocol of ['ftp','sftp']) {
+      const schema = getConfigurationSchema(undefined,protocol);
+      for (const key of Object.keys(schema.properties)) {
+        const part = getConfigurationSchema(key,protocol);
+        const used = new Set();
+        const visit = value => {
+          for (const ref of JSON.stringify(value).matchAll(/"#\/\$defs\/([^"]+)"/g)) {
+            const name = ref[1];
+            expect(part.$defs).toHaveProperty(name);
+            expect(part.$defs[name]).toEqual(definitions.$defs[name]);
+            if (!used.has(name)) {
+              used.add(name);
+              visit(part.$defs[name]);
+            }
+          }
+        };
+        visit(part.properties);
+        expect(Object.keys(part.$defs).sort()).toEqual([...used].sort());
+        expect(part.omission).toEqual(schema.omission);
+        expect(part.generated).toEqual(schema.generated);
+      }
+    }
+    const watcher = getConfigurationSchema('watcher','sftp');
+    expect(watcher.$defs).toEqual({});
+    expect(watcher.properties.files.description).toMatch(/autoUpload.*autoDelete/);
+    expect(getConfigurationSchema('ssh','sftp').$defs).toHaveProperty('sshHop');
+    expect(getConfigurationSchema('hop','sftp').$defs).toHaveProperty('algorithmList');
+  });
+
   test('reports ineffective combinations separately from invalid values', () => {
     const input = {
       ...site, openSsh: true, watcher: { files: false, autoUpload: true, autoDelete: true, autoRename: true },

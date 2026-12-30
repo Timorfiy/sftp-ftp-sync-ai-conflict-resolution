@@ -80,6 +80,25 @@ export function documentSettings(config: Options): Options {
   return display;
 }
 
+// A field request only needs the definitions it references, including those
+// reached through another definition. The source is the bundled JSON schema.
+function referencedDefinitions(schema: Options) {
+  const result: Options = {};
+  const visit = (value: unknown) => {
+    if (!value || typeof value !== 'object') return;
+    if (record(value) && typeof value.$ref === 'string' && value.$ref.startsWith('#/$defs/')) {
+      const key = value.$ref.slice('#/$defs/'.length);
+      if (!own(result,key) && own($defs,key)) {
+        result[key] = $defs[key];
+        visit(result[key]);
+      }
+    }
+    Object.values(value).forEach(visit);
+  };
+  visit(schema);
+  return result;
+}
+
 export function getConfigurationSchema(section?: string, protocol?: string) {
   if (protocol && protocol !== 'ftp' && protocol !== 'sftp') invalid('protocol: Choose ftp or sftp.');
   const fields: Options = protocol
@@ -88,11 +107,12 @@ export function getConfigurationSchema(section?: string, protocol?: string) {
   if (section && !own(fields, section)) invalid('section: Choose a field of the selected protocol.');
   const selected = section ? fields[section] : undefined;
   const details = selected?.$ref === '#/$defs/ssh' ? $defs.ssh : selected;
+  const described = details?.properties ?? (section ? { [section]:details } : fields);
   return {
     protocol: protocol ?? 'any', section: section ?? 'connection',
     scope: 'Local connection and its profiles. Choose private access policies in the editor.',
-    properties: details?.properties ?? (section ? { [section]: details } : fields),
-    $defs,
+    properties: described,
+    $defs: section ? referencedDefinitions(described) : $defs,
     generated: createNewConfigTemplate(),
     omission: {
       ...initial, port: protocol === 'ftp' ? 21 : protocol ? 22 : { ftp: 21, sftp: 22 },

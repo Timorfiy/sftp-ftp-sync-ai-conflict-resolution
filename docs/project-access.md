@@ -22,6 +22,8 @@ The names in the tables identify stored fields for troubleshooting. Set them in 
 
 ## Profile and destination
 
+To let an agent find and edit an existing Remote file, open **SFTP: Manage AI Permissions**. Select **Manual** and **Read and Edit**, then enter the permitted folders. This preset also allows creating files and parent folders. For a narrower grant use **Choose Actions** and select **read** and **write**. Select **Review Each Change** to approve individual edits. Check the displayed destination, confirm **Allow File Changes** and **Apply Access**. After connecting, use **SFTP: Grant AI Access**. With **Read and Search** even an edit preview is refused.
+
 The following settings belong to a connection, profile and verified destination. A name such as DEV does not grant anything. Use the connection card to review the effective settings and the live state.
 
 | Field | Type and initial value | Owner action and effect |
@@ -85,6 +87,8 @@ Approve only self-contained programs whose startup environment, executable and d
 If private state is damaged, stop and recover it from a known good copy or re-establish the binding through setup. With all private state gone, a surviving Local configuration again defaults to Automatic, including the file events enabled in it. Disable unwanted automation before reopening a transferred project. Restore a Remote binding explicitly. Neither loss of state nor rollback grants new SSH or database permissions.
 
 ## Remote profiles and folder moves
+
+To change the current connection, open **SFTP: Project Settings** → **File Mode and Destination**. **Return to Local** is available only if the connection previously had a Local binding. A new Remote-only connection needs its own Local setup if you want to work from a project folder. Switching modes does not synchronize files.
 
 In **Project Settings**, use **Add Remote Profile** to define a second SFTP destination for the same Remote connection. Each entry in the private `remoteProfiles` map has a unique, case-sensitive name and the same fields as the base `remote` binding. The map is empty initially. Each profile is a complete login and root, with its own backup location and server identity. No credentials are inherited from a different host. **Set Profile** switches after you finish, cancel or keep your current work. Editing the location closes the old session and invalidates references. **Remote Exclusions** updates the profile's array of relative ignore patterns. The initial list is empty. Fixed protection of private files is always applied.
 

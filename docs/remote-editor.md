@@ -2,6 +2,8 @@
 
 Use Remote when the server holds the published site and you want to open individual files without downloading a project. You can work without AI. A separate Local connection in the same folder keeps its own profile, file events and access settings.
 
+For an agent edit, read [file permissions](project-access.md#profile-and-destination) and the [Windows-1251 example](recipes.md#text-and-binary-files). Ask `get_documentation` for `tool:remote_patch` for the exact call. After a permission change, check `get_capabilities` and read the file again for a new revision. A preview needs the same file rights as the edit.
+
 ## First connection
 
 1. Open a trusted folder in the desktop editor. It can be empty. Choose **SFTP: Set Up Project Access** and **New Remote Connection**.

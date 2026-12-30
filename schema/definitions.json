@@ -34,7 +34,7 @@
                 ]
               }
             ],
-            "description": "A glob string, false, or null. A glob is required for watcher automation."
+            "description": "A glob string, false, or null. A glob enables matching events for autoUpload and autoDelete. Editor renames use the separate autoRename flag."
           },
           "autoUpload": {
             "type": "boolean",

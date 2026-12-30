@@ -1,6 +1,6 @@
 'use strict';
 // Two independent Local services share the same remote folder and file name.
-const {record,report,cellSetup,waitFor,write,root,choose,waitText,start}=require('./stage-run');
+const {record,report,cellSetup,waitFor,sleep,write,root,choose,text,waitText,start}=require('./stage-run');
 const {execute,policy}=require('./installed-mcp');
 const {escape}=require('./installed-remote');
 const fs=require('node:fs/promises');
@@ -29,17 +29,26 @@ async function anonymousRoot(cell){
     const id=ws.connections[0].connectionId;
     await policy(cell,'On Connect','Read and Search',id);
     const caps=()=>client.run('get_capabilities',{workspace:ws.bucket,connectionId:id});
-    for(const action of ['list','listAll']){
+    // The local filename is already visible in Explorer. Wait for a row
+    // unique to the actual picker before sending Escape or revoking access.
+    const picker=async action=>{
       const visit=await start(cell,action);
-      await waitText(cell,name);
+      await waitText(cell,'choose current folder');
+      await sleep(350);
+      await report('Opened file choices for '+action);
+      return visit;
+    };
+    for(const action of ['list','listAll']){
+      const visit=await picker(action);
       await escape(cell);
+      await waitFor(async()=>!(await text(cell)).includes('choose current folder'),'dismiss the file list');
       await cell.done(visit);
       assert.equal(count(),0);
       assert.equal(await fs.readFile(file,'utf8'),'local original');
+      await report('Cancelled '+action+' without any transfer');
     }
     record.cancelledWithoutReads=2;
-    const visit=await start(cell,'list');
-    await waitText(cell,name);
+    const visit=await picker('list');
     assert.equal((await caps()).state,'granted');
     await cell.command('sftpSyncAI.revokeAiAccess',[id]);
     assert.equal((await caps()).state,'revoked');

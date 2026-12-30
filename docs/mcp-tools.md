@@ -48,7 +48,7 @@ Optional or conditional — **section** string 1–256, **protocol** "ftp" / "sf
 {"ok":true,"protocol":"sftp","section":"watcher","reference":"docs/connection-settings.md"}
 ```
 
-Compare properties, omission and generated values. Try another field after unknown_section. For ambiguous_workspace start the client with --workspace and the absolute folder path or use that window’s built-in client. Use validate_configuration before proposing edits. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
+Compare properties, omission and generated values. A section includes only the shared definitions it references. If the template omits a field such as downloadOnOpen, check omission for the default. Try another field after unknown_section. For ambiguous_workspace start the client with --workspace and the absolute folder path or use that window’s built-in client. Use validate_configuration before proposing edits. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
 
 ## validate_configuration
 
@@ -108,7 +108,7 @@ Optional or conditional — **connectionId** string 1–256.
 {"ok":true,"workspace":"DEMO_BUCKET","connectionId":"SHOP","sessionId":"LOCAL_SESSION","environment":"DEV","fileMode":"local","state":"granted","profile":"DEV"}
 ```
 
-Check the destination, state, file scope, SSH Commands and database aliases. Use the live sessionId. A disconnected Manual project needs a person. Choose connectionId explicitly in a multi-site workspace. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
+Check the destination, state, file scope, SSH Commands and database aliases. Use the live sessionId. A disconnected Manual project needs a person. Choose connectionId explicitly in a multi-site workspace. automation.eligible indicates that the connection permits automatic file events. Check each event flag separately. All can be off even when eligible is true. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
 
 ## upload_files
 
@@ -561,14 +561,14 @@ Required in a managed call — **workspace** string 1–4096, **connectionId** s
 Optional or conditional — **timeoutSeconds** integer 1–60 (default 30), **reason** string 0–2048, **action** string 1–256, **parameters** map to string 0–2097152 or number or boolean or null, **command** string 1–131072.
 
 ```json
-{"name":"ssh_exec","arguments":{"workspace":"DEMO_BUCKET","connectionId":"CATALOG","sessionId":"REMOTE_SESSION","requestId":"10000000-0000-4000-8000-000000000010","action":"php.lint","parameters":{"path":"index.php","expectedRevision":"PHP_REVISION"},"reason":"Check the reviewed test file"}}
+{"name":"ssh_exec","arguments":{"workspace":"DEMO_BUCKET","connectionId":"CATALOG","sessionId":"REMOTE_SESSION","requestId":"10000000-0000-4000-8000-000000000010","action":"php.lint","parameters":{"path":"index.php","expectedRevision":"PHP_REVISION"},"reason":"Check the reviewed test file","timeoutSeconds":1}}
 ```
 
 ```json
 {"ok":false,"terminal":false,"status":"awaitingApproval","operationId":"10000000-0000-4000-8000-000000000110","requestId":"10000000-0000-4000-8000-000000000010"}
 ```
 
-Use action with its declared parameters or command alone. In Local replace expectedRevision with the confirmed uploadOperationId. A person approves in the editor when required. For stale_revision check the file again. Never pass a password or use this as a publication fallback. Use a fresh UUID per new request. If the first reply is lost, only the same live exchange can repeat the identical request with that UUID. Otherwise wait or verify.
+Use action with its declared parameters or command alone. In Local replace expectedRevision with the confirmed uploadOperationId. A person approves in the editor when required. timeoutSeconds limits the first wait. For terminal false use the same operationId with ssh_wait, or ssh_cancel followed by ssh_wait. For stale_revision check the file again. Never pass a password or use this as a publication fallback. Use a fresh UUID per new request. If the first reply is lost, only the same live exchange can repeat the identical request with that UUID. Otherwise wait or verify.
 
 ## ssh_wait
 
@@ -648,7 +648,7 @@ Optional or conditional — none.
 {"ok":true,"databases":[{"databaseId":"DATA","alias":"Inventory","policy":"askEveryTime","state":"readyToTest"}]}
 ```
 
-Select an authorized alias only. The owner chooses login and TLS settings. An empty list means no authorized database alias is available. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
+Select an authorized alias only. The owner chooses login and TLS settings. An empty list means no authorized database alias is available. readyToTest indicates that a connection attempt is possible. It does not confirm a successful login and can remain unchanged after a successful query. Verify a connection with Test Database in the editor or check the result of an authorized query. A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.
 
 ## db_transaction
 
@@ -681,14 +681,14 @@ Required in a managed call — **workspace** string 1–4096, **connectionId** s
 Optional or conditional — **timeoutSeconds** integer 1–60 (default 30), **values** array of string 0–2097152 or number or boolean or null 0–65535, **transactionId** UUID, **reason** string 0–2048.
 
 ```json
-{"name":"db_query","arguments":{"workspace":"DEMO_BUCKET","connectionId":"CATALOG","sessionId":"REMOTE_SESSION","databaseId":"DATA","requestId":"10000000-0000-4000-8000-000000000012","sql":"SELECT id, label FROM cells WHERE id = ?","values":[1],"transactionId":"10000000-0000-4000-8000-000000000601"}}
+{"name":"db_query","arguments":{"workspace":"DEMO_BUCKET","connectionId":"CATALOG","sessionId":"REMOTE_SESSION","databaseId":"DATA","requestId":"10000000-0000-4000-8000-000000000012","sql":"SELECT id, label FROM cells WHERE id = ?","values":[1],"transactionId":"10000000-0000-4000-8000-000000000601","timeoutSeconds":1}}
 ```
 
 ```json
 {"ok":true,"status":"completed","terminal":true,"operationId":"10000000-0000-4000-8000-000000000112","requestId":"10000000-0000-4000-8000-000000000012","result":{"transactionState":"active","transactionId":"10000000-0000-4000-8000-000000000601","resultSet":0,"columns":[{"name":"id","type":"INT"},{"name":"label","type":"VAR_STRING"}],"rows":[[1,"alpha"]],"rowCount":1,"truncated":false}}
 ```
 
-Send a single statement. Bind values, never identifiers, and send large numbers as exact strings. An active transaction is not committed. Observe actual state after DDL, failure or a stored procedure. For db_parameters_unsupported do not interpolate values. Use a fresh UUID per new request. If the first reply is lost, only the same live exchange can repeat the identical request with that UUID. Otherwise wait or verify.
+Send a single statement. Bind values, never identifiers, and send large numbers as exact strings. timeoutSeconds limits the first wait. For terminal false use the same operationId with db_wait, or db_cancel followed by db_wait. The execution limit is a separate profile setting. An active transaction is not committed. Observe actual state after DDL, failure or a stored procedure. For db_parameters_unsupported do not interpolate values. Use a fresh UUID per new request. If the first reply is lost, only the same live exchange can repeat the identical request with that UUID. Otherwise wait or verify.
 
 ## db_wait
 

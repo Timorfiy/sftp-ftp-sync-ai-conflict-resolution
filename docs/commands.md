@@ -90,6 +90,11 @@ If the profile or file connection changes during selection, open the list again.
 
 ## Sync
 
+From the Command Palette, Sync uses the folder of the active Local file.
+With no active document, it uses the selected Local project root. With a
+virtual Remote document active, Sync does not switch to a neighbouring
+Local project. Select a Local folder in Explorer to set the scope explicitly.
+
 | Command | Where | Effect | ID suffix |
 |---|---|---|---|
 | **Sync Local → Remote** | Palette, Explorer | After confirmation, write local changes to the server. An enabled delete option can remove server-only items. | `sync.localToRemote` |

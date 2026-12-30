@@ -29,7 +29,7 @@ To update an alias, select it under **SFTP: Manage Database Connections**. Choos
 | Choice | Effect |
 |---|---|
 | **Disabled** | Default. No agent SQL through this adapter. Personal terminal and tunnel access remain independent. |
-| **Read Only** | Use a separate, restricted MySQL account. The adapter checks effective privileges and fails closed if it cannot establish read isolation. A writable role available for activation can invalidate this setting. |
+| **Read Only** | Use a dedicated account with direct `SELECT` grants. The adapter rejects role grants, including read-only roles, and `EXECUTE` privileges. If it cannot verify read isolation, it refuses the request. [See the account checks](mysql-driver.md). |
 | **Ask Every Time** | Review each SQL statement and transaction action. Waiting, cancelling and reading additional pages do not repeat approval. A transaction can hold locks while you review the next step. |
 | **Full Access** | Authorized agents can run arbitrary SQL without further extension approval, including multi-row updates and DDL on PROD. Changes may be irreversible. The default schema does not restrict every privilege granted to this account. |
 

@@ -53,9 +53,11 @@ All clients have the same project rights. Operations, confirmations, transaction
 
 ## Wait or cancel
 
+For `ssh_exec` or `db_query`, set `timeoutSeconds` to `1` for a short first wait. This field controls how long the client waits for a reply. The profile's execution limit controls how long the command or query may run. If the result is still running, keep its `operationId`. Continue with `ssh_wait` or `db_wait`, or request a stop with `ssh_cancel` or `db_cancel` and check the same operation again. A client timeout can occur before any reply reaches you.
+
 | Observed state | Next action |
 |---|---|
-| `blocked` or `denied` before acceptance | Check `error.code` and `error.nextStep`. No accepted operation exists without its ID. |
+| `blocked` or `denied` | Check `error.code` and `error.nextStep`. A terminal refusal can include an `operationId` when the job was accepted and the action was then denied. Do not wait again on a terminal result. |
 | `awaitingApproval` | A person must decide in the editor. Closing the review rejects the request. Wait on the same operation. |
 | `pending`, `connecting`, `running` or `timedOut: true` with `terminal: false` | Keep the ID. Use `files_wait`, `uploads_wait`, `ssh_wait` or `db_wait`. No second execution is needed. |
 | `cancelRequested` | Await the terminal result. Send `files_cancel`, `ssh_cancel` or `db_cancel` only for the chosen job. Ending a connection alone does not prove rollback. |
@@ -68,7 +70,7 @@ An owner approval expires after five minutes. Confirmed access itself has no cou
 
 ## Read the result
 
-For new operations `terminal: false` is an intermediate reply, even when `ok` is false. A final error has `isError: true`. A mixed file batch requires reviewing each item. For Local uploads `ok: true` can still mean pending work or a partial upload. Check `terminal`, `uploaded`, `total` and `files`. Use the [Local conflict procedure](configuration.md#resolve-a-local-conflict) before waiting for a stalled batch.
+For new operations `terminal: false` is an intermediate reply, even when `ok` is false. The server marks a final tool error with `isError: true`. Some clients expose only the text blocks. Always inspect the JSON body for `ok`, `terminal`, `status` and `error.code`. A mixed file batch requires reviewing each item. For Local uploads `ok: true` can still mean pending work or a partial upload. Check `terminal`, `uploaded`, `total` and `files`. Use the [Local conflict procedure](configuration.md#resolve-a-local-conflict) before waiting for a stalled batch.
 
 Read `structuredContent` when available. A text-only client parses the JSON in `content[0].text`. When this object includes `dataBlock: 1`, remove that pointer and merge the top-level fields from the JSON in `content[1].text`. This keeps the summary short and supplies the exact page separately. Earlier file and conflict tools keep the single JSON block. Use only the exact authorized `content` field for file bytes or command output. Follow the returned `nextOffset`, revision and cursor. A display title, error, omission marker, diff prefix or snippet is never a replacement file. Data can be incomplete. Never use a truncated result as the full source of a rewrite.
 
