@@ -1,0 +1,14 @@
+'use strict';
+const fs=require('node:fs');
+const {execFileSync}=require('node:child_process');
+const assert=require('node:assert/strict');
+const {createHash}=require('node:crypto');
+assert.equal(process.getuid(),1000);
+assert.equal(process.cwd(),'/home/node');
+fs.mkdirSync('proof');
+const pkg=require('./packages.json').packages.find(p=>p.name==='x11-xkb-utils');
+assert.equal(createHash('sha256').update(fs.readFileSync('/tmp/xkb.deb')).digest('hex'),pkg.sha256);
+assert(!fs.existsSync('/usr/bin/xkbcomp'));
+execFileSync('dpkg-deb',['-x','/tmp/xkb.deb','keyboard']);
+assert(fs.lstatSync('keyboard/usr/bin/xkbcomp').isFile());
+execFileSync('tar',['--format=ustar','--mode=0755','-cf','proof/xkb.tar','-C','keyboard/usr/bin','xkbcomp']);

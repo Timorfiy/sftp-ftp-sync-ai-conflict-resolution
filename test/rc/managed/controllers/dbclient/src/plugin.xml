@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plugin>
+    <extension point="org.eclipse.core.runtime.applications" id="probe">
+        <application visible="false">
+            <run class="local.dbclient.Probe"/>
+        </application>
+    </extension>
+</plugin>
