@@ -314,7 +314,7 @@ export class RemoteMcp {
     const list = this.documents.list(p).filter(item=>item.targetId === p.targetId && item.status === 'conflict' &&
       item.profile === p.profile && fileRight(p.policy,item.path,'metadata') && !containsSecret(item.path));
     const matches = list.map(item=>({path:item.path,status:item.status,workspace:p.folder.bucket,
-      conflictId:digest(JSON.stringify([p.targetId,p.sessionId,ctx.owner,item.path]))}));
+      conflictId:digest(JSON.stringify([p.targetId,p.sessionId,ctx.owner,item.path,item.stamp]))}));
     if (tool === 'conflicts_list') return {ok:true,conflicts:matches.slice(0,input.limit)};
     const row = matches.find(item=>item.conflictId===input.conflictId);
     if (!row) throw new OperationError('not_found','No accessible conflict exists for this session.', 'blocked');
@@ -329,7 +329,9 @@ export class RemoteMcp {
       const page = textPage(local,encoding,input.offset,input.maxBytes);
       return {ok:true,...row,...page,side:'local',offset:input.offset,truncated:!page.eof,sha256:digest(local)};
     }
-    const current = await this.snapshots.load(p,ctx,files,row.path);
+    const current = tool==='conflicts_read'
+      ? await this.snapshots.conflict(p,ctx,files,row.path,row.conflictId,input.offset)
+      : await this.snapshots.load(p,ctx,files,row.path);
     ctx.check();
     if (tool === 'conflicts_read') {
       const page = textPage(current.bytes,encoding,input.offset,input.maxBytes);

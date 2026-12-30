@@ -114,13 +114,14 @@ export function activityResultMessage(group: ActivityGroup): string {
   const counts = activityCounts(group);
   const destination = [...group.connections.values()].map(connection => connection.label).join(', ');
   const suffix = destination ? ` · ${destination}` : '';
+  const unit = counts.total === 1 ? 'file' : 'files';
   let result = counts.uploaded && counts.downloaded
-    ? `Uploaded ${counts.uploaded}; downloaded ${counts.downloaded} files`
+    ? `Uploaded ${counts.uploaded} · Downloaded ${counts.downloaded}`
     : counts.downloaded
-      ? `Downloaded ${counts.downloaded}${counts.total > counts.completed ? ` of ${counts.total}` : ''} files`
+      ? `Downloaded ${counts.downloaded}${counts.total > counts.completed ? ` of ${counts.total}` : ''} ${unit}`
       : counts.uploaded || counts.total
-        ? `Uploaded ${counts.uploaded}${counts.total > counts.completed ? ` of ${counts.total}` : ''} files`
-        : counts.actions ? `Completed ${counts.actions} actions` : group.cancelRequested ? 'Transfer cancelled' : counts.issues ? 'Transfer could not be completed' : 'No files to transfer';
+        ? `Uploaded ${counts.uploaded}${counts.total > counts.completed ? ` of ${counts.total}` : ''} ${unit}`
+        : counts.actions ? `Completed ${counts.actions} ${counts.actions===1?'action':'actions'}` : group.cancelRequested ? 'Transfer cancelled' : counts.issues ? 'Transfer could not be completed' : 'No files to transfer';
   const changes = [...group.items.values()].filter(item => (item.kind === 'rename' || item.kind === 'delete') && item.status === 'completed');
   if (changes.length && counts.total) result += `; ${changes.length} rename/delete actions completed`;
   if (group.cancelRequested || counts.cancelled) result += '; remaining work cancelled or not started';

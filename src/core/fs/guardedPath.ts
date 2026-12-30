@@ -65,7 +65,7 @@ export function unknownTransfer() {
 /** Record dispatch before a single mutation. Never replay if the reply is lost. */
 export async function changeRemote(
   name: string, check: () => void, action: () => Promise<void>,
-  options: { verify?: () => Promise<void>; sha256?: string; backupId?: string } = {}
+  options: { preflight?: () => Promise<void>; verify?: () => Promise<void>; sha256?: string; backupId?: string } = {}
 ): Promise<void> {
   check();
   await beforeChange(name, options.sha256, options.backupId);
@@ -73,6 +73,7 @@ export async function changeRemote(
   let accepted = false;
   try {
     check();
+    if (options.preflight) { await options.preflight(); check(); }
     dispatched = true;
     await withFileDispatch(check, action);
     accepted = true;

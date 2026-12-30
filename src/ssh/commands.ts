@@ -27,7 +27,7 @@ async function approve(project: Project, input: ToolData, plan: CommandPlan, ctx
     ctx.fail('secret_input','Do not pass connection credentials as command arguments.','blocked');
   }
   await ctx.approve('Run one SSH command?',[
-    visible(project.label) + ' · ' + project.environment, visible(endpoint(project,true)),
+    visible(project.label), visible(endpoint(project,true)),
     changed ? 'The approved program could not be verified. Automatic approval was removed.' : '',
     'Directory · ' + (plan.directory ? visible(plan.directory) : 'SSH login directory'),
     'Command · ' + visible(plan.command),

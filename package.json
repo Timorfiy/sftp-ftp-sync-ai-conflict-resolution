@@ -89,7 +89,7 @@
     ],
     "configuration": {
       "type": "object",
-      "title": "SFTP/FTP Sync + AI Conflict Resolution",
+      "title": "SFTP Sync AI",
       "properties": {
         "sftp.externalMcp.enable": {
           "type": "boolean",
@@ -418,7 +418,7 @@
       {
         "command": "sftpSyncAI.clearConflictState",
         "title": "Clear Conflict State",
-        "category": "SFTP/FTP Sync + AI Conflict Resolution"
+        "category": "SFTP"
       },
       {
         "command": "sftpSyncAI.activity.open",
@@ -1118,12 +1118,12 @@
         {
           "command": "sftpSyncAI.rename.remote",
           "group": "7_modification@1",
-          "when": "view == remoteExplorer && (viewItem == folder || viewItem == file)"
+          "when": "view == remoteExplorer && (viewItem == folder || viewItem == file || viewItem == managedFile)"
         },
         {
           "command": "sftpSyncAI.delete.remote",
           "group": "7_modification@2",
-          "when": "view == remoteExplorer && (viewItem == folder || viewItem == file)"
+          "when": "view == remoteExplorer && (viewItem == folder || viewItem == file || viewItem == managedFile)"
         },
         {
           "command": "sftpSyncAI.create.folder",
@@ -1349,7 +1349,8 @@
     "package:list": "vsce ls --tree",
     "release:dry-run": "node scripts/release.js dry-run",
     "lint": "eslint src",
-    "lint:fix": "eslint src --fix"
+    "lint:fix": "eslint src --fix",
+    "docs:mcp": "node scripts/mcp-reference.js"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

@@ -12,7 +12,8 @@ const {
   writeReleaseMetadata,
 } = require('../scripts/release');
 
-function createVsix(filename, entries = [['extension/README.md', 'release fixture']]) {
+const {packageContents}=require('./fixtures/packageContents');
+function createVsix(filename, entries = packageContents({name:'dynamic-name',publisher:'Publisher',version:'1.2.3'})) {
   return new Promise((resolve, reject) => {
     const zip = new yazl.ZipFile();
     for (const [name, content] of entries) {

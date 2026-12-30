@@ -1,9 +1,8 @@
 # Configuration options
 
-Version 0.8.3 reads one configuration object, an array of configuration
-objects, and optional profiles from `.vscode/sftp.json`. SFTP and FTP are the
-supported protocols. Runtime-only protocol values are not part of the
-first-release contract.
+Version 1.0.0 reads one Local connection object or a nonempty array from `.vscode/sftp.json`. Each connection has its own profiles. Start with [profile and route resolution](connection-settings.md#resolution-order). Choose a private [Remote connection](remote-editor.md) without a JSON mirror if you want to open files directly on the server.
+
+These fields are owner-controlled public Local options. An agent can propose a non-secret change and validate it without connecting. A new template explicitly sets only the fields listed in the generated column or in its JSON. Other optional fields are absent. An omitted optional field without a default is inactive. The selected profile inherits the base unless otherwise specified. Review a new effective destination, hook, credential source or TLS setting before sending a file. A configuration reload can close the affected session. Use [Project Access](project-access.md) for all private decisions.
 
 Start with the strict-JSON examples in the [quick start](../README.md#quick-start).
 Do not put passwords, passphrases, private keys, or tokens in examples or a
@@ -73,7 +72,7 @@ configuration with the longest matching `context` handles a local path.
 | `interactiveAuth` | boolean or string array | Keyboard-interactive authentication. |
 | `algorithms` | object | `ssh2` transport algorithm overrides. Omit unless required. |
 | `sshConfigPath` | string | OpenSSH config path; the platform home-file path is used when omitted. |
-| `sshCustomParams` | string | Extra command used only by **Open SSH in Terminal**. |
+| `sshCustomParams` | string | Extra shell parameters used only by **Open System SSH** after the owner's confirmation. |
 | `hop` | object or object array | SSH connection chain. Each hop needs explicit usable authentication. |
 | `limitOpenFilesOnRemote` | boolean or number | `false`/omitted disables; `true` uses 222; a number is clamped to at least 127. |
 | `keepalive` | non-negative integer | Milliseconds. Omission uses 30000 for SFTP; `0` disables. |
@@ -87,7 +86,7 @@ the stored record.
 | Property | Type | Behavior |
 | --- | --- | --- |
 | `secure` | boolean, `"control"`, or `"implicit"` | `false` is plain FTP. `true` is explicit TLS. `"control"` currently maps to full explicit TLS. `"implicit"` selects implicit TLS. FTPS is experimental. |
-| `secureOptions` | object or `null` | Options passed to Node.js TLS. |
+| `secureOptions` | object or `null` | Verified TLS options only. See [certificate settings](connection-settings.md#settings-that-need-attention). |
 | `passive` | boolean | Accepted compatibility property; the current client manages passive transfers internally. |
 | `ftpKeepAliveInterval` | non-negative integer | FTP NOOP interval in milliseconds. Omission or `0` disables it. Overrides common `keepalive`. |
 | `ftpReconnectAttempts` | non-negative integer | Retry count for safely restartable FTP transfers. Omission is `0`. |
@@ -108,10 +107,12 @@ the locally retained credential.
 | `filePerm` | number | omitted |
 | `dirPerm` | number | omitted |
 
-`conflictCheck` compares exact remote modification time and byte size against
+`conflictCheck` compares server modification time at second precision and byte size against
 the last observed baseline. It blocks when the remote changed, the baseline is
 missing, or FTP cannot provide a safe timestamp. It is intentionally
 incompatible with Local-to-Remote `syncOption.delete`.
+
+For Local, `useTempFile: false` publishes directly. A transfer interruption can leave a partial server file. If you request a staged upload, choose a private location outside the site in **Project Settings → Private Staging Directory** on the same filesystem and verify its permissions. A failed safe rename never triggers removal of the original or automatic direct fallback. Direct Overwrite in a Remote profile cannot change this Local option. `filePerm` and `dirPerm` are numeric Unix permission digits such as `644` and `755`. Omission avoids forcing a new mode. Review ownership and ACL requirements with the host.
 
 ## Ignore and watcher
 
@@ -132,10 +133,9 @@ incompatible with Local-to-Remote `syncOption.delete`.
 }
 ```
 
-`watcher.files` accepts a glob, `false`, or `null`. `autoDelete` is destructive:
-local deletion can recursively delete remote content. `autoRename` covers
-renames performed through the editor, not arbitrary terminal/Git filesystem
-changes.
+`watcher.files` accepts a glob, `false` or `null`. With no glob, `autoUpload` and `autoDelete` have no matching file events. `autoDelete` can recursively remove server content. `autoRename` uses editor rename events. A command-line rename can produce separate filesystem events.
+
+An enabled watcher can publish changes made by **any process**, including an agent whose MCP access is disabled. Save events have the same independence. Turn off `uploadOnSave` and all watcher actions when only explicit publication is wanted. Manual drops offline events. No queued event follows a profile change to another server.
 
 ## Sync options
 
@@ -173,18 +173,12 @@ both sides, compares modification times, and does not use `delete`.
 }
 ```
 
-`versions` is a non-negative integer and is a hard per-file limit. Backup
-coverage is text/source content only. Binary or unsupported content is skipped.
+`versions` is a non-negative integer. Zero disables new recovery copies. A positive limit applies per file history. An active or unverified replacement can protect a recovery copy until its outcome is known. See [backup coverage](recovery.md#backups).
 
-- Before remote overwrite, backup creation is **fail-open**: transfer may
-  continue with a warning.
-- Explicit remote deletion with `onDelete` is **fail-closed**: all promised
-  copies must succeed before anything is deleted.
-- `syncOption.delete` has no backup promise.
-- Successful Remote-to-Local replacement retains no extension recovery
-  version.
-
-The backup folder is automatically excluded from transfer and Remote Explorer.
+- Ordinary Local upload attempts text backups and can proceed with a warning on failure.
+- Remote replacements with enabled positive retention and explicit deletions covered by `onDelete` require verified copies, including binary bytes.
+- `syncOption.delete` and replacement of a local file by a download have no extension recovery promise.
+- An omitted Local `backup.location` uses remote storage. A generated template and the initial Remote choice prefer local storage. A relative server folder in Local resolves from `remotePath`. Confirm a private server location before use. The backup folder is excluded from transfers and Remote Explorer.
 
 ## Remote Explorer
 
@@ -216,8 +210,8 @@ cross-configuration moves.
 }
 ```
 
-Each non-empty value is a shell command run from the workspace root with a
-30-second timeout. A failing pre-hook stops the operation; a failing post-hook
+Each non-empty value is a local shell command run from the workspace root with a
+30-second timeout. The owner must approve executable settings independently. A changed program or unverifiable command may require a new decision. A failing pre-hook stops the operation; a failing post-hook
 cannot undo completed work. Review hooks before using configuration from
 another person or repository.
 
@@ -225,7 +219,7 @@ another person or repository.
 
 `profiles` contains named override objects and `defaultProfile` selects one.
 Profiles inherit the top-level connection, then override specified values.
-`ignore` is appended; object options such as `watcher` are replaced as a whole.
+`ignore` is appended. Objects such as `watcher` are replaced as a whole. `ssh` merges by field and `hop` replaces the full chain. A new endpoint cannot inherit the old authentication. See [the full resolution order](connection-settings.md#resolution-order).
 
 ```json
 {

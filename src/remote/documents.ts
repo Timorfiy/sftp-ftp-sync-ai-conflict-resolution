@@ -4,6 +4,7 @@ import type { Projects } from '../access/registry';
 import { choose, confirm, Dismissed } from '../access/choices';
 import { protectedPath, requireTrust, validRelative } from '../access/guards';
 import { codeError } from '../access/storage';
+import { compactName } from '../access/presentation';
 import { binding, Binding, cacheId, Contents, Copy, diskBytes, editorLimit, Metadata, WorkingCopies } from './cache';
 import { RemoteRead, remoteFiles } from './files';
 import { WorkingFileProvider } from './provider';
@@ -149,6 +150,13 @@ export class RemoteDocuments implements vscode.Disposable {
     if (!meta) throw codeError('target_changed', failure.target_changed);
     return meta;
   }
+  activeFile() {
+    const meta = this.provider.find(vscode.window.activeTextEditor?.document.uri);
+    if (!meta) return;
+    const project = this.target(meta);
+    if (!project) fail('target_changed');
+    return {project,file:meta.path};
+  }
   activeProject(): Project | undefined {
     const meta = this.provider.find(vscode.window.activeTextEditor?.document.uri);
     return meta && this.target(meta);
@@ -197,8 +205,9 @@ export class RemoteDocuments implements vscode.Disposable {
     const mode = this.target(meta) && p.saved.saveBehavior === 'server' ? 'server' : 'local';
     const name = p.saved.label + ' / ' + (meta.profile || 'Base');
     const network = online ? '' : 'Offline · Local changes only · ';
-    this.status.text = (online ? '$(cloud) ' : '$(cloud-offline) ') + name + ' · ' + network + state +
-      ' · ' + shortcut + ' ' + mode + ' · ' + meta.encoding;
+    this.status.text = (online ? '$(cloud) ' : '$(cloud-offline) ') +
+      (online ? '' : 'Offline · ') + state + ' · ' + shortcut + ' ' + mode + ' · ' + meta.encoding +
+      ' · ' + compactName(name);
     this.status.tooltip = name + '\n' + meta.path + '\n' + network + state + '\n' +
       'Source encoding: ' + meta.encoding + (meta.bom ? ' with BOM' : '') + '\n' +
       shortcut + (mode === 'server' ? ' saves to the server when connected.' : ' saves locally.') +
@@ -626,7 +635,8 @@ export class RemoteDocuments implements vscode.Disposable {
   list(p: Project) {
     return this.cache.all(p).flatMap(meta => {
       const status = this.state(meta);
-      return status ? [{ path: meta.path, profile: meta.profile, targetId: meta.targetId, status }] : [];
+      return status ? [{ path: meta.path, profile: meta.profile, targetId: meta.targetId, status,
+          ...(status==='conflict' ? {stamp:meta.mtime} : {}) }] : [];
     });
   }
 

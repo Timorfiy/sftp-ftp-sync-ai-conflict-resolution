@@ -1,4 +1,6 @@
 import { randomUUID } from 'crypto';
+import { activeScope } from '../../access/scope';
+import { codeError } from '../../access/storage';
 import { FileType } from '../../core/fs/fileSystem';
 import { hashStream } from '../../core/backup';
 import type { FileStats } from '../../core/fs/fileSystem';
@@ -97,6 +99,9 @@ export function createConflictLifecycle(
       }
 
       const remote = await remoteStatOrUndefined(context);
+      if (remote && activeScope()?.uploadMode === 'create') {
+        throw codeError('file_access_denied','A create-only grant cannot review or overwrite an existing file.');
+      }
       if (!remote) {
         return;
       }

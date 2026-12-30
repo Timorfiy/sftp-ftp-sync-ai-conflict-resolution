@@ -12,23 +12,17 @@ preliminary until the installed editors have been checked manually.
 | macOS 14, Intel | No runner in this matrix; not manually verified |
 | Windows 10/11 | Existing Windows runner; no new claim of Windows 10/editor UI qualification |
 
-Hosted runner OS checks verify core behavior, native filesystem operations,
-loopback FTP/SFTP, standalone MCP stdio, compilation and VSIX packaging. They do
-not launch installed VS Code/Cursor, exercise OS credential stores, or verify
-editor MCP registration. A separate macOS job runs filesystem and watcher tests
-on an isolated case-sensitive APFS volume. Exact completed runs and gaps are
-recorded in the repository's cross-platform QA report.
+The repository's hosted jobs cover operating-system behavior, native filesystem operations, loopback FTP/SFTP, standalone MCP stdio, compilation and VSIX packaging. This table describes the workflow and earlier coverage. It is not a report of current 1.0.0 CI runs. Installing a universal archive does not establish equivalence of credential storage, local IPC or editor APIs.
 
-Linux and macOS compatibility was implemented with AI assistance. Automated
-checks cover the operating systems and architectures listed in the test report.
+The Windows qualification uses isolated desktop editor profiles, ordinary extension installation, synthetic endpoints and automated editor controls. The minimum versions are compatibility targets. Verify host integration on any older build or customized distribution you deploy.
+
+Linux and macOS compatibility was implemented with AI assistance.
 The extension has not been manually tested in installed VS Code or Cursor on
 Linux/macOS. Editor UI, credential storage, and editor MCP integration remain
 unverified in those environments.
 
 Linux ARM64, other distributions, browser editors, Remote SSH, WSL and Dev
-Containers are outside this compatibility stage. FTP/SFTP and configuration
-contracts remain unchanged; FTPS remains experimental. The MCP server uses the
-editor's own runtime, so users do not need a separate Node.js installation.
+Containers are outside this compatibility stage. Read the [upgrade notes](upgrade.md) before resuming automation. FTPS remains experimental. The built-in MCP server uses the editor's runtime. An external Node launcher requires a compatible local Node.js installation. SSH and MySQL run in the desktop extension host. Nothing needs to be installed in the site's application directories.
 
 Local paths keep the local OS syntax; server paths use POSIX syntax. Linux paths
 are case-sensitive. macOS path matching uses read-only filesystem detection,

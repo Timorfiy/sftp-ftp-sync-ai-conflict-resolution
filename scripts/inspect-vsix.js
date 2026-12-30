@@ -1,6 +1,24 @@
 const fs = require('fs');
 const path = require('path');
 const yauzl = require('yauzl');
+const guides = require('../resources/mcp/guides.json');
+
+const metadata = ['[Content_Types].xml', 'extension.vsixmanifest'];
+const files = [
+  'package.json', 'readme.md', 'changelog.md', 'FAQ.md', 'LICENSE.txt',
+  'dist/extension.js', 'dist/mcp-server.js',
+  'schema/config.schema.json', 'schema/simple-config.schema.json', 'schema/definitions.json',
+  'schema/sftp.schema.json', 'schema/ftp.schema.json',
+  'resources/mcp/launch.cjs', 'resources/mcp/conflict-resolution-instructions.md', 'resources/mcp/guides.json',
+  'resources/remote-explorer.svg', 'resources/dark/refresh.svg', 'resources/light/refresh.svg',
+  'resources/dark/upload.svg', 'resources/light/upload.svg',
+  'assets/faq/upload_changed_files_shortcut.png', 'assets/showcase/remote-explorer.png',
+  'docs/home.md', 'docs/common_configuration.md', 'docs/sftp_configuration.md', 'docs/ftp_configuration.md',
+  ...Object.values(guides).map(([, file])=>file).filter(file=>file.startsWith('docs/')),
+];
+const requiredPaths = [...metadata, ...files.map(file=>'extension/'+file)];
+const allowed = new Set(requiredPaths);
+const maxUncompressed = 32 * 1024 * 1024;
 
 const FAILURE_ID = 'packaging.inspection-failed';
 const TROUBLESHOOTING = 'docs/troubleshooting.md#packaging';
@@ -8,7 +26,7 @@ const MAX_ICON_BYTES = 1024 * 1024;
 const MAX_ICON_DIMENSION = 1024;
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const forbiddenPath = /(?:^|\/)(?:test|tests|__mocks__|fixtures|node_modules|\.vscode|\.kent-tmp)(?:\/|$)|(?:^|\/)\.env(?:\.|$)|\.(?:pem|key|p12|pfx|crt|cer|log)$|release-readiness-roadmap|preview-sync-feature-spec/i;
-const textFile = /\.(?:js|json|md|txt|xml|ya?ml|css|html|schema)$/i;
+const textFile = /\.(?:c?js|json|md|txt|xml|ya?ml|css|html|schema|svg|vsixmanifest)$/i;
 const canaries = [
   'PW-8a751a67-246f-4a51',
   'PP-8da76fe1-06bf-48b8',
@@ -26,8 +44,7 @@ function redactedMessage(error) {
   return message;
 }
 
-function inspectVsix(vsixPath) {
-  const manifest = require('../package.json');
+function inspectVsix(vsixPath, manifest = require('../package.json')) {
   const vsix = path.resolve(vsixPath || `${manifest.name}-${manifest.version}.vsix`);
   return new Promise((resolve, reject) => {
     if (!fs.existsSync(vsix)) {
@@ -42,6 +59,8 @@ function inspectVsix(vsixPath) {
       }
       const entries = [];
       const entrySizes = new Map();
+      const names = new Set();
+      let bytes = 0;
       const pngDimensions = new Map();
       const violations = [];
       let iconPath;
@@ -59,6 +78,15 @@ function inspectVsix(vsixPath) {
       zip.on('entry', entry => {
         const name = entry.fileName.replace(/\\/g, '/');
         entries.push(name);
+        bytes += entry.uncompressedSize;
+        if (entries.length > 256 || bytes > maxUncompressed) {
+          fail(new Error('VSIX exceeds the inspection size limit.'));
+          return;
+        }
+        const key = name.toLowerCase();
+        if (names.has(key)) violations.push('duplicate path: ' + name);
+        names.add(key);
+        if (!entry.uncompressedSize) violations.push('empty entry: ' + name);
         entrySizes.set(name, entry.uncompressedSize);
         if (forbiddenPath.test(name)) {
           violations.push(`forbidden path: ${name}`);
@@ -93,13 +121,28 @@ function inspectVsix(vsixPath) {
             if (name === 'extension/package.json') {
               try {
                 const packagedManifest = JSON.parse(text);
+                if (['name','version','publisher'].some(key=>packagedManifest[key] !== manifest[key]) ||
+                    !/^([.][\/])?dist\/extension(?:\.js)?$/.test(packagedManifest.main || '')) {
+                  violations.push('Wrong product, version, publisher or entry point.');
+                }
                 if (typeof packagedManifest.icon === 'string') {
                   iconPath = `extension/${packagedManifest.icon.replace(/\\/g, '/').replace(/^\.\//, '')}`;
                 }
-              } catch (error) {
-                fail(error);
+              } catch {
+                fail(new Error('Invalid VSIX manifest JSON.'));
                 return;
               }
+            }
+            if (name === 'extension.vsixmanifest' && /\bTargetPlatform=["'](?!universal["'])/i.test(text)) {
+              violations.push('Expected a universal VSIX.');
+            }
+            if (name === 'extension/resources/mcp/guides.json' || name.startsWith('extension/schema/')) {
+              try {
+                const parsed = JSON.parse(text);
+                if (name.endsWith('guides.json') && JSON.stringify(parsed) !== JSON.stringify(guides)) {
+                  violations.push('MCP documentation index mismatch.');
+                }
+              } catch { violations.push('Invalid JSON in ' + name); }
             }
             if (canaries.some(canary => text.includes(canary))) {
               violations.push(`secret canary in ${name}`);
@@ -113,6 +156,13 @@ function inspectVsix(vsixPath) {
           return;
         }
         settled = true;
+        for (const name of requiredPaths) if (!entrySizes.has(name)) violations.push('missing required file: ' + name);
+        if (!iconPath || !/^extension\/resources\/[a-z\d_-]+\.png$/i.test(iconPath) || !entrySizes.has(iconPath)) {
+          violations.push('Missing or invalid extension icon.');
+        }
+        for (const name of entries) {
+          if (!allowed.has(name) && name !== iconPath && !forbiddenPath.test(name)) violations.push('unexpected file: ' + name);
+        }
         if (iconPath && entrySizes.get(iconPath) > MAX_ICON_BYTES) {
           violations.push(`extension icon ${iconPath} is ${entrySizes.get(iconPath)} bytes; exceeds the Marketplace limit of 1024 KB (${MAX_ICON_BYTES} bytes)`);
         }
@@ -152,6 +202,7 @@ async function main() {
 }
 
 module.exports = {
+  requiredPaths,
   formatInspectionFailure,
   inspectVsix,
 };

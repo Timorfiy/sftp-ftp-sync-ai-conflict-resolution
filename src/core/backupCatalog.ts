@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { randomUUID } from 'crypto';
-import { codeError, digest, privateDirectory, readPrivate, SerialWrites, writePrivate } from '../access/storage';
+import { codeError, digest, privateDirectory, readPrivate, readPrivateBytes, SerialWrites, writePrivate } from '../access/storage';
 import type { ServiceConfig } from './fileService';
 import { assertChild } from './fs/guardedPath';
 
@@ -27,11 +27,13 @@ const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 const sha = /^[a-f\d]{64}$/i;
 const indexLimit = 16 * 1024 * 1024;
 let root = '';
+let lastListing: {file:string; serverRoot:string; sha256:string; data:Catalog} | undefined;
 const queues = new Map<string, { writes: SerialWrites; count: number }>();
 
 export function initBackupCatalog(privateRoot: string): void {
   if (!path.isAbsolute(privateRoot)) throw new Error('Expected private backup storage.');
   root = privateRoot;
+  lastListing = undefined;
 }
 
 export function backupPrivateRoot(): string {
@@ -66,14 +68,22 @@ async function serial<T>(config: ServiceConfig, task: () => Promise<T>): Promise
   finally { if (!--slot.count) queues.delete(id); }
 }
 
-async function readIndex(config: ServiceConfig): Promise<Catalog> {
-  const data = await readPrivate(indexFile(config), indexLimit) as Catalog | undefined;
-  if (data === undefined) return { target: checkTarget(config), histories: [] };
+async function readIndex(config: ServiceConfig, listing = false): Promise<Catalog> {
+  const file = indexFile(config);
+  const checked = await readPrivateBytes(file,indexLimit);
+  if (!checked) return { target: checkTarget(config), histories: [] };
+  // Only a listing can reuse the last parsed index. Always verify its full
+  // content, even after a same-size, same-time replacement. Writers get a
+  // separate object so an aborted write cannot change a later listing.
+  if (listing && lastListing?.file === file && lastListing.serverRoot === config.remotePath &&
+      lastListing.sha256 === checked.sha256) return lastListing.data;
+  const data = JSON.parse(checked.data.toString('utf8')) as Catalog;
   if (data.target !== config.targetId || !Array.isArray(data.histories)) throw invalidCatalog();
   for (const row of data.histories) {
     if (!uuid.test(row.id) || typeof row.originalPath !== 'string' || typeof row.deleted !== 'boolean') throw invalidCatalog();
     assertChild(config.remotePath, row.originalPath);
   }
+  if (listing) lastListing = {file,serverRoot:config.remotePath,sha256:checked.sha256,data};
   return data;
 }
 
@@ -83,8 +93,8 @@ function invalidCatalog(): Error {
 
 export async function backupHistories(config: ServiceConfig, file?: string): Promise<BackupHistory[]> {
   if (!config.targetId || !config.backup) return [];
-  const { histories } = await readIndex(config);
-  return histories.filter(row => file ? row.originalPath === file : row.deleted);
+  const { histories } = await readIndex(config,true);
+  return histories.filter(row => file ? row.originalPath === file : row.deleted).map(row=>({...row}));
 }
 
 export async function activeHistory(config: ServiceConfig, file: string): Promise<BackupHistory> {

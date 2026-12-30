@@ -1,4 +1,7 @@
 import * as vscode from 'vscode';
+import { activeScope } from '../access/scope';
+import { codeError } from '../access/storage';
+import { inspectRemote } from './filePaths';
 import { handleCtxFromUri } from '../fileHandlers/createFileHandler';
 import { uploadFile } from '../fileHandlers/transfer';
 import { isConflictPathActive } from '../fileHandlers/transfer/conflictBridge';
@@ -22,6 +25,17 @@ export const runMcpUpload: UploadRunner = async (workspace, file, update, signal
     throw new Error('The file does not belong to the selected configured workspace.');
   }
   if (ctx.config.ignore?.(file)) return { status: 'skipped', message: 'Excluded by project configuration.' };
+  const scope = activeScope();
+  if (scope?.uploadMode) {
+    // Before pre-upload hooks, conflict snapshots or directory creation.
+    const remote = await ctx.fileService.getRemoteFileSystem(ctx.config);
+    scope.check();
+    const target = await inspectRemote(remote,ctx.config.remotePath,ctx.target.remoteFsPath);
+    scope.check();
+    if (scope.uploadMode !== (target.stat ? 'replace' : 'create')) {
+      throw codeError('file_access_denied','The permitted action does not match the current destination.');
+    }
+  }
   ctx.onUploadConflict = async (conflictId, revision) => update({ status: 'conflict', conflictId, revision });
   return withActivityInvocation('MCP upload', async () => {
     const scope = currentActivity()!;

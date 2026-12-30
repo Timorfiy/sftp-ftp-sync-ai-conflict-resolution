@@ -7,6 +7,9 @@ export interface AccessScope {
   ai: boolean;
   owner?: string;
   implicitLocal?: boolean;
+  /** A restricted Local upload must check the actual destination at dispatch. */
+  uploadMode?: 'create' | 'replace';
+  canCreateParent?(absolute:string): boolean;
   /** Private, one-shot exception only for an owner-confirmed reconnect. */
   resuming?: boolean;
   check(): void;

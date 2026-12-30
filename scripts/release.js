@@ -103,7 +103,7 @@ async function packageVsix({
   if (result.status !== 0) {
     throw new Error(`VSCE package failed with exit code ${result.status}.`);
   }
-  await inspectVsix(outputPath);
+  await inspectVsix(outputPath, manifest);
   return { manifest, filename, outputPath };
 }
 
@@ -252,7 +252,7 @@ async function verifyReleaseBundle({
   if (fs.readFileSync(path.join(resolvedBundle, BUNDLE_FILES.notes), 'utf8') !== expectedNotes) {
     throw new Error('Release notes do not exactly match the CHANGELOG section.');
   }
-  await inspectVsix(vsixPath);
+  await inspectVsix(vsixPath, manifest);
   return { provenance, vsixPath, hash };
 }
 
@@ -324,7 +324,7 @@ async function main(argv = process.argv.slice(2)) {
   }
   if (command === 'inspect') {
     const filename = path.resolve(options.file || path.join(root, artifactName(manifest)));
-    await inspectVsix(filename);
+    await inspectVsix(filename, manifest);
     process.stdout.write(`${filename}\n`);
     return;
   }

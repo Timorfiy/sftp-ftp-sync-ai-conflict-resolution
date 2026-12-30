@@ -39,11 +39,12 @@ export async function reviewUpload(
   const direct = matches.filter(row => row.replacement === 'direct').length;
   const notProtected = matches.filter(row => !row.backupRequired).length;
   const destination = path.posix.join(project.config.remotePath,directory);
-  const title = safe(project.label + ' · ' + added + ' new · ' + matches.length + ' replacements' +
+  const title = safe(project.label + ' · ' + added + ' new · ' + matches.length +
+    (matches.length === 1 ? ' replacement' : ' replacements') +
     (ready.length < rows.length ? ' · ' + (rows.length-ready.length) + ' excluded or unchanged' : ''));
   const detail = [
     matches.length ? (notProtected ? notProtected + ' without backup or recovery' : 'Verified backups required') : '',
-    direct ? direct + ' direct writes may leave a partial file if interrupted' : '',
+    direct ? (direct === 1 ? '1 direct write' : direct + ' direct writes') + ' may leave a partial file if interrupted' : '',
   ].filter(Boolean).join(' · ');
   const choices: Array<vscode.QuickPickItem & {value:'all'|'new'|'review'|'cancel'}> = [
     {label:'Cancel', description:'Keep server files unchanged', value:'cancel'},
@@ -52,7 +53,7 @@ export async function reviewUpload(
     choices.push({label:matches.length ? 'Review Matches' : 'Review Files',value:'review',
       description:'Check names, prior versions and exclusions'});
   }
-  if (matches.length && !replace) choices.push({label:'Skip Existing', description:'Send ' + added + ' new files',value:'new'});
+  if (matches.length && !replace) choices.push({label:'Skip Existing', description:'Send ' + added + (added === 1 ? ' new file' : ' new files'),value:'new'});
   const specific = replace && matches[0] ? safe(path.basename(matches[0].local!.localPath) + ' → ' + matches[0].target) : '';
   choices.push({
     label:matches.length ? 'Replace Existing' : 'Upload Files', value:'all',
@@ -65,9 +66,18 @@ export async function reviewUpload(
     if (!picked || picked.value === 'cancel') return;
     if (picked.value !== 'review') return picked.value;
     const back = await vscode.window.showQuickPick([
-      {label:'Back to Transfer Options'}, ...rows.map(details),
+      {label:'Back to Transfer Options', row:undefined}, ...rows.map(row=>({...details(row),row})),
     ],{title, placeHolder,matchOnDescription:true,ignoreFocusOut:true},token);
     if (!back) return;
+    if (back.row && !token.isCancellationRequested) {
+      const row = back.row;
+      await vscode.window.showInformationMessage(safe(row.target), {modal:true,detail:[
+        row.local ? safe(path.basename(row.local.localPath)) + ' · ' + row.local.size + ' bytes' : '',
+        row.sourceHash ? 'Local SHA-256\n' + row.sourceHash : '',
+        row.existing ? 'Server SHA-256\n' + row.existing.sha256 : '',
+        row.message && safe(row.message),
+      ].filter(Boolean).join('\n')}, 'Back');
+    }
   }
 }
 

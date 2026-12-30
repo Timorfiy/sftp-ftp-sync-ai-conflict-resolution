@@ -87,7 +87,7 @@ export class Project implements ServiceAccess {
   get policy() { return this.policies.get(this.currentKey)!; }
   get isRemote() { return this.saved.fileMode === 'remote'; }
   get config() { return this.service.getConfig(); }
-  get label() { return [this.saved.label, this.profile, this.environment].filter(Boolean).join(' · '); }
+  get label() { return [this.saved.label, this.profile===this.environment ? null : this.profile, this.environment].filter(Boolean).join(' · '); }
   get blocked() { return this.saved.blocked || this.folder.state.emergency; }
   get active() { return !this.disposed && !this.folder.failed && this.host.canUse(this); }
   get retired() { return this.disposed; }

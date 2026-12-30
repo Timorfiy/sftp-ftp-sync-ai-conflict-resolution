@@ -39,7 +39,7 @@ suite('Managed Remote MCP via the universal entry point and OpenSSH',()=>{
     return async (name,input={})=>{
       const response=await client.callTool({name,arguments:input});
       const data=response.structuredContent;
-      expect(JSON.parse(response.content[0].text)).toEqual(data);
+      expect(require('../fixtures/mcpText').textReply(response.content)).toEqual(data);
       expect(response.isError===true).toBe(data.ok===false&&data.terminal!==false);
       return data;
     };
@@ -120,6 +120,36 @@ suite('Managed Remote MCP via the universal entry point and OpenSSH',()=>{
     p.saved.encodings[encodingKey(p,name)]=encoding==='utf-8'?'windows-1251':'utf-8';
     expect((await call('remote_read',{path:name,expectedRevision:id,offset:first.result.nextOffset})).error.code).toBe('stale_revision');
   },35000);
+
+  test('T19 Remote conflicts pin text pages to one authorized saved version and exchange',async()=>{
+    const file='conflict.txt';
+    const original=Buffer.from('first line\nsecond line\n');
+    await seed(file,original);
+    let stamp=1;
+    fx.docs.list=()=>[{targetId:p.targetId,profile:p.profile,path:file,status:'conflict',stamp}];
+    fx.docs.savedConflict=async()=>Buffer.from('working copy');
+    const list=await call('conflicts_list');
+    const id=list.conflicts[0].conflictId;
+    const input={conflictId:id,side:'remote',maxBytes:5};
+    const first=await call('conflicts_read',input);
+    expect(first.content).toBe('first');
+    const same={...input,offset:first.nextOffset,maxBytes:65536};
+    const other=await two('conflicts_read',{...context,...same});
+    expect(other.ok).toBe(false);
+    const files=remoteFiles(fx.project);
+    const known=await files.stat(file,true);
+    await files.write(file,Buffer.from('replacement bytes\n'),{mode:'replace',expectedRevision:known.revision});
+    const sftp=p.sshClient;
+    const invoke=jest.spyOn(sftp.sftp,'invoke');
+    try {
+      const remaining=await call('conflicts_read',same);
+      expect(first.content+remaining.content).toBe(original.toString());
+      expect(remaining.revision).toBe(first.revision);
+      expect(invoke).not.toHaveBeenCalled();
+      stamp++;
+      expect((await call('conflicts_read',same)).error.code).toBe('not_found');
+    } finally {invoke.mockRestore();}
+  },25000);
 
   test('T17 T18 T19 T39 protected paths, cursor owner, search and metadata-only access',async()=>{
     for(const [name,text] of [['one.php','word\nword\nword'],['two.php','word'],['nested/three.php','more words']]){

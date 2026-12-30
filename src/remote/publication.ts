@@ -324,9 +324,9 @@ export async function removeFile(session: RemoteSession, file: string, revision:
     if (!stat) return { status: 'notFound' as const, backupCreated: false };
     if (stat.type !== FileType.File) throw codeError('not_file', 'Only regular files can be deleted.');
     copy = await protect(session, file, expected, true);
-    await verifyOriginal(session, file, stat, expected);
     await changeRemote(name, session.check, () => session.fs.unlink(name), {
       sha256: expected, backupId: copy?.id,
+      preflight: async () => { await verifyOriginal(session, file, stat, expected); },
       verify: async () => { if ((await session.inspect(file)).stat) return verificationFailed(); },
     });
     outcome = 'confirmed';
@@ -385,12 +385,15 @@ export async function moveFile(session: RemoteSession, from: string, to: string,
       if (await session.hash(from, original) !== sha256) return stale();
       await createParents(session, target.missing, created);
     }
-    await verifyOriginal(session, from, original, sha256);
-    const next = await session.inspect(to);
-    if (next.stat) return targetTaken();
-    if (next.missing.length) return unavailable();
     await changeRemote(src, session.check, () => session.fs.rename(src, dest), {
-      sha256, verify: async () => {
+      sha256,
+      preflight: async () => {
+        await verifyOriginal(session, from, original, sha256);
+        const next = await session.inspect(to);
+        if (next.stat) return targetTaken();
+        if (next.missing.length) return unavailable();
+      },
+      verify: async () => {
         if ((await session.inspect(from)).stat) return verificationFailed();
         await verifyBytes(session, dest, sha256, original);
       },

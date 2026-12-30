@@ -19,6 +19,7 @@ export async function askApproval(key: string, title: string, details: string, s
   try {
     panel = vscode.window.createWebviewPanel('sftpSyncAI.review','SFTP · Review Action',
       vscode.ViewColumn.Active,{enableScripts:true,enableCommandUris:false,localResourceRoots:[],retainContextWhenHidden:false});
+    if (signal.aborted) throw new OperationError('cancelled','This action has been stopped.', 'cancelled');
     const nonce = randomBytes(16).toString('hex');
     const page = panel;
     const consent = new Promise<void>((resolve,reject) => {
@@ -27,7 +28,9 @@ export async function askApproval(key: string, title: string, details: string, s
           'The action was not approved.', 'denied'));
       };
       const timer = setTimeout(()=>cancel('approval_expired'),300000);
-      const stop = () => { page.dispose(); cancel('cancelled'); };
+      // Resolve cancellation before disposal. Some editor hosts synchronously
+      // raise onDidDispose, which would otherwise look like a human rejection.
+      const stop = () => reject(new OperationError('cancelled','Stopped before execution.','cancelled'));
       signal.addEventListener('abort',stop,{once:true});
       page.onDidDispose(()=>{
         clearTimeout(timer);

@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'crypto';
 import { FileSystem, FileType, FTPFileSystem, SFTPFileSystem } from './fs';
 import { assertChild, inspectPath, serverRefused, statOrMissing, unknownTransfer } from './fs/guardedPath';
 import { withFileDispatch } from './fs/dispatch';
+import { activeScope } from '../access/scope';
 import { codeError } from '../access/storage';
 import { beforeChange, changeConfirmed, changeRejected, currentTrace } from '../access/trace';
 import { requireSafeLocalPath } from '../helper/safeLocalPath';
@@ -307,6 +308,7 @@ export default class TransferTask implements Task {
     const config = option.serviceConfig;
     const download = this._transferDirection === TransferDirection.REMOTE_TO_LOCAL;
     const staged = download || !!option.useTempFile;
+    const uploadMode = download ? undefined : activeScope()?.uploadMode;
     const localPath = option.restore?.localPath || this.localFsPath;
     const check = () => {
       if (this._cancelled) throw codeError(ERROR_MSG_STREAM_INTERRUPT, 'Transfer cancelled.');
@@ -348,12 +350,15 @@ export default class TransferTask implements Task {
       if (connection?.isClosed?.()) throw unknownTransfer();
       await this._target(() => fs.close(opened));
     };
-    const prepareDispatch = async () => {
+    const verifyForDispatch = async () => {
       check();
       if (sourceError || input.errored) throw sourceError || input.errored;
       if (config?.assertCurrent) {
         const previous = await inspectPath(fs, target, FileType.File, check);
         existing = !!previous;
+        if (uploadMode && uploadMode !== (existing ? 'replace' : 'create')) {
+          throw codeError('file_access_denied','The destination changed after file permissions were checked.');
+        }
         if (existing && !staged && option.filePerm === undefined) mode = undefined;
         if (option.createOnly && previous) throw codeError('target_exists', 'The destination appeared before publication.');
         const expected = option.expectedRemoteSha256 || copy?.sha256;
@@ -374,9 +379,21 @@ export default class TransferTask implements Task {
           throw codeError('conflict', 'The saved source was replaced. Review it before publishing.');
         }
       }
+    };
+    const prepareDispatch = async () => {
+      check();
+      if (sourceError || input.errored) throw sourceError || input.errored;
+      // The durable intent may block on local storage. The final destination
+      // and source checks belong after it, immediately before the wire call.
       await beforeChange(target, this._sha256, copy?.id || option.restore?.backupId);
-      try { check(); }
-      catch (error) { await changeRejected(target); throw error; }
+      try {
+        await verifyForDispatch();
+        check();
+        if (sourceError || input.errored) throw sourceError || input.errored;
+      } catch (error) {
+        await changeRejected(target);
+        throw error;
+      }
       dispatched = true;
     };
     try {
@@ -402,7 +419,7 @@ export default class TransferTask implements Task {
         output = download ? target + '.sftp-sync-' + randomUUID() + '.tmp'
           : path.posix.join(directory, '.sftp-sync-' + randomUUID() + '.tmp');
       }
-      if (!download) copy = await this._backup();
+      if (!download && uploadMode !== 'create') copy = await this._backup();
       if (!staged) await prepareDispatch();
       check();
       fd = await withFileDispatch(checkWire, () => this._target(() => existing && !staged && fs instanceof SFTPFileSystem

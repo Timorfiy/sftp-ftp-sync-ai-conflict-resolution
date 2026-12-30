@@ -102,13 +102,15 @@ export const removeRemote = createFileHandler<FileHandleOption & { skipDir?: boo
       // An unexpected addition makes the final non-recursive rmdir fail.
       for (const { name, type, sha256 } of rows) {
         const check = () => config.assertCurrent?.(toLocalPath(name, config.remotePath, fileService.baseDir));
-        const stat = await inspectPath(fs, name, type, check);
-        if (!stat || (sha256 && await backup.hashStream(await fs.get(name)) !== sha256)) {
-          throw new Error('The target changed during deletion. Review the remaining entries.');
-        }
         try {
           await changeRemote(name, check, () => type === FileType.Directory ? fs.rmdir(name, false) : fs.unlink(name), {
             sha256, backupId: prepared.get(name)?.id,
+            preflight: async () => {
+              const stat = await inspectPath(fs, name, type, check);
+              if (!stat || (sha256 && await backup.hashStream(await fs.get(name)) !== sha256)) {
+                throw new Error('The target changed during deletion. Review the remaining entries.');
+              }
+            },
             verify: async () => {
               if (await inspectPath(fs, name, undefined, check)) throw new Error('Cannot verify removal.');
             },

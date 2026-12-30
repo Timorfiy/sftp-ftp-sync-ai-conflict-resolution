@@ -1,11 +1,60 @@
-# Configuration
+# Local development with an agent
 
-Use the canonical [quick start](../README.md#quick-start) for strict-JSON SFTP
-and FTP examples, then consult the [complete option reference](options.md).
+Use Local when you have a project on disk and want the editor or an agent to publish selected saved files. You still control where the project connects, which rights to grant and whether an existing file can be replaced. Remote is a separate [editor workflow](remote-editor.md).
 
-New generated configurations use explicit safe values. Existing
-`.vscode/sftp.json` files are not migrated, so omission behavior may differ
-from the generated template. The reference documents both.
+## Start with one site
 
-Choose an [ignore template](ignore-templates.md) when creating a configuration,
-or run **SFTP: Apply Ignore Template** to add one to an existing connection or profile.
+1. Open a trusted project folder in desktop VS Code or Cursor. Review its existing `.vscode/sftp.json` without exposing credentials. If there is no configuration, choose **SFTP: Config** or **SFTP: Set Up Project Access** → **New Local Connection**. Choose an [ignore template](ignore-templates.md). Do not replace a working file with an example.
+2. Choose a DEV profile. Replace `dev.example.com`, `site-user` and `/srv/www/demo` in this example with your test host, account and server folder. Keep the private key, password and host confirmation with the owner. See [field definitions and path rules](connection-settings.md).
+
+```json
+{
+  "name": "Shop",
+  "protocol": "sftp",
+  "host": "dev.example.com",
+  "username": "site-user",
+  "remotePath": "/srv/www/demo",
+  "uploadOnSave": false,
+  "downloadOnOpen": false,
+  "conflictCheck": true,
+  "watcher": { "files": false, "autoUpload": false, "autoDelete": false, "autoRename": false },
+  "syncOption": { "delete": false },
+  "ignore": [".git", ".vscode", ".env", ".env.*", "private/**", "cache/**"],
+  "backup": { "enabled": true, "location": "local", "folder": ".vscode/sftp-backup", "versions": 100, "onDelete": true }
+}
+```
+
+3. Ask the agent to validate the **non-secret** object with `validate_configuration`, including the intended profile when applicable. Read both `errors` and `warnings`, even if `valid` is true. `unchecked` identifies facts requiring a real host or an editor decision. Validation neither writes files nor signs in.
+4. Choose **SFTP: Test Connection**, check the fingerprint independently and sign in with **SFTP: Connect Project**. Set **Project Settings → Environment** to DEV. Choose **Connection Mode**. Automatic allows approved file events to connect. Manual discards offline events. A connection does not replay skipped work.
+5. Under **SFTP: Manage AI Permissions** choose Manual and **Read and Edit** on the needed directories. Choose **SFTP: Grant AI Access**. For unattended work you can explicitly select On Connect. Use **Read, Edit, Rename, Move and Delete** only for tasks that need those actions. Independently allow a verified PHP check in [SSH Actions](ssh.md) or grant an appropriate database policy in [Database Connections](mysql.md).
+6. Confirm the editor agent has access to the saved Local files and the [MCP tools](mcp.md). A separate client also requires the owner's User setting. Ask the agent to discover the exact folder and live profile before submitting anything.
+
+## Publish an explicit list
+
+Try a harmless new `assets/review.css` in DEV. Ask the agent to save the local change, check the diff and upload only that path. The file must be a regular saved file inside its Local service. A dirty editor buffer, protected file, unsafe link, ignored path or overlapping task can block an item. The agent cannot save an unsaved editor buffer on your behalf.
+
+For each batch of 1–100 saved paths, pass the workspace bucket, connection ID, session ID, a fresh request UUID and `paths` to `upload_files`. Use paths relative to the workspace root, including the service's `context`. A confirmed old Local grant can also use its original absolute-path contract. Send separate explicit batches for different connections.
+
+Check `terminal`, `uploaded`, `total` and each reported item. A compact result can omit successful items. A skipped item has not been published. A warning about a failed ordinary backup or follow-up hook can accompany a confirmed upload. Do not resubmit it just because the warning is present. For unfinished work call `uploads_wait` or `files_wait` with the original operation ID.
+
+A transfer acknowledgement says which bytes the extension sent. It does not prove a separate program is serving the new page. Check the actual site in DEV, compare the remote bytes or use an authorized, version-bound check. For a PHP file confirm **Project Settings → Map Shell Directory**, then run `ssh_exec` with `action` set to `php.lint` and `parameters` containing the path **relative to the service** and `uploadOperationId` from this successful upload. A later upload of the same path cannot prove the earlier version.
+
+## Resolve a Local conflict
+
+A missing baseline, unavailable timestamp or remote change can pause an upload. Ordinary comparison of size and modification time can miss changes with identical metadata. Review the captured bytes and validate the saved candidate. Do not blindly choose Overwrite All.
+
+1. With the original exchange, call `conflicts_list` and `conflicts_get`. Match the workspace, path and conflict ID. Wait for capture to finish. Record the current integer revision.
+2. Read `conflicts_diff` and use `conflicts_read` on both `local` and `remote`. Continue at the exact `nextOffset` until the page is complete. Compare the captured remote text to the saved local candidate. Never reconstruct a file from a shortened diff or a redaction.
+3. Agree on the merged text. Use **one** branch. To replace the saved local candidate, call `conflicts_submit_local` with the complete UTF-8 text, current `expectedRevision` and `expectedLocalSha256`. If a person or agent has already saved the exact merged file, read it again and call `conflicts_acknowledge_local` with its current hash and revision. Preserve a Windows-1251 source encoding. Neither branch publishes by itself.
+4. Take the latest returned integer revision. Call `conflicts_resolve` with `action` set to `upload` or `cancel`. Every change has a distinct request UUID. Use the revision **returned by that resolution** as `expectedRevision` for `conflicts_wait`. Never increment it yourself.
+5. If `stale` is true, refresh and review again. Only `uploaded` confirms the conflict upload. Then wait for the **original upload operation**, check the batch and compare the server file. An unavailable snapshot, lost exchange or ambiguous version requires a fresh comparison.
+
+## Move a file and retire the old path
+
+Publish new dependencies first and check them. With permission, preview `rename_files` in one folder or `move_files` between folders. Pass exact `from` and `to` pairs, then inspect every item. Use a new request ID for actual execution. A successful preview is not a reservation. Confirm the move, update the local project and upload changed contents to the new path. Verify the consumer before deleting the retired file. A file batch is not an atomic deployment. An already occupied target is never freed for you.
+
+## Stop and recover
+
+Choose **SFTP: Revoke AI Access** to stop the selected connection's agents, or restrict just SSH Commands or a database profile. Watcher events may still publish changes made by any process. Keep `uploadOnSave` and all watcher actions off for explicit publication only. Local edits in an unconnected project stay on disk. Check [Activity History](recovery.md) after a disconnect. For a workspace emergency use **SFTP: Emergency Disconnect**.
+
+See [options](options.md), [FTP](ftp_configuration.md), [SFTP](sftp_configuration.md), [recipes](recipes.md), [MCP examples](mcp-tools.md) and [operating limits](platform-compatibility.md).

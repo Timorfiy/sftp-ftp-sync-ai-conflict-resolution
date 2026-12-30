@@ -22,6 +22,7 @@ import { assertActivityNotCancelled, discoverActivityItem, recordActivityAction,
 import { toLocalPath } from '../../helper/paths';
 import { localPathKey } from '../../helper/localPaths';
 import { requireSafeLocalPath } from '../../helper/safeLocalPath';
+import { activeScope } from '../../access/scope';
 import { codeError } from '../../access/storage';
 import { changeRemote, inspectPath } from '../../core/fs/guardedPath';
 import { recordBackupChange } from '../../core/backup';
@@ -154,7 +155,20 @@ async function ensureTargetDirectory(config: BaseTransferHandleConfig, dir: stri
   if (managed?.assertCurrent) {
     if (download && config.transferOption.localBasePath) {
       await requireSafeLocalPath(config.transferOption.localBasePath, dir, { type: 'directory', allowMissingLeaf: true });
-    } else if (!download && await inspectPath(config.targetFs, dir, FileType.Directory, check)) return;
+    } else if (!download) {
+      if (await inspectPath(config.targetFs, dir, FileType.Directory, check)) return;
+      const allow = activeScope()?.canCreateParent;
+      if (allow) {
+        const paths = config.targetFs.pathResolver;
+        let parent = dir;
+        for (;;) {
+          if (!allow(parent)) throw codeError('file_access_denied','Creating this folder requires permission.');
+          const next = paths.dirname(parent);
+          if (next === parent || await inspectPath(config.targetFs, next, FileType.Directory, check)) break;
+          parent = next;
+        }
+      }
+    }
   }
   return recordActivityAction('mkdir', localPath, download ? '' : dir, () => targetOperation(config.transferDirection, () =>
     download ? createDownloadDirectory(dir, () => { check(); return config.targetFs.ensureDir(dir); })

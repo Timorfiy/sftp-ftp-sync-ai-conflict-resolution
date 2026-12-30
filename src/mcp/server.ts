@@ -83,11 +83,18 @@ class Router {
   }
 }
 
-export function toolResult(data: ToolData) {
+export function toolResult(data: ToolData, tool = '') {
   const error = data.ok === false && data.terminal !== false;
-  // Text-only clients need exact content, original byte offsets and all continuation IDs.
   const text = JSON.stringify(data);
-  return {content:[{type:'text' as const,text}],structuredContent:data,...(error?{isError:true}:{})};
+  const content = [{type:'text' as const,text}];
+  if (!legacyNames.includes(tool) && Buffer.byteLength(text)>4096) {
+    // Keep a short machine-readable summary. The second JSON block holds
+    // the remaining fields once, including exact authorized page content.
+    const {ok,status,terminal,operationId,requestId,timedOut,partial,...payload}=data;
+    content[0].text = JSON.stringify({ok,status,terminal,operationId,requestId,timedOut,partial,dataBlock:1});
+    content.push({type:'text',text:JSON.stringify(payload)});
+  }
+  return {content,structuredContent:data,...(error?{isError:true}:{})};
 }
 
 export function createConflictMcpServer(options: LaunchOptions, instructions: string) {
@@ -97,7 +104,7 @@ export function createConflictMcpServer(options: LaunchOptions, instructions: st
   server.setRequestHandler(ListToolsRequestSchema, async () => ({tools}));
   server.setRequestHandler(CallToolRequestSchema, async request=>{
     try {
-      return toolResult(await router.call(request.params.name,request.params.arguments || {}));
+      return toolResult(await router.call(request.params.name,request.params.arguments || {}),request.params.name);
     } catch (error) {
       return toolResult(rejected(error));
     }

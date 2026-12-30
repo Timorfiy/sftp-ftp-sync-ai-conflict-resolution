@@ -2,13 +2,15 @@ import * as vscode from 'vscode';
 import { posix } from 'path';
 import type { ExplorerItem, ExplorerRoot } from '../modules/remoteExplorer/treeDataProvider';
 import { UResource } from '../core';
-import { ProjectControls, projectDescription } from '../access/controls';
+import type { ProjectControls } from '../access/controls';
+import { projectDescription, treeCaption } from '../access/presentation';
 import { Project } from '../access/project';
 import { ask, confirm, Dismissed } from '../access/choices';
 import { requireTrust, validRelative } from '../access/guards';
 import { codeError } from '../access/storage';
 import { redactedErrorMessage } from '../security/redaction';
 import { RemoteDocuments } from './documents';
+import { removeRemoteFile, renameRemoteFile } from './fileActions';
 import { RemoteTransfers } from './transfers';
 import { closeDirectoryCursor, remoteFiles } from './files';
 import { textEncoding } from './text';
@@ -54,6 +56,23 @@ export class RemoteView {
     });
   }
 
+  async fileAction(action:'delete'|'rename',item?:ExplorerItem,items?:ExplorerItem[]) {
+    const selected = item?.managed;
+    const active = !item && this.documents.activeFile();
+    if (!selected && !active) return false;
+    requireTrust();
+    if (items && items.length>1) throw new Error('Review one server file at a time.');
+    const project = selected ? this.ui.projects.all.find(p=>p===selected.project) : active && active.project;
+    if (!project || !project.active) throw codeError('session_revoked','Refresh the selected project.');
+    const file = item ? await this.target(project,item,false) : active && active.file;
+    if (!file) throw new Error('Select one Remote file.');
+    try {
+      if (action==='delete') await removeRemoteFile(project,this.documents,file);
+      else await renameRemoteFile(project,this.documents,file);
+    } catch (error) { if (!(error instanceof Dismissed)) throw error; }
+    return true;
+  }
+
   private node(p:Project, item: ExplorerItem): RemoteNode | undefined {
     const node = item.managed;
     if (!this.entries.has(item) || !node || p !== node.project || node.generation !== p.generation ||
@@ -81,7 +100,8 @@ export class RemoteView {
     const node = item.managed;
     if (!node) {
       const count = this.documents.list(project).length;
-      return { label:project.label,description:projectDescription(project) + (count ? ' · ' + count + ' unpublished' : ''),
+      return { label:treeCaption(project), accessibilityInformation:{label:project.label+' · '+projectDescription(project)},
+        description:projectDescription(project) + (count ? ' · ' + count + ' unpublished' : ''),
         resourceUri:item.resource.uri,iconPath:new vscode.ThemeIcon('server-environment'),
         contextValue:'managedRoot',collapsibleState:vscode.TreeItemCollapsibleState.Collapsed,
         tooltip:project.label + '\n' + project.config.host + ':' + project.config.port + ' · ' + project.config.remotePath +

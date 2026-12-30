@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { backup, fileOperations, FileSystem, FileType, FTPFileSystem } from '../core';
+import { activeScope } from '../access/scope';
 import { activityConnection, reserveRemotePaths } from '../fileHandlers/createFileHandler';
 import { prepareDeletion } from '../fileHandlers/remove';
 import { changeRemote, inspectPath, serverRefused } from '../core/fs/guardedPath';
@@ -82,6 +83,10 @@ async function inspect(plan: FilePlan, remote: FileSystem) {
 async function preflight(plan: FilePlan, remote: FileSystem): Promise<FileOutcome & { sha256?: string }> {
   const { ctx, from, to } = plan;
   const { source, target } = await inspect(plan, remote);
+  const allow = activeScope()?.canCreateParent;
+  if (allow && target?.missing.some(dir=>!allow(dir))) {
+    throw new FileCheckError('Creating the destination folders is outside the current file permission.');
+  }
   if (to && target?.stat) {
     if (!source.stat) {
       const known = await getRemoteBaseline(ctx.config, to);
@@ -166,22 +171,29 @@ async function executeFile(plan: FilePlan, job: FileJob, cancelled: () => boolea
       }
     }
 
-    // Recheck both paths after potentially slow directory creation or backup.
-    await checkLocal(plan);
-    const sourceCheck = await inspectRemote(remote, config.remotePath, from, plan.caseOnly ? to : undefined);
-    if (!sourceCheck.stat || await backup.hashStream(await remote.get(from)) !== sha256) {
-      return { status: 'conflict', reason: 'remote-changed', message: 'Source changed during preflight.', ...details };
-    }
-    const before = await inspect(plan, remote);
-    if (before.target?.stat) return { status: 'targetExists', ...details };
-    if (before.target?.missing.length) throw new FileCheckError('Destination directory disappeared.');
-    if (!before.source.stat || !sameMetadata(before.source.stat, sourceCheck.stat)) {
-      return { status: 'conflict', reason: 'remote-changed', message: 'Source changed during verification.', ...details };
-    }
+    // Do the last network check after recording intent. No other local
+    // persistence should separate that observation from the actual mutation.
     check();
     let verify: FileSystem | undefined = remote;
     await beforeChange(from, sha256, copy?.id);
     try {
+      check();
+      await checkLocal(plan);
+      const sourceCheck = await inspectRemote(remote, config.remotePath, from, plan.caseOnly ? to : undefined);
+      if (!sourceCheck.stat || await backup.hashStream(await remote.get(from)) !== sha256) {
+        await changeRejected(from);
+        return { status: 'conflict', reason: 'remote-changed', message: 'Source changed during preflight.', ...details };
+      }
+      const before = await inspect(plan, remote);
+      if (before.target?.stat) {
+        await changeRejected(from);
+        return { status: 'targetExists', ...details };
+      }
+      if (before.target?.missing.length) throw new FileCheckError('Destination directory disappeared.');
+      if (!before.source.stat || !sameMetadata(before.source.stat, sourceCheck.stat)) {
+        await changeRejected(from);
+        return { status: 'conflict', reason: 'remote-changed', message: 'Source changed during verification.', ...details };
+      }
       check();
       sent = true;
       copyOutcome = 'unknown';

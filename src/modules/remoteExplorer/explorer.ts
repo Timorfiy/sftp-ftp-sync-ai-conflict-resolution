@@ -21,7 +21,7 @@ export default class RemoteExplorer {
   private _explorerView: vscode.TreeView<ExplorerItem>;
   private _treeDataProvider: RemoteTreeDataProvider;
 
-  constructor(context: vscode.ExtensionContext, remote?: RemoteView) {
+  constructor(context: vscode.ExtensionContext, readonly remote?: RemoteView) {
     this._treeDataProvider = new RemoteTreeDataProvider(remote);
     context.subscriptions.push(
       vscode.workspace.registerTextDocumentContentProvider(REMOTE_SCHEME, this._treeDataProvider)

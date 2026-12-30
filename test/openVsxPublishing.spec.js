@@ -13,7 +13,9 @@ async function fixture() {
   const bundle = path.join(root, 'bundle'); fs.mkdirSync(bundle);
   const vsix = path.join(bundle, 'sftp-sync-ai-0.9.0.vsix');
   await new Promise((resolve, reject) => {
-    const zip = new yazl.ZipFile(); zip.addBuffer(Buffer.from('safe release'), 'extension/README.md'); zip.end();
+    const zip = new yazl.ZipFile();
+    for(const [name,value] of require('./fixtures/packageContents').packageContents(manifest)) zip.addBuffer(Buffer.from(value),name);
+    zip.end();
     const stream = fs.createWriteStream(vsix); stream.on('close', resolve); stream.on('error', reject); zip.outputStream.pipe(stream);
   });
   const provenance = writeReleaseMetadata({ root, outputDir: bundle, manifest, tag: 'v0.9.0', sourceSha: 'a'.repeat(40), vsixPath: vsix });

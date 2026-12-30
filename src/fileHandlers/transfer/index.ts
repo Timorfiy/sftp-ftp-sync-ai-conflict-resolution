@@ -166,7 +166,7 @@ export const sync2Remote = createFileHandler<SyncOption>({
   async beforeHandle(option) {
     if (this.config.conflictCheck && option.delete && !option.bothDiretions) {
       await vscode.window.showWarningMessage(
-        'SFTP/FTP Sync + AI Conflict Resolution blocked Sync Local → Remote.',
+        'SFTP Sync AI blocked Sync Local → Remote.',
         {
           modal: true,
           detail:

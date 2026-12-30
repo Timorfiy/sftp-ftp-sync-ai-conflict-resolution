@@ -1,3 +1,13 @@
+## 1.0.0 - 2026-12-30
+
+* Manage Local and Remote connections in the same folder. Each connection has its own profile, environment, session and AI permissions.
+* Edit a single Remote text file without a local site mirror. Keep drafts across restarts, compare before publishing, choose UTF-8 or Windows-1251 and review unpublished work.
+* Transfer binary files through Remote Explorer. Protect required copies, verify the destination again and report uncertain outcomes without repeating a change.
+* Open managed SSH terminals, run separately authorized commands and start personal loopback tunnels. Connect MySQL profiles over dedicated SSH channels with independent policies and transactions.
+* Use 36 MCP tools with live session ownership, approval, cancellation, result pages, configuration checks and offline help.
+* Review the last 100 completed activity groups per connection, verify interrupted operations and stop managed access immediately.
+* **Before resuming work**, check profile destinations, choose AI access if prompted and restart existing MCP clients. See the [upgrade and rollback guide](docs/upgrade.md).
+
 ## 0.10.0 - 2026-12-28
 
 * **An enabled MCP connection now lets agents delete, rename and move remote

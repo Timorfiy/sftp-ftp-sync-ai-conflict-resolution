@@ -42,10 +42,11 @@ const close = jest.fn();
 const listen = jest.fn(async (_handler: unknown, _mismatch: () => void) => ({ address, builtin, external, close }));
 const publication = { dispose: jest.fn() };
 const publishExternalConnection = jest.fn(async () => publication);
+const removeClosedExchanges = jest.fn();
 
 jest.mock('vscode', () => mockVscode);
 jest.mock('../ipc', () => ({ listen }));
-jest.mock('../externalConnection', () => ({ publishExternalConnection }));
+jest.mock('../externalConnection', () => ({ publishExternalConnection, removeClosedExchanges }));
 
 import { MCP_CONFIG_ENV, MCP_PROVIDER_ID, MCP_SERVER_NAME } from '../conflictContract';
 import { externalAllowed, registerConflictMcpProvider, registerMcp } from '../registration';
@@ -150,6 +151,7 @@ test('external opt-in and withdrawal rotate only the external channel and dispos
   value.mockReturnValue(false);
   await registerMcp(context, handler);
   expect(extension.subscriptions).toHaveLength(1);
+  expect(removeClosedExchanges).toHaveBeenCalledWith(extension.globalStorageUri.fsPath);
   value.mockReturnValue(true);
   notify();
   await settled();

@@ -101,7 +101,7 @@ export function approvalDetails(project:Project, db:Database, req:Request) {
     throw new OperationError('secret_input','Do not include connection credentials in SQL or its parameters.','blocked');
   }
   return [
-    visible(project.label) + ' · ' + project.environment, 'SSH · ' + visible(endpoint(project,true)),
+    visible(project.label), 'SSH · ' + visible(endpoint(project,true)),
     'MySQL · ' + visible(db.username + '@' + db.host + ':' + db.port) + ' · ' + visible(db.alias),
     'Initial schema · ' + visible(db.schema) + (db.tls ? ' · TLS' : ' · SSH server loopback'),
     req.transactionId ? 'Active transaction · ' + visible(req.transactionId) : 'Fresh database session',

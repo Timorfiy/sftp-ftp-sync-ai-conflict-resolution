@@ -24,20 +24,8 @@ import { codeError } from './storage';
 import { COMMAND_NAMESPACE } from '../constants';
 import type { RemoteDocuments } from '../remote/documents';
 import { fileCapabilities, replacementState, pendingRemoteCleanup, cleanupRemoteStages } from '../remote/files';
+import { displayPolicy, projectDescription, projectStatus } from './presentation';
 
-export const displayPolicy: Record<string, string> = {
-  onConnect:'On Connect', manual:'Manual', disabled:'Disabled', policyRequired:'Choose access',
-  awaitingGrant:'Awaiting grant', granted:'Active', revoked:'Revoked', disconnected:'Disconnected',
-  readyToConnect:'Ready to connect', blocked:'Blocked', untrusted:'Untrusted', automatic:'Automatic',
-  askEveryTime:'Ask Every Time', fullAccess:'Full Access', approvedActions:'Approved Actions', readOnly:'Read Only',
-};
-export function projectDescription(project: Project) {
-  const state = project.state();
-  const access = project.policy.aiAccess;
-  const mode = project.isRemote ? 'Remote' : 'Local';
-  const ai = !access || state === 'disabled' ? displayPolicy[state] : displayPolicy[access] + ' · ' + displayPolicy[state];
-  return mode + ' · ' + (project.blocked ? 'Blocked' : project.filesConnected ? 'Connected' : 'Offline') + ' · AI ' + ai;
-}
 type Action = (project: Project, target?: any) => Promise<unknown>;
 type Item = {label:string; description?:string; detail?:string; run?: () => Promise<unknown>};
 
@@ -137,6 +125,7 @@ export class ProjectControls {
     else if (target?.resource) candidate = this.projects.all.find(p => p.service.id === target.resource.remoteId);
     else if (target instanceof vscode.Uri) candidate = this.projects.find(getFileService(target));
     else if (!target && this.projects.all.length === 1) candidate = this.projects.all[0];
+    else if (!target && this.documents.activeProject()) candidate = this.documents.activeProject();
     else if (!target && this.projects.all.length) {
       const chosen = await vscode.window.showQuickPick(this.projects.all.map(p => ({
         label:p.label, description:projectDescription(p), detail:p.service.workspace + ' · ' + endpoint(p), project:p,
@@ -157,9 +146,11 @@ export class ProjectControls {
       arguments: p ? [p.connectionId] : []} : 'sftpSyncAI.setUpProjectAccess';
     this.status.text = !trusted() ? '$(lock) SFTP · Restricted' :
       projects.stores.some(s => s.state.emergency) ? '$(debug-stop) SFTP · Blocked' :
-        p ? '$(plug) ' + p.label + ' · ' + projectDescription(p) :
+        p ? '$(plug) ' + projectStatus(p) :
           projects.all.length ? '$(plug) ' + projects.all.length + ' projects · ' + projects.all.filter(c => c.connected).length + ' connected' :
             '$(plug) Set Up Project Access';
+    this.status.tooltip = trusted() && p ? p.label + '\n' + projectDescription(p) + '\nOpen Project Access'
+      : 'Review destinations, AI permissions and open connections';
     this.status.show();
   }
 
@@ -195,8 +186,13 @@ export class ProjectControls {
       if (p.filesConnected) add('openRemoteFile', 'Open Remote File', 'Read a single file by its relative path');
       rows.push({label:'Unpublished Changes',description:String(this.documents.list(p).length),
         run:()=>this.documents!.showChanges(p)});
-      rows.push({label:'Replacement · ' + replacementState(p),
-        detail:Object.entries(fileCapabilities(p)).map(([key,state])=>key + ' ' + state).join(' · ')});
+      const support=fileCapabilities(p);
+      const replacement = replacementState(p);
+      const mode = {safe:'Safe',direct:'Direct',unsupported:'Unavailable',unknown:'Not checked'}[replacement];
+      rows.push({label:'Replacement · ' + mode,description:'Direct overwrite ' + (p.policy.directOverwrite?'allowed':'off'),
+        detail:'Safe replacement ' + support.safeReplace + ' · Direct replacement ' + support.directReplace});
+      rows.push({label:'File operations',description:'Read ' + support.read + ' · Create ' + support.create,
+        detail:'Move ' + support.move + ' · Delete ' + support.delete + ' · Restore ' + support.restore});
     }
     if (p.state() === 'granted' || p.state() === 'readyToConnect') add('revokeAiAccess', 'Revoke AI Access', 'Stop all agents, keep personal resources');
     else if (active && p.policy.aiAccess && p.policy.aiAccess !== 'disabled') add('grantAiAccess','Grant AI Access');

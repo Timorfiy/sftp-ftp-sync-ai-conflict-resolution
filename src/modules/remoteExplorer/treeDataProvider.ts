@@ -15,6 +15,7 @@ import {
   COMMAND_REMOTEEXPLORER_EDITINLOCAL,
 } from '../../constants';
 import { protectedPath } from '../../access/guards';
+import { projectDescription, treeCaption } from '../../access/presentation';
 import type { Project } from '../../access/project';
 import type { RemoteNode, RemoteView } from '../../remote/explorer';
 import { getAllFileService } from '../serviceManager';
@@ -215,7 +216,7 @@ export default class RemoteTreeData
     if (isRoot) {
       const service = (item as ExplorerRoot).explorerContext.fileService;
       customLabel = service.name;
-      if (service.access) customLabel = (service.access as Project).label;
+      if (service.access) customLabel = treeCaption(service.access as Project);
     }
     if (!customLabel) {
       customLabel = upath.basename(item.resource.fsPath);
@@ -224,9 +225,8 @@ export default class RemoteTreeData
     return {
       label: customLabel,
       ...(project ? {
-        description: (project.isRemote ? 'Remote' : 'Local') + ' · ' +
-          (project.blocked ? 'Blocked' : project.filesConnected ? 'Connected' : 'Offline') + ' · AI ' +
-          (project.state() === 'policyRequired' ? 'not set' : project.state()),
+        description: projectDescription(project),
+        accessibilityInformation:{label:project.label+' · '+projectDescription(project)},
         tooltip: project.label + ' · ' + project.config.host + ':' + project.config.port + ' · ' + project.config.remotePath,
       } : {}),
       resourceUri: item.resource.uri,

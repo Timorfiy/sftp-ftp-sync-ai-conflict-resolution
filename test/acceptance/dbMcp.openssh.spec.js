@@ -43,7 +43,7 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
     async function call(name,input={}){
       const response=await client.callTool({name,arguments:input});
       const data=response.structuredContent;
-      const text=JSON.parse(response.content[0].text);
+      const text=require('../fixtures/mcpText').textReply(response.content);
       expect(text.ok).toBe(data.ok);
       expect(text.operationId).toBe(data.operationId);
       expect(text.terminal).toBe(data.terminal);
@@ -218,7 +218,7 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
     expect(stop.status).toBe('awaitingApproval');
     const ack=await control(one,stop.operationId,{},'db_cancel');
     expect(ack.terminal).toBe(false);
-    expect((await control(one,stop.operationId)).ok).toBe(false);
+    expect(await control(one,stop.operationId)).toMatchObject({ok:false,terminal:true,status:'cancelled'});
     expect(askApproval).toHaveBeenCalledTimes(4);
   },20000);
 

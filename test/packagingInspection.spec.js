@@ -3,6 +3,7 @@ const os = require('os');
 const path = require('path');
 const yazl = require('yazl');
 const crc32 = require('buffer-crc32');
+const {packageContents} = require('./fixtures/packageContents');
 const zlib = require('zlib');
 const {
   formatInspectionFailure,
@@ -55,6 +56,33 @@ describe('VSIX actionable packaging inspection', () => {
     }
   });
 
+  test.each(['extension/resources/mcp/launch.cjs','extension/resources/mcp/conflict-resolution-instructions.md',
+    'extension/docs/mcp-tools.md','extension/docs/remote-editor.md','extension/docs/mysql.md',
+    'extension/schema/definitions.json','extension/dist/mcp-server.js'])('refuses a package without %s', async absent=>{
+    const fixture=await createVsix(packageContents().filter(([file])=>file!==absent));
+    roots.push(fixture.root);
+    await expect(inspectVsix(fixture.filename)).rejects.toThrow('missing required file: '+absent);
+  });
+
+  test.each(['extension/.codegraph/local.db','extension/docs/development/internal.md',
+    'extension/_debug/log.txt','extension/AGENTS.md','extension/sftp.json','extension/src/main.ts',
+    'extension/reports/lab.md','extension/resources/old.vsix','extension/dist/extension.js.map',
+    'extension/resources/mcp/backup/launch.cjs'])('rejects internal files including %s', async name=>{
+    const fixture=await createVsix([...packageContents(),[name,'internal']]);
+    roots.push(fixture.root);
+    await expect(inspectVsix(fixture.filename)).rejects.toThrow('unexpected file: '+name);
+  });
+
+  test('rejects a conflicting package identity or platform-specific manifest',async()=>{
+    const entries=new Map(packageContents({...require('../package.json'),name:'other'}));
+    entries.set('extension.vsixmanifest','<Identity TargetPlatform="win32-x64" />');
+    const fixture=await createVsix(entries);
+    roots.push(fixture.root);
+    const inspected=inspectVsix(fixture.filename);
+    await expect(inspected).rejects.toThrow('Wrong product');
+    await expect(inspected).rejects.toThrow('universal');
+  });
+
   test('missing VSIX produces an actionable packaging failure', async () => {
     await expect(inspectVsix(path.join(os.tmpdir(), 'missing-r8.vsix'))).rejects.toThrow(
       /VSIX not found/
@@ -99,16 +127,14 @@ describe('VSIX actionable packaging inspection', () => {
     [1024 * 1024, true],
     [1024 * 1024 + 1, false],
   ])('Marketplace icon size limit is enforced at %i bytes', async (bytes, accepted) => {
-    const fixture = await createVsix([
-      ['extension/resources/alternate-icon.png', Buffer.alloc(bytes)],
-      ['extension/package.json', JSON.stringify({ icon: './resources/alternate-icon.png' })],
-    ]);
+    const contents = packageContents({...require('../package.json'),icon:'./resources/alternate-icon.png'}, Buffer.alloc(bytes));
+    const fixture = await createVsix(contents);
     roots.push(fixture.root);
 
     // ZIP compression makes this fixture tiny; the limit applies to the extracted icon.
     expect(fs.statSync(fixture.filename).size).toBeLessThan(1024 * 1024);
     if (accepted) {
-      await expect(inspectVsix(fixture.filename)).resolves.toBe(2);
+      await expect(inspectVsix(fixture.filename)).resolves.toBe(contents.length);
     } else {
       await expect(inspectVsix(fixture.filename)).rejects.toThrow(
         /extension icon extension\/resources\/alternate-icon\.png.*exceeds the Marketplace limit of 1024 KB/
@@ -121,14 +147,12 @@ describe('VSIX actionable packaging inspection', () => {
     [1025, 1, false],
     [1, 1025, false],
   ])('Marketplace icon dimension limit is enforced at %ix%i', async (width, height, accepted) => {
-    const fixture = await createVsix([
-      ['extension/resources/alternate-icon.png', pngIcon(width, height)],
-      ['extension/package.json', JSON.stringify({ icon: 'resources/alternate-icon.png' })],
-    ]);
+    const contents = packageContents({...require('../package.json'),icon:'resources/alternate-icon.png'}, pngIcon(width,height));
+    const fixture = await createVsix(contents);
     roots.push(fixture.root);
 
     if (accepted) {
-      await expect(inspectVsix(fixture.filename)).resolves.toBe(2);
+      await expect(inspectVsix(fixture.filename)).resolves.toBe(contents.length);
     } else {
       await expect(inspectVsix(fixture.filename)).rejects.toThrow(
         /extension icon extension\/resources\/alternate-icon\.png.*exceeds the Marketplace limit of 1024x1024 pixels/

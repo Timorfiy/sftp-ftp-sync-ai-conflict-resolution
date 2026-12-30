@@ -1,3 +1,4 @@
+import app from '../app';
 import { Uri, window } from 'vscode';
 import { COMMAND_DELETE_REMOTE } from '../constants';
 import { upath } from '../core';
@@ -11,6 +12,7 @@ const approved = new WeakMap<Uri, { targetId?: string; serviceId: number; check?
 export default checkFileCommand({
   id: COMMAND_DELETE_REMOTE,
   async getFileTarget(item, items) {
+    if (await app.remoteExplorer?.remote?.fileAction('delete',item,items)) return;
     // Fall back to the active editor so the command is usable from the
     // Command Palette, where there is no context item.
     const targets =

@@ -131,7 +131,7 @@ export class Trace {
   private started = false;
   constructor(private journal: Journal, target: TraceTarget, source: Source, action: string,
     readonly guard: () => void, ids: {operationId?: string; requestId?: string} = {}, paths: string[] = []) {
-    if (!/^[a-zA-Z0-9._ -]{1,80}$/.test(action) || (ids.requestId && !idPattern.test(ids.requestId))) {
+    if (!/^[a-zA-Z0-9._ →-]{1,80}$/.test(action) || (ids.requestId && !idPattern.test(ids.requestId))) {
       throw codeError('invalid_request', 'An operation requires a safe action and request identifier.');
     }
     // Copy only non-sensitive target fields. Neither a transport nor a request is serializable here.
@@ -193,7 +193,10 @@ export class Trace {
         this.entry.warning = 'activity_write_failed';
       }
     });
-    if (state === 'sending') this.guard();
+    if (state === 'sending') {
+      try { this.guard(); }
+      catch (error) { await this.mark(file,'refused'); throw error; }
+    }
   }
   async finish(outcome: Outcome) {
     await this.writes.run(async () => {

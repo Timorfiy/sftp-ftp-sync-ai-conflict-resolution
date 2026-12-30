@@ -281,7 +281,7 @@ describe('bulk sync handler authorization boundary', () => {
 
     expect(showWarningMessage).toHaveBeenCalledTimes(1);
     expect(showWarningMessage).toHaveBeenCalledWith(
-      'SFTP/FTP Sync + AI Conflict Resolution blocked Sync Local → Remote.',
+      'SFTP Sync AI blocked Sync Local → Remote.',
       expect.objectContaining({ modal: true })
     );
     expectNoSideEffects(state);

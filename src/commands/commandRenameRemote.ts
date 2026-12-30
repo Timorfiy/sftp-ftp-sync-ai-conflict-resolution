@@ -1,3 +1,4 @@
+import app from '../app';
 import { window } from 'vscode';
 import { COMMAND_RENAME_REMOTE } from '../constants';
 import { upath } from '../core';
@@ -11,6 +12,7 @@ export default checkCommand({
   id: COMMAND_RENAME_REMOTE,
 
   async handleCommand(item, items) {
+    if (await app.remoteExplorer?.remote?.fileAction('rename',item,items)) return;
     const target = uriFromExplorerContextOrEditorContext(item, items);
     if (!target) {
       return;

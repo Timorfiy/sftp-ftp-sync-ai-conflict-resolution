@@ -2,6 +2,8 @@
 
 Open **SFTP: Set Up Project Access** from the Command Palette or Remote Explorer. Choose a folder, a connection and its profile. Check the destination before confirming. Cancelling leaves the previous setup in place. Use **SFTP: Manage AI Permissions** to change what an agent can do. Nothing in a project file can grant access.
 
+Start with [Local publication](configuration.md) or [Remote editing](remote-editor.md). For an existing installation see [Upgrade and rollback](upgrade.md). You can also open [all guides](home.md), [MCP setup](mcp.md), [MySQL](mysql.md), [SSH](ssh.md), [recovery](recovery.md) or [troubleshooting](troubleshooting.md).
+
 ## Where settings live
 
 A Local service reads its public file settings from [the connection configuration](configuration.md). A Remote connection is a private binding. Both can share one workspace folder. The private records below belong to the editor user data directory on this computer. They are outside your project. Do not copy their internal files to another computer to grant access. Passwords and passphrases use the editor's SecretStorage. A private key stays in the file you choose. Working files, backups, history and live sessions have independent lifetimes.

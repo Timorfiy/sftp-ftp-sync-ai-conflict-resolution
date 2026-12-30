@@ -92,12 +92,13 @@ export function planLocal(candidates: Project[], tool: string, input: ToolData):
 function permitted(p:Project,sitePath:string,action:string) {
   if (protectedPath(sitePath,true)) return false;
   if (p.legacyFiles) return true;
-  if (action === 'upload_files') return fileRight(p.policy,sitePath,'read','write','create');
+  if (action === 'upload_files') return fileRight(p.policy,sitePath,'create') || fileRight(p.policy,sitePath,'read','write');
   const op = action === 'rename_files' ? 'rename' : action === 'move_files' ? 'move' : 'delete';
   return fileRight(p.policy,sitePath,'read',op);
 }
 
 function message(error: any) {
+  if (error?.code === 'file_access_denied') return 'The destination requires a file action outside the current permission.';
   if (error instanceof SafeLocalPathError) return 'Only regular files without links are allowed.';
   const detail = redactedErrorMessage(error);
   if (/dirty editor buffer|unsaved editor|excluded by project|active conflict/i.test(detail)) return detail.slice(0,200);
@@ -122,7 +123,17 @@ export async function runLocal(plan:Plan, job:Job, runner:UploadRunner=runMcpUpl
   const traces = new Map<Project,Trace>([[project,job.trace]]);
   const access = (target:Target) => {
     const p = target.project;
+    let uploadMode:'create'|'replace'|undefined;
+    if (!p.legacyFiles && job.tool==='upload_files') {
+      if (!fileRight(p.policy,target.sitePath,'create')) uploadMode='replace';
+      else if (!fileRight(p.policy,target.sitePath,'read','write')) uploadMode='create';
+    }
+    const root = p.config.remotePath;
     return { service:p.service, ai:true, owner:job.owner, implicitLocal:job.implicitLocal, signal:job.signal,
+      uploadMode, canCreateParent:p.legacyFiles ? undefined : (dir:string)=>{
+        const relative = path.posix.relative(root,dir);
+        return !!relative && relative!=='..' && !relative.startsWith('../') && fileRight(p.policy,relative,'createParents');
+      },
       check:()=>{job.check();target.guard();},approveLocal:p.approveLocal.bind(p) };
   };
   const perTarget = new Map<Project,number[]>();

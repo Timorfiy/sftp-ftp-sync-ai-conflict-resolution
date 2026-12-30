@@ -2,8 +2,7 @@
 
 ## Where is the configuration?
 
-The workspace configuration is `.vscode/sftp.json`. Run **SFTP: Config** to
-create the safe 0.1.0 template. Existing files are opened without migration.
+For Local use `.vscode/sftp.json`. Run **SFTP: Config** to create a template or open the existing file. **SFTP: Set Up Project Access** can add a private Remote connection to the same folder without a local site copy. See [settings](docs/connection-settings.md) and [upgrading from 0.10.0](docs/upgrade.md).
 
 ## Why am I asked for a password?
 
@@ -16,7 +15,7 @@ with **SFTP: Delete Saved Password**.
 
 Plain FTP is not encrypted; credentials and content can be observed in transit.
 Use only a trusted network/server. SFTP is the qualified encrypted protocol.
-FTPS settings exist but are experimental in version 0.1.0.
+FTPS remains experimental. It requires verified TLS on both channels.
 
 ## Why did Test Connection pass but an upload fail?
 
@@ -42,12 +41,19 @@ available.
 
 ## Can an agent delete remote files?
 
-Yes. An enabled MCP connection includes `delete_files`, `rename_files` and
-`move_files` without another project switch or editor confirmation. Use
-`dryRun: true` to check a list, and `files_wait` to follow an unfinished batch.
-Keep the original project and profile open until the operation finishes.
-[Agent instructions](resources/mcp/conflict-resolution-instructions.md) cover
-conflicts, missing files, moves with edits and safe deployment order.
+Only with effective file permissions. Choosing a server or enabling external MCP does not grant these rights. A confirmed legacy Local grant includes the original file operations. Under an explicit policy, authorize only the folders and actions you need. Check `dryRun: true` for supported move, rename and delete calls. A preview is not an approval or a reservation. The [agent guide](docs/mcp.md) explains how to wait and verify results.
+
+## Can I work without an agent?
+
+Yes. Use **SFTP: Manage AI Permissions** and select **Disabled**. The personal terminal, tunnels and user-controlled transfer features remain separate. A watcher can still send changes made by any process. Turn it off when publication must always be explicit.
+
+## Why did saving leave a Remote change unpublished?
+
+Ctrl+S normally saves your working copy. Auto Save never publishes a Remote document. Use **SFTP: Save to Server** after comparison or change the explicit shortcut in Project Settings. See [Remote editing](docs/remote-editor.md).
+
+## Does Read Only protect all site data?
+
+It restricts a verified MySQL adapter login. It cannot narrow an unrestricted shell or prevent changes through executable application files. Restrict server accounts and each service separately. See [database access](docs/mysql.md).
 
 ## Can sync delete files?
 
@@ -57,16 +63,7 @@ sync deletions, so there is no promised undo.
 
 ## What do backups cover?
 
-Enabled overwrite backups cover text/source files. Binary content is skipped,
-and overwrite backup failure does not block the upload. Explicit Delete Remote
-can be fail-closed when `backup.onDelete` is enabled. Remote-to-Local
-replacement and `syncOption.delete` have no extension recovery version.
-
-MCP deletes verify the saved bytes, including photos, fonts, PDFs and other
-binary files, when local delete backups are required. If the backup fails or
-its location cannot be verified private, the original stays on the server.
-Remote moves keep existing backups under their original names and link them
-to the destination in the Backups view.
+Ordinary Local uploads can continue with a warning if an optional text backup fails. In Remote, enabled replacements with positive retention require verified backups including binary content. For a covered explicit deletion, enable `backup.onDelete` and positive retention. Failure of a required copy blocks the operation. Sync deletion and downloads over local files have different limits. See [recovery](docs/recovery.md).
 
 ## How do I upload a folder's contents without the folder itself?
 

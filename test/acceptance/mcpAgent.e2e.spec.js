@@ -694,7 +694,7 @@ async function fileSession(protocol, options, run) {
         mtime: stat.mtimeMs, size: stat.size, sha256: createHash('sha256').update(content).digest('hex'),
       });
     };
-    await run({ root, second, call, server, sandbox, seed, service, config, workspaces, client, workspace, state, connection });
+    await run({ root, second, call, server, sandbox, seed, service, project:bridge.project, config, workspaces, client, workspace, state, connection });
   } finally {
     await client.close();
     await bridge?.dispose();
@@ -706,6 +706,39 @@ async function fileSession(protocol, options, run) {
 }
 
 for (const protocol of ['ftp', 'sftp', 'ftps', 'implicit']) {
+  test(protocol + ' T39 Local creation, replacement and parent-folder rights are independent', async () => {
+    await fileSession(protocol,{conflictCheck:false},async({root,call,seed,project,sandbox})=>{
+      const permissions=async (...actions)=>project.changePolicy({...project.policy,
+        legacyFileGrant:undefined,aiAccess:'onConnect',files:[{path:'.',actions:['metadata',...actions]}]});
+      const action=(tool,args)=>call(tool,{...args,requestId:require('node:crypto').randomUUID(),
+        connectionId:project.connectionId,sessionId:project.sessionId});
+      const upload=file=>action('upload_files',{paths:[file]});
+      const old='existing.txt',fresh='add.txt',inside='nested/more/new.txt';
+      await seed(old,Buffer.from('server'));
+      await fs.promises.mkdir(path.join(root,'nested/more'),{recursive:true});
+      for(const file of [old,fresh,inside])await fs.promises.writeFile(path.join(root,file),'client');
+      await permissions('create');
+      expect((await upload(old)).uploaded).toBe(0);
+      expect(String(await sandbox.read('/site/'+old))).toBe('server');
+      expect((await upload(fresh)).uploaded).toBe(1);
+      expect((await upload(inside)).uploaded).toBe(0);
+      expect(await sandbox.exists('/site/nested')).toBe(false);
+      await permissions('write');
+      expect((await upload(old)).uploaded).toBe(0);
+      await permissions('read','write','move');
+      expect((await upload(old)).uploaded).toBe(1);
+      expect(String(await sandbox.read('/site/'+old))).toBe('client');
+      expect((await upload(inside)).uploaded).toBe(0);
+      const blocked=await action('move_files',{files:[{from:fresh,to:'elsewhere/file.txt'}]});
+      expect(blocked.files[0].status).toBe('blocked');
+      expect(await sandbox.exists('/site/elsewhere')).toBe(false);
+      expect(await sandbox.exists('/site/'+fresh)).toBe(true);
+      await permissions('create','createParents');
+      expect((await upload(inside)).uploaded).toBe(1);
+      expect(String(await sandbox.read('/site/'+inside))).toBe('client');
+    });
+  },25000);
+
   test(protocol + ' MCP file operations use native rename, verify outcomes and preserve edited local bytes', async () => {
     await fileSession(protocol, {}, async ({ root, call, sandbox, seed, service, state, connection }) => {
       const source = 'папка/Файл #1 + (2).css';

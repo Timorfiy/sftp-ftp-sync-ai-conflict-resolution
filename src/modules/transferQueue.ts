@@ -26,6 +26,9 @@ function attention(entry: Entry) {
   return !entry.reviewed && (!!entry.warning || ['unknown','failed','partial','conflict'].includes(entry.status));
 }
 function showAction(name: string) {
+  if (name==='ssh_exec') return 'SSH command';
+  if (name==='db_query') return 'MySQL query';
+  if (name==='db_transaction') return 'MySQL transaction';
   const words = name.replace(/_/g,' ').replace(/([a-z])([A-Z])/g,'$1 $2');
   return words.charAt(0).toUpperCase()+words.slice(1);
 }
@@ -33,7 +36,7 @@ function detail(entry: Entry) {
   return [entry.source,entry.profile || 'Base',entry.environment,entry.phase || entry.status,
     entry.ended ? (entry.ended-entry.time)+' ms' : undefined,
     entry.exitCode !== undefined ? 'Exit ' + entry.exitCode : undefined,
-    entry.affectedRows !== undefined ? entry.affectedRows+' rows affected' : undefined,
+    entry.affectedRows !== undefined ? entry.affectedRows+(entry.affectedRows===1?' row affected':' rows affected') : undefined,
     entry.warning,entry.error,entry.reviewed?'Reviewed':undefined].filter(Boolean).join(' · ');
 }
 
@@ -128,7 +131,7 @@ export class TransferQueueProvider implements vscode.TreeDataProvider<QueueItem>
       .map(item => ({ id: item.id, type: 'item' as const, item }))];
   }
   getTreeItem(node: QueueItem): vscode.TreeItem {
-    if (node.type === 'date') return {id:node.id,label:node.date,description:node.count+' operations',
+    if (node.type === 'date') return {id:node.id,label:node.date,description:node.count+(node.count===1?' operation':' operations'),
       contextValue:'activityDate',iconPath:new vscode.ThemeIcon('history'),collapsibleState:vscode.TreeItemCollapsibleState.Expanded};
     if (node.type === 'saved' || node.type === 'step') {
       const {entry,project} = node.type === 'saved' ? node : node.parent;

@@ -228,6 +228,18 @@ test('T56 T59 restart preserves uncertain request linkage and last 100 groups ac
   expect(again.entries()).toHaveLength(1);
 },30000);
 
+test.each(['sync Local → Remote','sync Remote → Local'])('Local operation %s enters Activity before dispatch',async action=>{
+  const p=local();
+  const task=jest.fn(async()=>{
+    await beforeChange('/site/sync.txt');
+    await changeConfirmed('/site/sync.txt');
+  });
+  await p.run(p.config,action,'/site/sync.txt',task);
+  expect(task).toHaveBeenCalledTimes(1);
+  expect(p.journal.entries()).toMatchObject([{action,source:'User',status:'completed',items:[{state:'confirmed'}]}]);
+  expect(()=>new Trace(p.journal,p.traceTarget(),'User',action+'\nunsafe',()=>{})).toThrow();
+});
+
 test('T12 a targeted permission change leaves unrelated work and personal resources live',async()=>{
   const project=local();
   await project.changePolicy({...project.policy,aiAccess:'onConnect',sshCommands:'fullAccess'});

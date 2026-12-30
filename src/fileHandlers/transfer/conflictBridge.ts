@@ -359,7 +359,7 @@ export async function initializeConflictBridge(
   } catch (error) {
     logger.error(error, 'migrate legacy conflict state');
     void vscode.window.showErrorMessage(
-      'SFTP/FTP Sync + AI Conflict Resolution could not migrate legacy conflict state. ' +
+      'SFTP Sync AI could not migrate legacy conflict state. ' +
         'The project copy remains protected from transfer; reload the editor or use Clear Conflict State after resolving filesystem access.'
     );
   }
@@ -838,7 +838,7 @@ function showQuickPickOnce(
   return new Promise(resolve => {
     activeQuickPicks.get(session.record.id)?.hide();
     const quickPick = vscode.window.createQuickPick();
-    quickPick.title = `SFTP/FTP Sync + AI Conflict Resolution blocked upload of ${path.basename(context.srcFsPath)}`;
+    quickPick.title = `SFTP Sync AI blocked upload of ${path.basename(context.srcFsPath)}`;
     quickPick.placeholder = conflictDetail(session.record.reason);
     quickPick.ignoreFocusOut = true;
     quickPick.items = [

@@ -78,12 +78,15 @@ export const renameRemote = createFileHandler<RenameOption>({
       await changeRemote(destParent, check, () => remoteFs.ensureDir(destParent));
     }
     const hash = source.type === FileType.File ? await backup.hashStream(await remoteFs.get(src)) : undefined;
-    const finalSource = await inspect(src);
-    if (!finalSource || finalSource.type !== source.type || await inspect(dest)) {
-      throw new Error('The source or destination changed. Refresh Remote Explorer.');
-    }
     await changeRemote(src, check, () => fileOperations.rename(src, dest, remoteFs), {
       sha256: hash,
+      preflight: async () => {
+        const finalSource = await inspect(src);
+        if (!finalSource || finalSource.type !== source.type ||
+            (hash && await backup.hashStream(await remoteFs.get(src)) !== hash) || await inspect(dest)) {
+          throw new Error('The source or destination changed. Refresh Remote Explorer.');
+        }
+      },
       verify: async () => {
         const stat = await inspect(dest);
         if (!stat || stat.type !== source.type || await inspect(src) ||

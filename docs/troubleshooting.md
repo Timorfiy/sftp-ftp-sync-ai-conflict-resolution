@@ -14,7 +14,7 @@ The extension does not send telemetry or diagnostics. **Copy Diagnostics** copie
 
 ## Overview
 
-Keep the Transfer Queue visible after a failed or cancelled operation. Completed, failed, and cancelled entries remain until **Clear Completed** is used.
+Keep Activity visible. Use **SFTP: Activity History** and select the affected connection to review the last 100 completed groups across its profiles and any unresolved changes. Clear Completed leaves unresolved work available.
 
 Only retry operations that the error action explicitly marks safe. Connection, read, list, and staged download operations can be replayed after failure. Upload, delete, restore, and other operations that may already have changed remote data must be inspected before they are started again.
 
@@ -88,45 +88,11 @@ This limitation is specific to FTP metadata. SFTP normally supplies exact timest
 
 ### External MCP clients
 
-The editor's automatic MCP registration is local to its built-in agent. To allow
-a separate local client such as Codex, set `sftp.externalMcp.enable` to `true` in
-editor settings and reload the window. The extension writes a short-lived session
-connection under its private global storage `external-mcp` directory, outside the
-project. It contains a session capability, not FTP/SFTP credentials; do not copy
-it into a repository, logs, or a shared configuration file.
+An agent can see the tools without having permission to run them. In User settings, check `sftp.externalMcp.enable`. Enabling it in a project alone has no effect. Disabling it closes external exchanges without requiring a window reload. Keep discovery files and IPC keys private.
 
-This setting gives the client remote delete, rename and move access as well
-as uploads and conflict resolution. Existing opted-in workspaces require no
-configuration change. If a running client still lists the old tools after an
-extension update, reload the editor and restart its MCP connection. Use
-`files_wait` in the same live session for unfinished file operations.
-See the [agent workflow](../resources/mcp/conflict-resolution-instructions.md).
+Follow [external client setup](mcp.md#external-client). Restart stale clients after an upgrade. Check for 36 tools, select one live workspace and request current capabilities. Choosing a folder in an external launcher cannot override the profile, User settings or owner permissions. A duplicate window for the same folder can make routing ambiguous. Close the duplicate or choose the intended built-in provider.
 
-Start the bundled server with Node.js:
-
-```text
-node <installed-extension>/dist/mcp-server.js --external-directory <extension-global-storage>/external-mcp --workspace <absolute-project-path>
-```
-
-Omit `--workspace` to expose all opted-in windows through one MCP connection.
-Call `conflicts_workspaces` to find the project matching your task, then pass its
-`bucket` or absolute root as `workspace` to every tool, including `conflicts_list`.
-Without an explicit selection, multiple sessions or workspace roots are rejected.
-An explicit `--workspace` pins the connection and refuses other projects.
-
-`resources/mcp/launch.cjs` is a client launcher. When copied to a private client
-configuration directory, it locates the installed Cursor extension. It never
-selects a project from the launcher's working directory or falls back to an
-unrelated open project. For VS Code or custom editor profiles, run the installed
-launcher and supply `--external-directory` pointing to that profile's extension
-global storage. No session capability needs to be copied into client settings.
-
-The server refreshes discovery for each tool call. Closed or expired sessions and
-ambiguous windows fail closed. After an editor restart, old conflicts may be
-orphaned; inspect the current conflict and trigger a new transfer when needed.
-Disabling the setting and reloading removes the exported connection. All uploads
-still run through the editor extension and retain the revision, content-hash, and
-remote-change checks.
+For `session_required`, the owner signs in through Connect Project. For `grant_required`, grant AI access to that session after reviewing the scope. For `session_revoked`, stop using old results. Recheck access and verify earlier effects in Activity. Use [the error reference](mcp-errors.md) for other responses.
 
 
 Open the diff, inspect the captured remote snapshot, and choose an explicit
@@ -140,14 +106,14 @@ Conflict snapshots have separate bounded forensic retention: 90 days, at most
 250 inactive/terminal or restart-orphaned records per workspace, 500 MiB total,
 and 100 MiB per snapshot. Active decisions are preserved. If a snapshot cannot
 fit, it is reported unavailable rather than silently replacing a workspace
-file. **SFTP/FTP Sync + AI Conflict Resolution: Clear Conflict State** clears inactive records after
+file. **SFTP: Clear Conflict State** clears inactive records after
 confirmation.
 
 ## Overwrite backups
 
-Overwrite backups cover ordinary text files when backups are enabled. Binary or unsupported content is skipped as not applicable, not reported as a failed copy.
+Ordinary Local overwrite backups cover text files when enabled. The upload can continue with a warning if the copy failed. Check the transmitted bytes and repair backup storage before another overwrite.
 
-Overwrite backup creation is **fail-open**: if a configured backup fails, the upload continues and its transfer result remains truthful. The result includes a warning that the previous remote text content may not be recoverable. Fix backup storage permissions before another overwrite.
+An enabled Remote replacement with positive retention requires a verified recovery copy. For `backup_unavailable`, check the selected profile, private folder, free space and access. Review registered versions in Backups. Never retry by silently disabling protection. See [Recovery](recovery.md).
 
 ## Delete backups
 
@@ -170,3 +136,22 @@ Safe automatic recovery is limited to connection/read/list operations and staged
 An operation summary reports deterministic completed, failed, cancelled, not-started, and warning counts. Earlier attempts remain part of the same operation result when a safe retry is made.
 
 Cancelling marks queued work as cancelled instead of dropping it. Review completed items before starting again: cancellation does not roll back transfers that already finished.
+
+## Remote drafts and uncertain changes
+
+| Symptom | Check before doing anything else | Recovery |
+|---|---|---|
+| Offline or blocked | Inspect the workspace emergency state and connection card. | Clear the workspace block if appropriate, then reconnect only the chosen site. Confirm the new profile and compare drafts. |
+| Dirty file or changed revision | Check the active editor and Unpublished Changes. | Protect the user's input and compare server bytes. Re-read before preparing a new patch. |
+| Safe replacement unavailable | Inspect the private staging directory, host permissions and filesystem support. | Ask the host for a private location. Keep the draft. Only the owner can explicitly enable risky direct writes in Remote. |
+| Encoding refused | Confirm the file's actual encoding and first unsupported character. | Choose the correct interpretation or remove the unsupported character. Save locally and compare before publishing. |
+| Unconfirmed write | Check the original file, any destination, backup and operation history. | Verify bytes on the intended server in a new authorized context. Never retry automatically. |
+| No matching backup | Check the original connection, profile, deletion history and backup location. | Find Deleted Files in Backups can locate a retired history. Keep older unassigned backups separate. |
+
+## Shell, tunnel or MySQL failure
+
+Check separate SSH capabilities. A shell refusal does not establish that SFTP or forwarding failed. For a busy session limit, close an unused terminal or finish a transfer. For a busy local port, choose another or use port 0. Never stop the process occupying that port.
+
+For a certificate error verify the MySQL DNS name and trusted CA on the database leg. For an unverified Read Only login, request a dedicated restricted account and test it again. A missing CLI, an unsupported Unix-socket-only database and a denied TCP forward require different host changes. Do not copy application passwords into a command or silently switch methods.
+
+An expired transaction ID cannot be resumed. A disconnected command might continue running. Verify the affected rows, files or server process before a new action. See [SSH](ssh.md), [personal tunnels](ssh-tunnels.md) and [transaction outcomes](mysql-driver.md).

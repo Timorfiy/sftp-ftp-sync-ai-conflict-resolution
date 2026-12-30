@@ -50,6 +50,7 @@ export function endings(text:string) {
 }
 
 interface Snapshot extends RemoteRead {
+  conflictId?:string;
   owner:string;
   target:string;
   file:string;
@@ -124,6 +125,20 @@ export class TextSnapshots {
     const {text} = decodeText(current.bytes,encoding);
     exactText(text);
     return this.remember(p,ctx,file,current,encoding);
+  }
+  async conflict(p:Project,ctx:OperationContext,files:RemoteFiles,file:string,id:string,offset:number) {
+    // The Local-compatible conflicts_read request has no revision field.
+    // Bind continuation to the first authorized Remote page in this exchange.
+    const prior = [...this.entries.values()].find(item=>item.conflictId===id && item.owner===ctx.owner);
+    if (offset > 0) {
+      const current = prior && this.checked(p,ctx,file,prior.revision);
+      if (!current) throw new OperationError('result_expired','Read the conflict from its first page again.','blocked');
+      return current;
+    }
+    const current = await this.load(p,ctx,files,file);
+    if (prior) prior.conflictId=undefined;
+    current.conflictId=id;
+    return current;
   }
   async page(p:Project,ctx:OperationContext,files:RemoteFiles,input:ToolData) {
     const {path:file,offset,maxBytes,expectedRevision} = input;
