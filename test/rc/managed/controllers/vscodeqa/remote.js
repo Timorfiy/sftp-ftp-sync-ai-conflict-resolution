@@ -1,7 +1,7 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {randomUUID}=require('node:crypto');
-const {sleep,waitFor,waitText,sha256,ui,start}=require('../stage-run');
+const {sleep,waitFor,waitText,sha256,ui,start,choose}=require('../stage-run');
 const {remoteLogin,setting,input}=require('../installed-remote');
 const {sshPolicy,keyFor}=require('../installed-mcp');
 const {resizePane}=require('../installed-manual-ui');
@@ -85,7 +85,20 @@ module.exports=async function remoteChecks(ctx,{file,original,digest,remote,chec
  await cell.probe({op:'autoSave',mode:'off'});
  record.autoSave={events:5,serverUnchanged:true,activityGrowth:0};
  await status('contrast-draft','PROD · Remote · Connected · AI Manual · Active','Local changes · Ctrl+S local');
- await view.palette('Project Access');
+ async function manage(action,screen){
+   // The document binds Save to Server, but a palette command must not
+   // silently pick that site to manage permissions or revoke access.
+   await view.palette(action);
+   await waitText(cell,'Choose a connection and profile');
+   const choices=await view.picker();
+   assert(choices.title.includes('Choose a connection and profile'));
+   assert(choices.rows.some(row=>row.label.includes('Orchid Books')));
+   assert(choices.rows.some(row=>row.label.includes('Ledger Press')));
+   assert.equal((await cap()).state,'granted');
+   await view.shot(screen);
+   await choose(cell,'Orchid Books');
+ }
+ await manage('Project Access','contrast-target-selector');
  await waitText(cell,'Manage AI Permissions');
  const active=await view.picker();
  assert(active.title.includes('Orchid Books')&&!active.title.includes('Choose a connection and profile'));
@@ -156,7 +169,7 @@ module.exports=async function remoteChecks(ctx,{file,original,digest,remote,chec
  if(!error.named||!error.environment)record.findings.push('Missing-file notification omits the site or environment');
  await view.shot('contrast-missing');
  await cell.command('notifications.clearAll');
- await view.palette('Revoke AI Access');
+ await manage('Revoke AI Access','contrast-revoke-selector');
  await waitFor(async()=>(await cap()).state==='revoked','live rights revoked from palette',8000);
  const old=await client.run('remote_read',{...exact,path:file,maxBytes:64});
  assert.equal(old.error?.code,'session_revoked');

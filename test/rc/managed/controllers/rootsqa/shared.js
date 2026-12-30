@@ -47,7 +47,9 @@ async function setFolders(ctx,keys,phase){
  const before=await cell.state();
  const action=await cell.probe({op:'rootChange',roots:keys});
  (saved.folderActions??={})[phase]=action;
- return folderState(ctx,keys,phase,{before,trust:true});
+ // Removing the first root restarts the Extension Host. Its predecessor
+ // can already report the new folder list while its probe is closing.
+ return folderState(ctx,keys,phase,{before,trust:true,newHost:before.roots[0]!==keys[0]});
 }
 async function route(ctx,expected,options={}){
  const {cell,listed}=ctx;
