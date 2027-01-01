@@ -17,8 +17,17 @@ if ($RunTests) {
     $env:HOME = $env:USERPROFILE
     $env:APPDATA = Join-Path $env:USERPROFILE 'AppData/Roaming'
     $env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'AppData/Local'
-    $env:TEMP = $env:TMP = Join-Path $env:LOCALAPPDATA 'Temp'
-    New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+    # Give this disposable test profile its own temporary storage. The Server
+    # image's default Temp tree also grants SYSTEM and Administrators. Only
+    # initialize the new, empty root. The extension creates and protects the
+    # exchange directory, and the tests check its ACL and the key separately.
+    $scratch = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA ('test-' + [guid]::NewGuid()))
+    $acl = Get-Acl -LiteralPath $scratch.FullName
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $who.User, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    Set-Acl -LiteralPath $scratch.FullName -AclObject $acl
+    $env:TEMP = $env:TMP = $scratch.FullName
     # Fail before the long transfer suites on a host without private exchange storage.
     node node_modules/jest/bin/jest.js --runInBand --runTestsByPath src/mcp/__tests__/externalConnection-test.ts
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
