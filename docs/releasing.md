@@ -59,7 +59,11 @@ Marketplace upload does not require a CI `VSCE_PAT`. Do not put tokens in source
    one release bundle.
 4. Confirm all three validation jobs pass without entering the protected
    environment or reading publish secrets.
-5. Confirm every validation summary reports the same SHA-256.
+5. Confirm every validation summary reports the same SHA-256. The GitHub
+   validator also runs both packaged MCP entry points on macOS. Check the
+   socket owner, directory mode, revocation and cleanup in the job log.
+   This checks the system transport with a synthetic workspace handler.
+   Desktop editor registration requires a separate installed-editor check.
 6. Download the bundle and independently hash the VSIX. It must match
    `provenance.json` and the `.sha256` file.
 7. Confirm no version tag, GitHub Release, Marketplace listing, or Open VSX

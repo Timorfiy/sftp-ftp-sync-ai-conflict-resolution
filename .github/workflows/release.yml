@@ -156,7 +156,7 @@ jobs:
   validate-github:
     name: Validate GitHub Release plan
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     timeout-minutes: 10
 
     steps:
@@ -185,6 +185,12 @@ jobs:
           node scripts/release.js verify --tag "$RELEASE_TAG" --source-sha "$GITHUB_SHA" --output-dir release-bundle
           gh --version
           node scripts/release.js plan --channel github --tag "$RELEASE_TAG" --source-sha "$GITHUB_SHA" --output-dir release-bundle
+
+      - name: Check both MCP transports and socket cleanup on macOS
+        run: |
+          mkdir "$RUNNER_TEMP/candidate"
+          unzip -q release-bundle/*.vsix -d "$RUNNER_TEMP/candidate"
+          node test/rc/managed/linux/sockets.cjs
 
       - name: Summarize common artifact
         run: |

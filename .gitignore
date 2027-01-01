@@ -55,3 +55,9 @@ bower_components
 .bower-registry
 .bower-tmp
 /.jest-conflict-data/
+
+# Local indexes and private development evidence
+/.codegraph/
+/AGENTS.md
+/docs/development/SFTP-Sync-AI-*-RU.md
+/docs/development/acceptance-*/

@@ -6,9 +6,12 @@ const path=require('node:path');
 const {createRequire}=require('node:module');
 const assert=require('node:assert/strict');
 const {setTimeout:pause}=require('node:timers/promises');
-assert.equal(process.platform,'linux');
-assert.equal(process.cwd(),'/home/node/source');
-const req=createRequire('/home/node/source/package.json');
+const mac=process.platform==='darwin' && process.env.GITHUB_ACTIONS==='true';
+if (!mac) {
+    assert.equal(process.platform,'linux');
+    assert.equal(process.cwd(),'/home/node/source');
+}
+const req=createRequire(path.join(process.cwd(),'package.json'));
 const pre=req('./test/preprocessor');
 require.extensions['.ts']=(mod,file)=>mod._compile(pre.process(fs.readFileSync(file,'utf8'),file).code,file);
 const {Client}=req('@modelcontextprotocol/sdk/client/index.js');
@@ -17,11 +20,11 @@ const {textReply}=req('./test/fixtures/mcpText');
 const {listen,pipeName}=req('./src/mcp/ipc');
 const {publishExternalConnection}=req('./src/mcp/externalConnection');
 const {MCP_CONFIG_ENV}=req('./src/mcp/conflictContract');
-const app='/home/node/candidate/extension';
-const folder=fs.mkdtempSync('/tmp/isolated-ipc-');
+const app=mac?path.join(process.env.RUNNER_TEMP,'candidate','extension'):'/home/node/candidate/extension';
+const folder=fs.realpathSync(fs.mkdtempSync('/tmp/isolated-ipc-'));
 const workspace=path.join(folder,'Данные Linux '+ 'long-folder-'.repeat(11));
 const registry=path.join(folder,'external-mcp');
-const report={uid:process.getuid(),calls:{builtin:0,external:0},clients:{}};
+const report={platform:process.platform,uid:process.getuid(),calls:{builtin:0,external:0},clients:{}};
 const clients=[];
 let bridge,publication;
 const mode=file=>{
@@ -42,6 +45,7 @@ async function connect(type) {
     await client.connect(transport,{timeout:15000});
     const call=async(name,input={})=>textReply((await client.callTool({name,arguments:input},undefined,{timeout:12000})).content);
     const tools=await client.listTools();
+    assert.equal(tools.tools.length,36);
     const index=await call('get_documentation');
     const help=await call('get_documentation',{topic:'platforms'});
     assert.equal(help.content,fs.readFileSync(app+'/docs/platform-compatibility.md','utf8'));
@@ -93,6 +97,11 @@ async function connect(type) {
     await pause(120);
     assert(!fs.existsSync(socket));
     report.socketRemoved=true;
+    if(mac) {
+        // Never change permissions of a runner's per-user IPC directory.
+        console.log(JSON.stringify(report));
+        return;
+    }
     // Test only the owned temporary directory in this fresh no-network container.
     const previous=fs.statSync(dir).mode&0o777;
     try {
