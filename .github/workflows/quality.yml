@@ -86,7 +86,13 @@ jobs:
         run: sudo ifconfig lo0 alias 127.0.0.2
 
       - name: Run tests
+        if: runner.os != 'Windows'
         run: npm test -- --runInBand
+
+      - name: Run the full suite as a standard Windows editor user
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-windows-user.ps1
 
       - name: Lint
         run: npm run lint

@@ -19,7 +19,14 @@ test.each(protocols.flatMap(mode=>[false,true].map(manual=>[mode,manual])))(
       await f.write(file,'initial');
       let events=0;
       const snapshots=[];
-      const observer=watch(f.file(file),()=>{
+      // Observe the parent, like the editor. On macOS an immediate child
+      // process write can precede delivery of the first native notification.
+      // Establish readiness with an unrelated name, never a synthetic event.
+      const marker='watch-ready.tmp';
+      let ready=false;
+      const observer=watch(f.folder,(_event,name)=>{
+        if(name===marker){ready=true;return;}
+        if(!ready||name!==file)return;
         ++events;
         ui.watches.get(f.folder).change(f.uri(file));
       });
@@ -46,6 +53,11 @@ test.each(protocols.flatMap(mode=>[false,true].map(manual=>[mode,manual])))(
         snapshots.push(row);
       };
       try {
+        await until(async()=>{
+          if(!ready)await f.write(marker,'ready');
+          await delay(50);
+          return ready;
+        },'native directory watcher readiness');
         await write('cold');
         if(manual){
           await snapshot('cold',0,0,'');
