@@ -156,7 +156,7 @@ jobs:
   validate-github:
     name: Validate GitHub Release plan
     needs: build
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 10
 
     steps:

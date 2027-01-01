@@ -26,8 +26,6 @@ jobs:
           - ubuntu-22.04
           - ubuntu-24.04
           - ubuntu-26.04
-          - macos-15
-          - macos-26
           - macos-15-intel
           - macos-26-intel
         protocol:
@@ -80,6 +78,20 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
+      # Keep all Apple Silicon checks on one hosted VM per OS version.
+      # Acquiring seven separate ARM64 runners can exhaust hosted capacity.
+      - name: Apple Silicon FTP acceptance
+        if: matrix.os == 'macos-15' || matrix.os == 'macos-26'
+        run: npm run test:acceptance:ftp
+
+      - name: Apple Silicon SFTP acceptance
+        if: matrix.os == 'macos-15' || matrix.os == 'macos-26'
+        run: npm run test:acceptance:sftp
+
+      - name: Verify paths, permissions and watcher on case-sensitive APFS
+        if: matrix.os == 'macos-26'
+        run: node scripts/test-case-sensitive-apfs.js
+
       - name: Add isolated macOS loopback alias for binding tests
         id: loopback
         if: runner.os == 'macOS'
@@ -109,23 +121,3 @@ jobs:
       - name: Remove macOS test loopback alias
         if: always() && steps.loopback.outcome == 'success'
         run: sudo ifconfig lo0 -alias 127.0.0.2
-
-  case-sensitive-apfs:
-    name: macOS case-sensitive APFS
-    runs-on: macos-26
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - name: Set up Node.js 24
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
-
-      - name: Verify paths, permissions and watcher on case-sensitive APFS
-        run: node scripts/test-case-sensitive-apfs.js

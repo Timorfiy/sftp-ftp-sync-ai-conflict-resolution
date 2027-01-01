@@ -37,11 +37,22 @@ describe('release workflow security and build-once contract', () => {
     const runners = ['windows-latest', 'ubuntu-22.04', 'ubuntu-24.04', 'ubuntu-26.04',
       'macos-15', 'macos-26', 'macos-15-intel', 'macos-26-intel'];
     expect(quality).not.toContain('macos-14');
+    const [protocolMatrix, gates] = quality.split('\n  quality:\n');
     for (const runner of runners) {
-      expect(quality.split(`          - ${runner}\n`).length - 1).toBe(2);
+      expect(gates).toContain(`          - ${runner}\n`);
+      if (!['macos-15', 'macos-26'].includes(runner)) {
+        expect(protocolMatrix).toContain(`          - ${runner}\n`);
+      }
     }
-    expect(quality).toContain('case-sensitive-apfs:');
-    expect(quality).toContain('node scripts/test-case-sensitive-apfs.js');
+    for (const protocol of ['ftp', 'sftp']) {
+      expect(protocolMatrix).toContain(`          - ${protocol}\n`);
+      expect(gates).toContain("if: matrix.os == 'macos-15' || matrix.os == 'macos-26'\n        run: npm run test:acceptance:" + protocol);
+    }
+    expect(protocolMatrix).toContain('run: npm run test:acceptance:${{ matrix.protocol }}');
+    expect(gates).toContain("if: matrix.os == 'macos-26'\n        run: node scripts/test-case-sensitive-apfs.js");
+    expect(gates).toContain('run: ./scripts/test-windows-user.ps1');
+    expect(gates).toContain('run: npm test -- --runInBand');
+    expect(job('validate-github', 'validation-barrier')).toContain('node test/rc/managed/linux/sockets.cjs');
     expect(quality).toContain('npm run package');
     expect(quality).not.toMatch(/npm\.cmd|tsc\.cmd/);
     expect(job('build', 'validate-marketplace')).toContain('needs: quality');
