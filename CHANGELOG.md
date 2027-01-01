@@ -1,34 +1,16 @@
-## 1.0.0 - 2026-12-30
+## 1.0.0 - 2027-01-01
 
-* Manage Local and Remote connections in the same folder. Each connection has its own profile, environment, session and AI permissions.
-* Edit a single Remote text file without a local site mirror. Keep drafts across restarts, compare before publishing, choose UTF-8 or Windows-1251 and review unpublished work.
-* Transfer binary files through Remote Explorer. Protect required copies, verify the destination again and report uncertain outcomes without repeating a change.
-* Open managed SSH terminals, run separately authorized commands and start personal loopback tunnels. Connect MySQL profiles over dedicated SSH channels with independent policies and transactions.
-* Use 36 MCP tools with live session ownership, approval, cancellation, result pages, configuration checks and offline help.
-* Review the last 100 completed activity groups per connection, verify interrupted operations and stop managed access immediately.
-* **Before resuming work**, check profile destinations, choose AI access if prompted and restart existing MCP clients. See the [upgrade and rollback guide](docs/upgrade.md).
+Upgrade directly from 0.9.3. Your existing sites stay in **Local** mode. Before resuming automatic transfers, review each destination and profile in **SFTP: Project Access**. Choose what agents may do and restart any MCP clients. See the [upgrade and rollback guide](https://github.com/Timorfiy/sftp-ftp-sync-ai-conflict-resolution/blob/v1.0.0/docs/upgrade.md) or open **SFTP: Project Access Help** offline.
 
-## 0.10.0 - 2026-12-28
+* **Work locally or on the server.** Keep several sites in one folder, switch DEV and PROD independently and choose when each Local connection can sign in. Use Remote over SFTP to edit individual files without a mirror. Compare drafts, publish explicitly and reopen unpublished changes after a restart.
+* **Protect changes.** Choose UTF-8 or Windows-1251, transfer binary files in Remote Explorer and review conflicts and backups. Track interrupted operations in Activity History. Verify uncertain outcomes before trying again.
+* **Control agent access.** Set file actions by folder, review Remote changes and grant SSH and MySQL rights separately. Use Revoke AI Access for one connection or Emergency Disconnect for the whole window.
+* **Give agents precise tasks.** The 36 MCP tools include offline help, configuration validation, explicit upload batches, remote file operations, conflict resolution, result pages, cancellation and verification. Rename, move and delete now have their own permissions.
+* **Use server tools from the editor.** Open personal SSH terminals and tunnels, connect DBeaver, authorize SSH diagnostics or run parameterized MySQL queries and transactions through the built-in adapter.
 
-* **An enabled MCP connection now lets agents delete, rename and move remote
-  files without additional project settings or editor confirmations.** Existing
-  external clients retain their workspace selection and connection settings.
-* Add `delete_files`, `rename_files`, `move_files` and `files_wait`. Support
-  explicit batches, optional read-only previews, per-file results, Activity
-  cancellation, server-side renames and checked destination directories.
-* Protect remote edits, ignored and sensitive paths, links, directories and
-  existing destinations. Track transferred bytes, moved paths and backup
-  history. Verify required local delete backups including binary content.
-* Probe idle FTP connections on reuse, reconnect before submitting work and
-  verify remote state after a lost reply without replaying destructive commands.
-* Run macOS release checks on the supported macOS 15 and 26 runners for
-  Intel and Apple Silicon following retirement of the macOS 14 runner.
-* Publish Open VSX automatically from version-tag Release runs using a scoped
-  GitHub OIDC trusted publisher, without a stored Open VSX access token.
-* Add an explicit existing-GitHub-release publication/retry mode that reuses
-  the original VSIX/checksum and verifies the public Open VSX bytes.
-* Keep Visual Studio Marketplace uploads manual and default workflow dispatch
-  non-publishing. All automatic publications retain the build-once quality gates.
+### 0.10.0 development build (unpublished)
+
+This build introduced file batches, `delete_files`, `rename_files`, `move_files` and `files_wait`, plus FTP connection checks and recovery after lost replies. Its MCP file permissions were broader. In 1.0.0, check the current grant and permitted folders before each task.
 
 ## 0.9.3 - 2026-10-07
 

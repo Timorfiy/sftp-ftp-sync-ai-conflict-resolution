@@ -86,6 +86,10 @@ This limitation is specific to FTP metadata. SFTP normally supplies exact timest
 
 ## Conflicts
 
+1. Open **SFTP: Open Activity** and select the paused upload. Choose **View Transfer Details** and **Open Diff**. Keep the saved Local file and the captured server version until you know which changes to retain.
+2. Merge in the Local file, save and review it. Choose **Overwrite** only for the reviewed file if the result is correct. If the server changed again, review the new version. **Cancel upload** leaves that server file untouched. Closing the menu leaves the decision pending.
+3. Check the original batch in Activity. Compare the published file with **SFTP: Diff Active File with Remote**. For a Remote draft, use [Compare with Server](remote-editor.md) before publishing.
+
 ### External MCP clients
 
 An agent can see the tools without having permission to run them. In User settings, check `sftp.externalMcp.enable`. Enabling it in a project alone has no effect. Disabling it closes external exchanges without requiring a window reload. Keep discovery files and IPC keys private.
@@ -95,8 +99,7 @@ Follow [external client setup](mcp.md#external-client). Restart stale clients af
 For `session_required`, the owner signs in through Connect Project. For `grant_required`, grant AI access to that session after reviewing the scope. For `session_revoked`, stop using old results. Recheck access and verify earlier effects in Activity. Use [the error reference](mcp-errors.md) for other responses.
 
 
-Open the diff, inspect the captured remote snapshot, and choose an explicit
-action. Cancelling keeps the remote item unchanged. For the agent path, fetch
+For the agent path, fetch
 context/diff, submit or acknowledge the local merge, resolve the newest
 revision, and wait for `uploaded`, `failed`, `cancelled`, or `stale`. On
 `stale`, fetch the refreshed revision and review again. Manual fallback remains

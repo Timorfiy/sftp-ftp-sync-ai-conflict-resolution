@@ -93,7 +93,7 @@
       "openSsh": {
         "type": "boolean",
         "default": false,
-        "description": "Use the OpenSSH atomic rename operation with SFTP and useTempFile."
+        "description": "Compatibility field. Select staging with useTempFile. Replacing an existing SFTP file then requires OpenSSH atomic rename support."
       },
       "downloadOnOpen": {
         "enum": [

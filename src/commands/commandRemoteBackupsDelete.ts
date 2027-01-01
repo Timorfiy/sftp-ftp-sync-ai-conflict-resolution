@@ -15,7 +15,7 @@ export default checkCommand({
       const ctx = await backupContext(service, config);
       const { sha256 } = await checkedBackupSource(ctx, item);
       if (item.protected) throw new Error('Review the unfinished operation before deleting its backup.');
-      const confirmed = await vscode.window.showWarningMessage('Delete this backup?', {
+      const confirmed = await vscode.window.showWarningMessage('Delete this backup? Cancel if the site and profile are ambiguous.', {
         modal: true,
         detail: [service.getConnectionLabel(), item.originalPath, item.timestamp.toLocaleString(),
           item.id ? 'This cannot be undone.' : 'Legacy copy. Its original destination is unknown. This cannot be undone.'].join('\n'),

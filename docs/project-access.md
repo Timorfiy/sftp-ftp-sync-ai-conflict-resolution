@@ -22,7 +22,7 @@ The names in the tables identify stored fields for troubleshooting. Set them in 
 
 ## Profile and destination
 
-To let an agent find and edit an existing Remote file, open **SFTP: Manage AI Permissions**. Select **Manual** and **Read and Edit**, then enter the permitted folders. This preset also allows creating files and parent folders. For a narrower grant use **Choose Actions** and select **read** and **write**. Select **Review Each Change** to approve individual edits. Check the displayed destination, confirm **Allow File Changes** and **Apply Access**. After connecting, use **SFTP: Grant AI Access**. With **Read and Search** even an edit preview is refused.
+To let an agent find and edit an existing Remote file, open **SFTP: Manage AI Permissions**. Select **Manual** and **Read and Edit**, then enter the permitted folders. This preset also allows creating files and parent folders. For a narrower grant use **Choose Actions** and select **read** and **write**. The custom selection includes metadata. Listing and plain `remote_stat` need metadata, while search and `remote_stat` with `hash: true` also need read permission. Select **Review Each Change** to approve individual Remote edits. Check the displayed destination, confirm **Allow File Changes** and **Apply Access**. After connecting, use **SFTP: Grant AI Access**. With **Read and Search** even an edit preview is refused.
 
 The following settings belong to a connection, profile and verified destination. A name such as DEV does not grant anything. Use the connection card to review the effective settings and the live state.
 
@@ -49,7 +49,7 @@ The following settings belong to a connection, profile and verified destination.
 
 ## SSH Commands and named actions
 
-Open **SFTP: Manage SSH Actions** for the selected connection and profile. These fields are private owner settings. They override defaults only for the confirmed SSH destination. Saving a change invalidates earlier AI sessions and cancels outstanding AI decisions. Personal terminals remain independent. Project files, agent requests and SSH output cannot enable any of these settings.
+Open **SFTP: Manage SSH Actions** for the selected connection and profile. These fields are private owner settings. They override defaults only for the confirmed SSH destination. An SSH policy change stops affected SSH work. Changing Automatic Server Access also affects database work. File access can remain active. To revoke all agent access to the connection, use **SFTP: Revoke AI Access**. Personal terminals remain independent. Project files, agent requests and SSH output cannot enable any of these settings.
 
 | Private field | Type and default | Owner action and effect |
 |---|---|---|

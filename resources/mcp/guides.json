@@ -1,6 +1,6 @@
 {
   "start": ["Start here · install and choose Local or Remote","README.md","upgrade","local","remote","permissions"],
-  "upgrade": ["Update from 0.10.0, restart MCP or roll back","docs/upgrade.md","setup","mcp","recovery"],
+  "upgrade": ["Update from 0.9.3 or 0.10.0, restart MCP or roll back","docs/upgrade.md","setup","mcp","recovery"],
   "mcp": ["Connect editor and external agents · discover a workspace and wait or cancel","docs/mcp.md","permissions","tools","errors"],
   "setup": ["Connection fields, routes and profile selection","docs/connection-settings.md","options","permissions","recipes"],
   "permissions": ["AI access, approvals and private settings","docs/project-access.md","mcp","ssh","mysql"],

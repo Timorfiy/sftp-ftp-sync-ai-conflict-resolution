@@ -19,6 +19,7 @@ The three paths are independent. An agent's SSH command policy can separately al
 5. Enter the database password in the protected editor prompt. Choose the [adapter policy](#adapter-policies) and review the exact destination, user and permissions before **Save Database**.
 6. Select the alias again and choose **Test Connection**, then **Test Database**. The test checks the SSH channel, MySQL sign-in and a simple read. Read Only also checks the server account's restrictions. Saving a description does not run the test.
 7. For agent access, choose **SFTP: Manage AI Permissions**. If required, use **SFTP: Grant AI Access** for this session. The agent discovers allowed aliases and identifiers through `db_list`. It never needs a local listening port or an open terminal.
+8. With a tested Read Only alias, ask the agent to run `SELECT DATABASE(), 1` through `db_query` without a transaction. Compare the first row with the expected schema and 1. A listing alone does not establish that the account can run a query.
 
 Testing or starting a tunnel can offer **Connect SSH** when the selected connection is offline. Review that decision. A successful explicit sign-in can restore previously revoked On Connect access. Using an already connected personal channel does not lift a revocation.
 

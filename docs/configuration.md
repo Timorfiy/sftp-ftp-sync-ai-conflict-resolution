@@ -1,4 +1,4 @@
-# Local development with an agent
+# Local development
 
 Use Local when you have a project on disk and want the editor or an agent to publish selected saved files. You still control where the project connects, which rights to grant and whether an existing file can be replaced. Remote is a separate [editor workflow](remote-editor.md).
 
@@ -24,11 +24,22 @@ Use Local when you have a project on disk and want the editor or an agent to pub
 }
 ```
 
-3. Ask the agent to validate the **non-secret** object with `validate_configuration`. Omit `profile` for Base. Read both `errors` and `warnings`, even if `valid` is true. `unchecked` identifies facts requiring a real host or an editor decision. Validation neither writes files nor signs in. Review and save the configuration in the editor.
+3. Check the fields against the editor schema. If you have [connected an agent](mcp.md), ask it to validate the **non-secret** object with `validate_configuration`. Omit `profile` for Base. Read both `errors` and `warnings`, even if `valid` is true. `unchecked` identifies facts requiring a real host or an editor decision. Validation neither writes files nor signs in. Review and save the configuration in the editor.
 4. Open **SFTP: Project Access**. Check the effective host, account and folder, then choose **Confirm Destination** if offered. For this test site choose **SFTP: Project Settings** → **Environment** → **DEV**. This labels the selected destination without creating a profile or changing hosts. Reopen **Project Settings** → **Connection Mode** and choose **Manual** to require sign-in. **Automatic** allows approved file events to connect. Manual discards offline events. Skipped work never replays.
 5. Choose **SFTP: Test Connection**, verify the fingerprint independently and sign in with **SFTP: Connect Project**. Switching from Automatic to Manual closes the session. If you changed the mode after signing in, connect again before granting access.
-6. Under **SFTP: Manage AI Permissions** choose **Manual** and **Read and Edit** on the needed directories. Choose **SFTP: Grant AI Access**. For unattended work you can explicitly select **On Connect**. Use **Read, Edit, Rename, Move and Delete** only for tasks that need those actions. Independently allow a verified PHP check in [SSH Actions](ssh.md) or grant an appropriate database policy in [Database Connections](mysql.md).
-7. Confirm the editor agent has access to the saved Local files and the [MCP tools](mcp.md). A separate client also requires the owner's User setting. Ask the agent to discover the exact folder and live profile before submitting anything.
+6. **Without an agent**, create a disposable `assets/review.css` in an existing DEV directory. Save it, right-click the file and choose **SFTP: Upload File**. Check **SFTP: Open Activity** and [compare the result](#verify-a-local-upload). Leave AI Access disabled. Stop here for manual uploads.
+
+## Automatic uploads without an agent
+
+1. Start with the working DEV site above. Keep AI Access disabled. Use **Manual** while signed in for the first test. Choose **Automatic** later if you also want enabled events to sign in.
+2. For editor saves, change `uploadOnSave` to `true` and leave the watcher off. To publish generated CSS instead, leave `uploadOnSave` off and replace the `watcher` value with `{"files":"assets/**/*.css","autoUpload":true,"autoDelete":false,"autoRename":false}`. Check that the generated folder is inside the connection and is not ignored.
+3. Save a change in the editor or regenerate the CSS with your build tool. Verify that only the expected DEV path appears in Activity and compare it with the server. The watcher can see writes from **any** local process.
+4. To stop, turn off `uploadOnSave` and all watcher actions. Choose **SFTP: Disconnect Project** to block sign-in until you reconnect. Compare files edited while offline before sending them manually.
+
+## Give an agent access
+
+1. [Connect the agent](mcp.md) and check that it can read the help index. Under **SFTP: Manage AI Permissions** choose **Manual** and **Read and Edit** on the needed directories. Choose **SFTP: Grant AI Access**. For unattended work you can explicitly select **On Connect**. Use **Read, Edit, Rename, Move and Delete** only for tasks that need those actions. Independently allow a verified PHP check in [SSH Actions](ssh.md) or grant an appropriate database policy in [Database Connections](mysql.md).
+2. Confirm the editor agent has access to the saved Local files and the [MCP tools](mcp.md). A separate client also requires the owner's User setting. Ask the agent to discover the exact folder and live profile before submitting anything.
 
 ## Publish an explicit list
 
@@ -42,7 +53,7 @@ Check `terminal`, `uploaded`, `total` and each reported item. A compact result c
 
 The acknowledgement confirms the transfer. In a Local conflict, `remote.sha256` still describes the **captured pre-merge version**. The `remote_read` and `remote_stat` tools require a Remote connection.
 
-- To compare the current files, open the saved Local file and choose **SFTP: Diff Active File with Remote**. For a byte comparison, use the extension to download a separate copy. Keep the working file intact.
+- To compare the current files, open the saved Local file and choose **SFTP: Diff Active File with Remote**. This is a text comparison. **Download File** can replace your Local original. For a byte check, keep an independent copy of the intended file. If you have an authorized Remote connection to the same site, verify the host and root, then use **Download As…** to an unused path and compare SHA-256 values. Otherwise report the transfer acknowledgement and the limits of your check.
 - To check PHP syntax, confirm **Project Settings → Map Shell Directory**. Call `ssh_exec` with `action` set to `php.lint`. In `parameters`, include the path **relative to the service** and the `uploadOperationId` of this successful upload. A later upload cannot prove the earlier version.
 - To check what visitors see, open the affected page on the DEV site. A successful transfer alone cannot confirm the application's response.
 

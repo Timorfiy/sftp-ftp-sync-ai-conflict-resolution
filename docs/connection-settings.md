@@ -20,6 +20,10 @@ The example uses a different path for the shell. Files still use SFTP. The devel
   "username": "developer",
   "remotePath": "/public_html",
   "ssh": { "workingDirectory": "/srv/example/public_html" },
+  "uploadOnSave": false,
+  "conflictCheck": true,
+  "backup": { "enabled": true, "location": "local", "versions": 100 },
+  "ignore": [".git", ".vscode", ".env", ".env.*", "private/**"],
   "defaultProfile": "DEV",
   "profiles": {
     "DEV": { "ignore": ["/scratch"] },
@@ -83,7 +87,7 @@ For a chain, configure the first SSH server on the connection and put subsequent
 
 - With `watcher.files` set to `false`, `null` or omitted, `autoUpload` and `autoDelete` have no file events to process. Choose a glob to use them. `autoRename` is a separate editor action. File events can publish external edits even with AI access off.
 - `backup.onDelete` needs enabled backups and a positive version count. Without both, it cannot preserve a deleted version.
-- `openSsh` affects SFTP replacement only with `useTempFile` enabled. It cannot turn FTP into SSH.
+- `openSsh` is a compatibility field. `useTempFile` selects staging. Replacing an existing SFTP file this way requires the server’s OpenSSH atomic rename extension regardless of the `openSsh` value.
 - `secure: true` and `"control"` use explicit TLS for both FTP channels. `"implicit"` starts with TLS immediately. Plain FTP has no encryption. For a private CA, `secureOptions.ca` accepts a PEM string or an array of PEM strings. Omit it for system trust. `minVersion` and `maxVersion` may select TLS 1.2 or 1.3. Certificate verification is required. `rejectUnauthorized` can only be `true`. A supplied `servername` must match the configured host. Changing trust material requires review.
 - Keep secrets out of configuration examples. Legacy Local password and passphrase fields remain sensitive. Set credentials in the editor. Do not copy passwords, one-time codes, agent socket names or key paths into an AI conversation.
 - Change AI Access, SSH Commands, MySQL policies, file placement, encoding, direct overwrite and the Remote save action in the editor. A project property cannot grant Full Access. Hooks and `sshCustomParams` still need separate approval.

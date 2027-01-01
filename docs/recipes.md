@@ -2,7 +2,24 @@
 
 Start with a disposable site or a reviewed DEV profile. Replace example hosts, usernames, directories and key paths. The JSON belongs to **Local** `.vscode/sftp.json`. A Remote connection is entered through **Set Up Project Access**. Private permissions, fingerprints, passwords, execution approvals and direct-write decisions belong to the owner in the editor.
 
-Have the agent inspect `get_configuration_schema` and call `validate_configuration` with the proposed non-secret object before saving. For every recipe check the returned errors, warnings and unchecked dependencies. Keep a working configuration intact. Use **Test Connection**, then **Connect Project**, and check one file at the chosen destination. Verify the uploaded bytes independently before using real content.
+For manual setup, start with [one Local site](configuration.md#start-with-one-site) or [a Remote folder](remote-editor.md#first-connection). If you use an agent, [connect it first](mcp.md). Have it inspect `get_configuration_schema` and call `validate_configuration` with the proposed non-secret object before saving. For every recipe check the returned errors, warnings and unchecked dependencies. Keep a working configuration intact. Use **Test Connection**, then **Connect Project**, and check one file at the chosen destination. Verify the uploaded bytes independently before using real content.
+
+## Choose a workflow
+
+| What you want to do | Start here |
+|---|---|
+| Publish saves or generated files without AI | [Local automation](configuration.md#automatic-uploads-without-an-agent) |
+| Have an agent publish a reviewed list | [Explicit batches](#explicit-publication-with-an-agent) |
+| Review agent work or edit without a mirror | [Remote controls](#remote-control-over-publishing) and [drafts](remote-editor.md#first-connection) |
+| Delegate a DEV task, with or without per-action approval | [Access choices](#delegate-a-dev-task) |
+| Keep several sites and environments separate | [Shop and Catalog](#several-projects) |
+| Check PHP, query MySQL or connect DBeaver | [SSH and database checks](#check-a-dev-service) |
+| Recover after a conflict or interrupted change | [Recovery drill](#recover-a-test-file) |
+| Deploy a Bitrix component | [Bitrix deployment](#bitrix-deployment) |
+
+Replace the site, file names and scope in the prompts below. For a new Local configuration, try this before granting any server access.
+
+> Prepare a Local SFTP configuration for Shop on dev.example.com, port 22, user shop, root /srv/www/shop. I will enter credentials in the editor. Keep transfers manual, enable conflict checks and local backups, and exclude private files. Check the existing project rules, use get_configuration_schema and validate_configuration, and show me the proposed diff and anything you could not verify. Do not save or connect.
 
 ## FTP and FTPS
 
@@ -66,15 +83,23 @@ Create the two local folders first. This example uses one independently selected
 [
   {
     "name":"Shop","context":"shop","host":"shop.example.com","username":"shop",
+    "conflictCheck":true,"ignore":[".git",".vscode",".env",".env.*","private/**"],
+    "backup":{"enabled":true,"location":"local","versions":100,"onDelete":true},
     "remotePath":"/public","defaultProfile":"DEV","uploadOnSave":false,
     "profiles":{"DEV":{"host":"dev.example.com"},"PROD":{"host":"prod.example.com"}}
   },
   {
     "name":"Catalog","context":"catalog","host":"catalog.example.com","username":"catalog",
+    "conflictCheck":true,"ignore":[".git",".vscode",".env",".env.*","private/**"],
+    "backup":{"enabled":true,"location":"local","versions":100,"onDelete":true},
     "remotePath":"/site","defaultProfile":"QA","profiles":{"QA":{"remotePath":"/qa"}}
   }
 ]
 ```
+
+1. Choose **SFTP: Set Profile** for Shop and select DEV. In **Project Settings** label the destination DEV. Confirm the host and folder before connecting. Repeat for Catalog and QA.
+2. Upload one disposable file under `shop/` and another under `catalog/`. Check Activity and compare each file against its own service. In this example the files belong under `/public` and `/qa` respectively.
+3. Before switching Shop to PROD, finish pending work. Check the actual host, set the environment to PROD and review permissions separately. Inspect Catalog again. It should still use QA. Do not send a test file to production.
 
 Select each root separately in a multi-root window. On a profile change, stay, finish accepted work or cancel the rest. Verify the neighbouring connection did not change. An agent should resolve the exact bucket, ID and current session for each batch. If two windows claim the same root, close the duplicate before acting. A moved folder needs [explicit reattachment](upgrade.md#moving-a-folder-or-losing-state).
 
@@ -82,9 +107,30 @@ To work without a local mirror beside Shop, add a **New Remote Connection** to t
 
 ## Explicit publication with an agent
 
-Use the [Local example](configuration.md#start-with-one-site). Keep watcher actions and Upload on Save off. For a trusted DEV account the owner can explicitly choose On Connect, allow the needed file actions and independently set **Full Access** in SSH Commands and on one database alias. A shell may reach writable credentials even if the database adapter is Read Only. Use separate limited accounts when this matters.
+1. Follow the [Local example](configuration.md#start-with-one-site). In DEV turn off watcher actions and Upload on Save. Grant **Read and Edit** only for `assets`. Keep SSH and database access disabled.
+2. Create and save two approved CSS files in that folder. Review the diff before sending the prompt.
+3. Check that Activity and the agent both report two successful uploads on the intended connection. [Compare each file](configuration.md#verify-a-local-upload). If one fails, verify both before deciding what remains. For dependent changes, publish and check dependencies in a separate batch first.
 
-Ask the agent to upload a new dependency, wait for the full result, then update its caller and run a version-bound PHP syntax check. Resolve a conflict by [reviewing both sides](configuration.md#resolve-a-local-conflict). Check a database change in a new session. Confirm the application sees it before removing an old dependency. Disable both service permissions and verify an allowed file transfer still works.
+> Use SFTP Sync AI on Shop DEV only. Check the live folder, profile and permissions. Publish only assets/menu.css and assets/theme.css in one upload_files call. Wait for the final counts, report skipped files or conflicts and stop on an uncertain result. Do not sync the folder.
+
+## Delegate a DEV task
+
+**With approval.** Start with a Remote test connection, sign in, select **Manual** AI Access and **Choose Actions** with read and write on `pages`. Choose **Review Each Change**, apply the policy and grant access. For SSH or a database choose **Ask Every Time** separately if needed. Review the destination and exact change in the editor. Reject a first test, compare the unchanged server file and grant a new, revised request only when satisfied.
+
+> On the Remote DEV site, read pages/hours.txt. Preview changing the single line Saturday 16:00 to Saturday 17:00. Show me the diff and wait for my decision. After approval, apply only that revision and read it back. Stop if the text changed.
+
+**With Full Access.** Use a disposable DEV site, a restricted server account, a tested database alias and verified backups. In **Manage AI Permissions** choose **On Connect**, allow only the required file actions and folders and, for Remote, **Allow Changes in Selected Folders**. Explicitly choose **Full Access** in SSH Commands and on the test database alias only if both are needed. Connect personally. Remote always requires sign-in. These grants apply to all connected agents. The shell can reach anything the OS account can access.
+
+> On the isolated Shop DEV site only, check capabilities, update pages/hours.txt from Saturday 16:00 to Saturday 17:00 if it matches exactly, read it back, check the PHP CLI version and run SELECT DATABASE(), 1 on the ShopTest alias. Report the file revision, exit status and schema. Stop on a mismatch. Do not change the database.
+
+Check Activity, compare the new text and confirm the expected schema. **Revoke AI Access**, turn off unneeded policies and verify that the agent can no longer read the file. A later sign-in can reactivate On Connect. Use **Disabled** to prevent future grants.
+
+## Check a DEV service
+
+1. On a connected SSH site with PHP CLI, [verify the route](ssh.md#sign-in-and-test). Choose **Approved Actions** and approve `php.version` in **Manage SSH Actions**. Grant AI access. No file write permission is needed for this check.
+2. Ask the agent to list the approved PHP actions, run `php.version`, wait for the command and read both streams. Expect exit code zero and the intended CLI version. Stop if unavailable. The web server may use a different PHP version.
+3. For the [built-in MySQL adapter](mysql.md), use a separate SELECT-only account with **Read Only**. Test the alias, then ask for `SELECT DATABASE(), 1`. Confirm a single row containing your schema and 1. Follow [transaction and paging rules](mysql-driver.md) for larger tasks.
+4. To work personally instead, [connect DBeaver](ssh-tunnels.md#connect-dbeaver). Use local port 0 and copy the assigned loopback address. Verify the schema, close the tunnel and confirm the client disconnects.
 
 ## Remote control over publishing
 
@@ -113,8 +159,19 @@ Use [manual byte transfers](manual-transfers.md) for a PDF. Replace the selected
 - For an external database client follow the [DBeaver steps](ssh-tunnels.md). Choose port 0 on loopback. Verify the certificate at the actual database hostname when the second leg leaves the SSH host. Revoke AI and run a second read in the external client. Stop the tunnel and confirm the client disconnects.
 - For an [adapter account](mysql.md), test a direct SELECT-only login before choosing Read Only. Choose Ask Every Time to review each query and transaction action. In Full Access use disposable rows, change two rows and verify a deliberate rollback in an independent query. A positive row count inside the transaction does not confirm COMMIT. Without forwarding, use the installed server CLI in a personal terminal or as a separately authorized SSH command with its own server login. The agent must not switch methods automatically.
 
+## Recover a test file
+
+1. In a Local DEV project enable `conflictCheck` and local backups with positive retention. Upload a disposable text file and keep its original contents.
+2. Have a second authorized editor change the same file through SFTP Sync AI. Edit your Local copy and upload. If a conflict appears, [open the diff](troubleshooting.md#conflicts), preserve both changes and review the merged file before publishing. Without a prompt, compare the actual server file before proceeding.
+3. After a lost reply, check Activity History and compare the server with both versions. If the intended result is already there, stop. For a confirmed bad replacement, keep the current file, select the correct previous version in Backups and [restore it](recovery.md). If a backup is unavailable, compare your preserved original and review a new upload.
+4. Compare the restored server text and reconcile your Local copy before enabling automatic uploads.
+
 ## Bitrix deployment
 
 For a reviewed Bitrix installation start with the [Bitrix exclusions](ignore-templates.md). Authorize only the needed theme, component or application folders, such as `local/templates/example` and `local/components/example`. Keep `bitrix/.settings.php`, `bitrix/php_interface/dbconn.php`, installation settings, runtime caches, logs, personal uploads, backups and secrets outside the agent's file scope. Work on a test environment first.
 
-Publish dependencies before the PHP template that uses them. Check the exact published PHP version with `php.lint`. Verify the visible page, relevant form or component and its error logs using authorized tools. Use the application's own cache, event and indexing procedures. A database acknowledgement alone cannot establish that the updated content is visible to users.
+1. For Local choose the Bitrix ignore template and the DEV profile. Disable watcher actions and Upload on Save. For Remote, configure **Exclusions** separately. The Local template does not populate them. Check the actual allowed folders in both cases.
+2. Review a small CSS change in `local/templates/example/style.css` and the related `template.php` in a component folder. Publish and verify the CSS first. Publish the template only after its dependency is available. If permitted, check the published PHP file with `php.lint` using the confirmed upload operation ID and a verified shell mapping.
+3. Verify the visible page, relevant form or component and its error logs using authorized tools. Use the application's own cache, event and indexing procedures. A database acknowledgement alone cannot establish that the updated content is visible to users.
+
+> On Bitrix DEV, review the saved changes to local/templates/example/style.css and local/components/example/news/templates/list/template.php. Publish them through SFTP Sync AI in that order. Stop after any failed check. Report both Activity results and the PHP lint result if authorized. Leave production, caches and database records untouched.

@@ -168,7 +168,7 @@ export async function manageSshActions(project: Project): Promise<void> {
   }
   check();
   await confirm(title,'Apply SSH Settings', endpoint(project,true) + '\n' + project.environment + '\n' +
-    detail + '\nThe change invalidates prior AI sessions.');
+    detail + '\nThis affects SSH work. File access can remain active. Use Revoke AI Access to stop all agents on this connection.');
   check();
   await project.changePolicy(policy);
 }

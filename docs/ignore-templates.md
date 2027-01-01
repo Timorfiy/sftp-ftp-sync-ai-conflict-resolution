@@ -49,6 +49,8 @@ Existing exclusions remain effective: if an older config contains `src`,
 `dist` or another path you now want to transfer, remove that rule yourself.
 The command does not remove exclusions inherited from a base config.
 
+Treat these rules as transfer filters. Explicit **Upload File** and **Upload Active File** commands, including their All Profiles variants, can bypass them. **List All** also bypasses user filters on download. Review every selected path. Keep keys, private archives and secrets outside deployment folders.
+
 ## Bitrix: complete ignore list
 
 This template is for code changes on an existing Bitrix site. The installed

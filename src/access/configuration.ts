@@ -255,7 +255,7 @@ function checkEffective(config: Options, resolved: boolean) {
     warn('backup.onDelete', 'Deletion will have no promised backup.', 'Enable backups and set versions above zero.');
   }
   if (config.openSsh && (!sftp || !config.useTempFile)) {
-    warn('openSsh', 'Atomic OpenSSH rename requires SFTP and useTempFile.', 'Enable staged SFTP writes or turn this option off.');
+    warn('openSsh', 'Staged replacement requires OpenSSH atomic rename on SFTP. The openSsh field alone does not enable staging.', 'Enable staged SFTP writes or turn this option off.');
   }
   if (config.agent && config.privateKeyPath) {
     warn('agent', 'Two authentication methods are configured.', 'Choose the intended SSH agent or private key.');

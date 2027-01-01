@@ -68,7 +68,7 @@ configuration with the longest matching `context` handles a local path.
 | --- | --- | --- |
 | `agent` | string or `null` | SSH agent socket or `"pageant"`. |
 | `privateKeyPath` | string or `null` | Path to an SSH private key. |
-| `passphrase` | string, `true`, or `null` | `true` forces a prompt. Prefer Secret Storage. |
+| `passphrase` | string, `true`, or `null` | `true` requests a prompt if there is no saved passphrase. Prefer Secret Storage. |
 | `interactiveAuth` | boolean or string array | Keyboard-interactive authentication. |
 | `algorithms` | object | `ssh2` transport algorithm overrides. Omit unless required. |
 | `sshConfigPath` | string | OpenSSH config path; the platform home-file path is used when omitted. |
@@ -102,7 +102,7 @@ the locally retained credential.
 | `uploadOnSave` | boolean | `false` |
 | `conflictCheck` | boolean | `false` when omitted; generated as `true` |
 | `useTempFile` | boolean | `false` |
-| `openSsh` | boolean | `false`; requires SFTP/OpenSSH and `useTempFile` |
+| `openSsh` | boolean | `false`. Compatibility field. Staged SFTP replacement always requires atomic rename support. |
 | `downloadOnOpen` | boolean or `"confirm"` | `false` |
 | `filePerm` | number | omitted |
 | `dirPerm` | number | omitted |

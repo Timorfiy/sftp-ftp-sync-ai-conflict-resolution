@@ -31,7 +31,9 @@ const conflictVersion={conflictId:conflict.conflictId,revision:1,path:'index.php
 const current='<?php echo 10;\n';
 const merged='<?php echo 11;\n';
 const uploadReply={ok:true,workspace,terminal:true,total:1,uploaded:1,files:[],...receipt(1)};
-const full={ok:true,...local,environment:'DEV',fileMode:'local',state:'granted',profile:'DEV'};
+const full={ok:true,...local,environment:'DEV',fileMode:'local',state:'granted',profile:'DEV',
+  files:[{path:'.',actions:['metadata','read','write','create','createParents']}],
+  sshCommands:'disabled',databaseAccess:[],limits:{editBytes:2097152,ipcBytes:4194304,pageBytes:65536}};
 const remoteRights='Remote file rights for the exact path';
 const fileJob='Same client and active access to the original file operation';
 const localReview='Live Local conflict with read and write access';
@@ -39,7 +41,7 @@ const sqlRights='Enabled database alias and an approved SSH route, independent o
 const examples={
   get_documentation:example('Available before server sign-in',
     {topic:'local'},{ok:true,version,topic:'local',title:'AI-Driven Development · publish an explicit Local batch and resolve conflicts'},
-    'Omit topic for the index. Continue on the same topic using cursor. Request tool:NAME to look up one call. A changed topic or stale page requires a fresh lookup.'),
+    'Omit topic for the index. Use exact topic IDs, not filenames. Join content pages without separators using the same topic and returned cursor. Request tool:NAME to look up one call. A changed topic or stale page requires a fresh lookup.'),
   get_configuration_schema:example('Open trusted editor. No server login',
     {protocol:'sftp',section:'watcher'},{ok:true,protocol:'sftp',section:'watcher',reference:'docs/connection-settings.md'},
     'Compare properties, omission and generated values. A section includes only the shared definitions it references. If the template omits a field such as downloadOnOpen, check omission for the default. Try another field after unknown_section. For ambiguous_workspace start the client with --workspace and the absolute folder path or use that window’s built-in client. Use validate_configuration before proposing edits.'),
@@ -54,7 +56,7 @@ const examples={
     'Match the requested root and connection. Copy the selected workspaces[].bucket value into the workspace argument of get_capabilities. If ambiguous_workspace appears, choose one window. Never continue on a different root.'),
   get_capabilities:example('Trusted selected project. Does not authorize a new operation',
     {workspace,connectionId:'SHOP'},full,
-    'Check the destination, state, file scope, SSH Commands and database aliases. Use the live sessionId. A disconnected Manual project needs a person. Choose connectionId explicitly in a multi-site workspace. automation.eligible indicates that the connection permits automatic file events. Check each event flag separately. All can be off even when eligible is true.'),
+    'Check the destination, state, file scope, SSH Commands and database aliases. Use only the returned sessionId. If missing, follow nextStep and refresh. granted means a live grant. readyToConnect permits eligible automatic access, subject to transport and service policy. A disconnected Manual project needs a person. Choose connectionId explicitly in a multi-site workspace. automation.eligible indicates that the connection permits automatic file events. Check each event flag separately. All can be off even when eligible is true.'),
   upload_files:example('Local, saved files, create for new paths or read and write for existing files',
     write(local,1,{paths:['index.php']}),{ok:true,terminal:false,workspace,total:1,uploaded:0,files:[{...conflictVersion,status:'conflict'}],...receipt(1)},
     'Use a list of workspace paths. Missing parents require the createParents permission. Do not send it as an upload_files argument. A dirty editor, ignored path or conflict can block publication. For a conflict finish the merge, then check the original batch with uploads_wait.'),
@@ -72,7 +74,7 @@ const examples={
     'Match the current path, conflictId and revision. includeTerminal can request finished Local records in the live context. Other sessions are not a recovery interface.'),
   conflicts_get:example('Visible conflict on the current profile',
     conflict,{ok:true,...conflictVersion,local:{sha256:hash(current)},remote:{sha256:hash('<?php echo 7;\n')}},
-    'Check capture state and the latest integer revision in Local. The remote.sha256 value identifies the captured server file, even after a merge. A missing or inaccessible conflict returns not_found. Metadata-only access hides file hashes.'),
+    'Check capture state and the latest integer revision in Local. The remote.sha256 value identifies the captured server file, even after a merge. A missing or inaccessible conflict returns not_found. Metadata-only access hides file hashes. Remote returns workspace, conflictId, path and status. Use conflicts_read for the saved local hash and current server revision. Review the draft in the editor.'),
   conflicts_read:example('Read the requested side of an accessible current conflict',
     {...conflict,side:'local',offset:0,maxBytes:128},{ok:true,...conflictVersion,side:'local',content:current,sha256:hash(current),encoding:'utf-8',offset:0,nextOffset:null,truncated:false},
     'Read both sides. Use the exact nextOffset and verify the revision before assembling pages. In Remote the local side is the saved working copy. A stale or unavailable snapshot needs a fresh review.'),
@@ -131,7 +133,7 @@ const examples={
   ssh_exec:example('SSH Commands, plus a verified shell mapping and file read rights for php.lint',
     write(remote,10,{action:'php.lint',parameters:{path:'index.php',expectedRevision:'PHP_REVISION'},reason:'Check the reviewed test file',timeoutSeconds:1}),
     pending(10,'awaitingApproval'),
-    'Use action with its declared parameters or command alone. In Local replace expectedRevision with the confirmed uploadOperationId. A person approves in the editor when required. timeoutSeconds limits the first wait. For terminal false use the same operationId with ssh_wait, or ssh_cancel followed by ssh_wait. For stale_revision check the file again. Never pass a password or use this as a publication fallback.'),
+    'Use action with its declared parameters or command alone. For a permitted raw diagnostic replace action and parameters with "command":"pwd". Check exit status and both output streams. In Local replace expectedRevision with the confirmed uploadOperationId. A person approves in the editor when required. timeoutSeconds limits the first wait. For terminal false use the same operationId with ssh_wait, or ssh_cancel followed by ssh_wait. For stale_revision check the file again. Never pass a password or use this as a publication fallback.'),
   ssh_wait:example('Same SSH command owner with current access',
     wait(remote,10),done({status:'completed',exitCode:0,syntaxValid:true,truncated:false},10),
     'For a timeout with terminal false, continue waiting. Check exit code, signal, command_failed or command_unknown. Inspect stdout and stderr separately.'),
@@ -147,14 +149,14 @@ const examples={
     'Select an authorized alias only. The owner chooses login and TLS settings. An empty list means no authorized database alias is available. readyToTest indicates that a connection attempt is possible. It can remain unchanged after a successful query, and get_capabilities can still report forwarding as unknown. Use Test Database in the editor to verify a connection. For the actual SQL outcome, check db_query or db_wait.'),
   db_transaction:example(sqlRights,
     write(sqlTarget,11,{action:'begin'}),done({transactionState:'active',transactionId},11),
-    'Begin without an ID. Commit or roll back with the currently active transactionId and a fresh requestId. Keep the same exchange. Use only a newly returned ID after a boundary change. For commit_unknown verify first.'),
+    'Begin without an ID. Commit or roll back with the currently active transactionId and a fresh requestId. Keep the same exchange. Use only a newly returned ID after a boundary change. To finish a test, set action to "rollback" and include the active transactionId. With an operationId use db_wait. Never repeat COMMIT after commit_unknown or a lost session. Verify actual rows in a separate session.'),
   db_query:example(sqlRights,
     write(sqlTarget,12,{sql:'SELECT id, label FROM cells WHERE id = ?',values:[1],transactionId,timeoutSeconds:1}),
     done({transactionState:'active',transactionId,resultSet:0,columns:[{name:'id',type:'INT'},{name:'label',type:'VAR_STRING'}],rows:[[1,'alpha']],rowCount:1,truncated:false},12),
     'Send a single statement. Bind values, never identifiers, and send large numbers as exact strings. timeoutSeconds limits the first wait. For terminal false use the same operationId with db_wait, or db_cancel followed by db_wait. The execution limit is a separate profile setting. An active transaction is not committed. Observe actual state after DDL, failure or a stored procedure. For db_parameters_unsupported do not interpolate values.'),
   db_wait:example('Same database operation owner with current access',
     wait(remote,12),done({transactionState:'active',transactionId,resultSet:0,rows:[[1,'alpha']],rowCount:1,truncated:false},12),
-    'Keep the original authenticated exchange. Chats sharing that exchange can access the same retained result. A separate process cannot retrieve it with just the ID. For more rows include the latest cursor and original operationId. Consume in order without replaying SQL. Discard a cursor after use. Once the operation is terminal a cursor can still lead to more result sets. Check cursor_expired, transactionState and truncated.'),
+    'Keep the original authenticated exchange. Chats sharing that exchange can access the same retained result. A separate process cannot retrieve it with just the ID. For more rows include the latest cursor and original operationId. Consume in order without replaying SQL. For example, add "cursor":"RETURNED_CURSOR" to the wait arguments, substituting the latest actual value. Discard a cursor after use. Once the operation is terminal a cursor can still lead to more result sets. Check cursor_expired, transactionState and truncated.'),
   db_cancel:example('Same database operation owner with current access',
     cancel(remote,12),pending(12,'cancelRequested'),
     'Use only for an active operation. Follow with db_wait. Closing a stream cannot prove rollback. If the result is unknown, isolate that transaction and verify actual rows separately.'),
@@ -187,7 +189,7 @@ function render(tools) {
     '# MCP tool reference',
     'See [connection and result handling](mcp.md), [Local conflicts](configuration.md#resolve-a-local-conflict), [Remote editing](remote-editor.md), [SQL outcomes](mysql-driver.md) and [error codes](mcp-errors.md). For one entry ask get_documentation for topic tool:NAME.',
     'These examples are separate branches with synthetic IDs. Each pair shows a tools/call payload and a relevant excerpt of structuredContent. Replace DEMO_BUCKET, SHOP or CATALOG, session values, database and conflict IDs, server revisions, hashes, cursors, paths and all UUIDs with live values. Use the actual profile. Do not copy example numbers into a running transaction.',
-    'Discover the root with conflicts_workspaces, then get_capabilities. Use workspace, connectionId and sessionId for protected operations. Fields marked as context can be syntactically optional for discovery, unambiguous routing or verified 0.10.0 Local compatibility. The compatibility exception applies only to the 15 earlier file and conflict tools. A client cannot grant itself access.',
+    'Discover the root with conflicts_workspaces, then get_capabilities. Use workspace, connectionId and sessionId for protected operations. Use the required fields in each managed call even when tools/list accepts fewer fields. Some context fields are syntactically optional for discovery, unambiguous routing or verified 0.10.0 Local compatibility. The compatibility exception applies only to the 15 earlier file and conflict tools. A client cannot grant itself access.',
     'String lengths follow tools/list. A serialized request is limited to 4 MiB. For a Remote edit both the original and final UTF-8 text and encoded bytes must fit 2 MiB. The total oldText and newText budget is also 2 MiB. Do not split a replacement into blind writes. Local conflict submissions must fit 2 MiB. File and command offsets are bytes. Use returned continuation values without guessing. No unknown fields are accepted.',
     'Each example shows a possible outcome for the named tool. Terminal means observation ended. A completed preview makes no change. A failure, cancellation or partial result can require per-item verification in Activity. Separate cancellation branches assume the referenced job is still running.',
   ];
@@ -201,17 +203,24 @@ function render(tools) {
     const list=filter=>Object.entries(schema.properties||{}).filter(([key])=>filter(key)).map(([k,d])=>field(k,d)).join(', ')||'none';
     const mutation=!!schema.properties.requestId;
     const repeated=mutation
-      ? 'Use a fresh UUID per new request'+(schema.properties.dryRun?', including dryRun':'')+'. If the first reply is lost, only the same live exchange can repeat the identical request with that UUID. Otherwise wait or verify.'
+      ? 'Use a fresh UUID per new request'+(schema.properties.dryRun?', including dryRun':'')+'. Only if the first MCP reply is lost with no known outcome or operationId can the same live exchange present the identical request and UUID. Never replay unknown outcomes.'
       : name.endsWith('_cancel')?'Repeated cancellation observes the same job. Wait for its actual outcome.'
       : name.endsWith('_wait')?'Waiting again does not repeat the operation. Use only a current cursor where supported.'
-      : 'A fresh read can reflect changed state. Keep page filters unchanged and use the latest continuation.';
+      : 'A fresh read can reflect changed state.'+(schema.properties.cursor?' Keep page filters unchanged and use the latest continuation.':'');
     const scope=requiredForPolicy?' Use the live context of this client.':'';
     const additional=['rename_files','move_files','delete_files'].includes(name)
       ? ' In Remote, expectedRevisions is required for every source even with dryRun. Omit it for Local.':'';
-    output.push('## '+name,tool.description,'Access — '+entry.access+'.'+scope+additional,
+    const budget=['remote_patch','remote_write'].includes(name)
+      ? ' Both the original and final text must fit 2 MiB in UTF-8 and in the file encoding. The combined patch fragments must also fit 2 MiB.'
+      : name==='conflicts_submit_local'?' Keep the merged text within 2 MiB and preserve the original encoding.':'';
+    const guide=name.startsWith('db_')?'transactions':name.startsWith('ssh_')?'ssh':name.startsWith('remote_')?'remote':
+      name.startsWith('conflicts_')||name.startsWith('upload')?'local':name.startsWith('files_')||name.endsWith('_files')?'recovery':
+      name.includes('configuration')?'setup':name==='get_capabilities'?'permissions':'mcp';
+    output.push('## '+name,tool.description,'Access — '+entry.access+'.'+scope+additional+budget,
       'Required in a managed call — '+list(k=>required.has(k))+'.',
       'Optional or conditional — '+list(k=>!required.has(k))+'.',
-      json({name,arguments:entry.input}),json(entry.output),entry.after+' '+repeated);
+      json({name,arguments:entry.input}),json(entry.output),entry.after+' '+repeated,
+      'Help topics — '+guide+' and errors. Check error.code and error.nextStep before continuing.'+(budget?' The whole request must fit 4 MiB.':''));
   }
   output.push('## Other result branches',
     'For an unfinished job wait again with the same operationId. A wait timeout is different from a transport error or a stopped command.',

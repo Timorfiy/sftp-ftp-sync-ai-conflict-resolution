@@ -68,7 +68,7 @@ export class RemoteBackupsProvider implements vscode.TreeDataProvider<BackupItem
       await vscode.window.showInformationMessage('No deleted files with indexed backups on the current profiles.');
       return;
     }
-    const selected = await vscode.window.showQuickPick(choices, { title: 'Deleted Files in Backups' });
+    const selected = await vscode.window.showQuickPick(choices, { title: 'Deleted Files in Backups · All sites. Cancel if the profile and path do not identify one site.' });
     if (!selected) return;
     this.selected = selected;
     this.refresh();

@@ -20,7 +20,7 @@ See [Local publication](configuration.md), [Remote editing](remote-editor.md), [
 | **Emergency Disconnect** | Palette, View toolbar | Immediately stop all managed connections and grants in the window. No confirmation is required. | `emergencyDisconnect` |
 | **Clear Emergency Block** | Palette | Review and clear the workspace emergency state. Individual connections still need sign-in. | `clearEmergencyBlock` |
 | **Select Network Interface** | Palette | Select an IPv4 adapter for a Local FTP or SFTP entry. This changes connection settings. | `selectNetworkInterface` |
-| **Delete Saved Password** | Palette | Remove a chosen saved file credential or an eligible legacy value. Manage database passwords separately. | `deleteSavedPassword` |
+| **Delete Saved Password** | Palette | Remove a listed Local or legacy credential. Private Remote, separate SSH and jump host entries can be absent. [Check the limits](../FAQ.md#why-am-i-asked-for-a-password). | `deleteSavedPassword` |
 | **Project Access Help** | Palette | Read private settings and follow links to the bundled guides. | `projectHelp` |
 
 ## Permissions and services
@@ -65,10 +65,12 @@ the command uses it directly. With several, check the profile, environment,
 server and folder in the picker. Remote connections have their own file commands.
 If the profile or file connection changes during selection, open the list again.
 
+**Check the path before a manual upload.** Upload File, Upload Active File and their All Profiles variants can bypass user ignore rules. Keep sensitive files outside the deployment tree. Use an explicit selection for a small change.
+
 | Command | Where | Effect | ID suffix |
 |---|---|---|---|
 | **Upload File** | Explorer, Editor, Tree | Publish selected Local files to their mapped destinations. | `upload.file` |
-| **Upload Changed Files** | Palette, Source Control | Review changed Git files and upload the selected saved files. Use Ctrl+Alt+U on Windows/Linux. | `upload.changedFiles` |
+| **Upload Changed Files** | Palette, Source Control | Apply the selected Git group, or both staged and working tree changes, using saved file contents. **Can rename and delete server files without another prompt.** Review the whole group before running Ctrl+Alt+U on Windows/Linux. There is no per-file picker. | `upload.changedFiles` |
 | **Upload Active File** | Palette | Upload the active Local file. | `upload.activeFile` |
 | **Upload Folder** | Explorer, Tree | Upload a Local folder recursively using transfer rules. | `upload.folder` |
 | **Upload Active Folder** | Palette | Upload the folder containing the active Local file. | `upload.activeFolder` |
@@ -119,9 +121,9 @@ Use only when modification times are reliable. Review [sync options](options.md#
 |---|---|---|---|
 | **Diff with Remote** | Explorer, Editor | Compare the selected Local file with its server version. | `diff` |
 | **Diff Active File with Remote** | Palette | Compare the active Local file with its server version. | `diff.activeFile` |
-| **List** | Palette | Browse a configured Local service on the server. | `list` |
-| **List Active Folder** | Palette | List the directory of the current Local file on the server. | `listActiveFolder` |
-| **List All** | Palette | Select from the available Local services and browse their remote entries. | `listAll` |
+| **List** | Palette | Browse the server. Choosing a file downloads it to the mapped Local path and can overwrite it. Choosing `.` downloads the folder recursively. | `list` |
+| **List Active Folder** | Palette | Start List at the active Local file’s server directory. The same download and overwrite rules apply. | `listActiveFolder` |
+| **List All** | Palette | Use List without user ignore filters. Selecting a file or `.` can overwrite Local files. | `listAll` |
 | **View Content** | Tree | Open remote content read-only for a Local connection. | `viewContent` |
 | **Edit in Local** | Editor, Tree | Download a selected file for local editing. Review existing local content first. | `remoteExplorer.editInLocal` |
 | **Refresh** | View toolbar | Refresh the selected folder or tree. An expanded eligible Automatic connection can read its folder again. | `remoteExplorer.refresh` |

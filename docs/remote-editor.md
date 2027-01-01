@@ -7,7 +7,7 @@ For an agent edit, read [file permissions](project-access.md#profile-and-destina
 ## First connection
 
 1. Open a trusted folder in the desktop editor. It can be empty. Choose **SFTP: Set Up Project Access** and **New Remote Connection**.
-2. Enter the SSH server, port, account and authentication method. Select the route, the absolute SFTP root and, if known, the matching directory for shell commands. Choose where to keep backups. Review the destination before saving.
+2. Enter the SSH server, port, account and authentication method. For a passphrase-protected key, unlock it in your local SSH agent and select **SSH Agent**. The private Remote key picker has no passphrase option. Select the route, the absolute SFTP root and, if known, the matching directory for shell commands. Choose where to keep backups. Review the destination before saving.
 3. Before replacing an existing file, open **SFTP: Project Settings** → **Private Staging Directory**. Enter the absolute SFTP path of an existing directory owned by your account, with permissions `0700`, outside the site and any web root, on the same filesystem as the file. For example, a host might provide `/srv/private/shop-stage` alongside `/srv/www/shop`. Verify the location with the host and choose **Confirm Private Directory**. [If the host cannot provide one](#hosting-limits), keep the draft local while you review the risks.
 4. If you chose **Remote** backups, verify the separate backup directory is private and outside web access. Choose **Project Settings** → **Confirm Server Backup Privacy** → **Confirm Private Backups**. Skip this step for local backups.
 5. Choose **SFTP: Connect Project**. Verify an unfamiliar host fingerprint through a trusted channel. Expand a folder in Remote Explorer and select a text file.
@@ -65,7 +65,7 @@ The Remote file supports UTF-8 with or without a byte order mark (BOM) and Windo
 
 The working copy retains its source BOM, unchanged LF and CRLF line breaks and the absence of a final newline. Explicit formatting and editor save participants may change the lines they edit. Check the comparison when replacing whole sections. If you paste an emoji into a Windows-1251 file, `encoding_unrepresentable` leaves the input in the editor and the previous working bytes intact. Remove or replace that character and save again.
 
-For binary files, unsupported encodings and text over 8 MiB, use **SFTP: Download As…** and **SFTP: Replace from Local File…**. [Manual transfers](manual-transfers.md) do not recode the file. Protect any unpublished editor changes before replacing a file.
+The editor limit is distinct from the 2 MiB MCP edit limit for both UTF-8 and the file encoding. For binary files, unsupported encodings and text over 8 MiB, use **SFTP: Download As…** and **SFTP: Replace from Local File…**. [Manual transfers](manual-transfers.md) do not recode the file. Protect any unpublished editor changes before replacing a file.
 
 ## Recover and clean up
 

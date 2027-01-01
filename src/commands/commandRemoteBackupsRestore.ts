@@ -96,7 +96,7 @@ export default checkCommand({
         return;
       }
       const copyRequired = !!before && config.backup.enabled && config.backup.versions > 0;
-      const confirm = await vscode.window.showWarningMessage('Restore this backup?', {
+      const confirm = await vscode.window.showWarningMessage('Restore this backup? Cancel if the site and profile are ambiguous.', {
         modal: true, detail: [service.getConnectionLabel(), name, item.timestamp.toLocaleString(),
           item.id ? 'Backup SHA-256 ' + sha256 : 'Legacy copy. Its original connection is unknown. Confirm the selected destination.',
           before ? 'Replace SHA-256 ' + before : 'Create the missing file.',

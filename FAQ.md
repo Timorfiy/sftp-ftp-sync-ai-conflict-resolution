@@ -2,14 +2,13 @@
 
 ## Where is the configuration?
 
-For Local use `.vscode/sftp.json`. Run **SFTP: Config** to create a template or open the existing file. **SFTP: Set Up Project Access** can add a private Remote connection to the same folder without a local site copy. See [settings](docs/connection-settings.md) and [upgrading from 0.10.0](docs/upgrade.md).
+For Local use `.vscode/sftp.json`. Run **SFTP: Config** to create a template or open the existing file. **SFTP: Set Up Project Access** can add a private Remote connection to the same folder without a local site copy. See [settings](docs/connection-settings.md) and [upgrading directly from 0.9.3 or the 0.10.0 development build](docs/upgrade.md).
 
 ## Why am I asked for a password?
 
 The examples deliberately contain no credentials. Enter the password when
 prompted and choose the Secret Storage option if you want the editor to retain
-it securely. Saved values are scoped to the workspace and endpoint. Remove one
-with **SFTP: Delete Saved Password**.
+it securely. Saved values are scoped to the workspace and endpoint. Use **SFTP: Delete Saved Password** for listed Local and legacy entries. The list does not cover every private Remote, separate SSH or jump host login. An empty list does not prove that the editor has no saved secrets. Disconnect and rotate the credential on the host if you need to invalidate it. Manage database passwords separately.
 
 ## Is FTP secure?
 
@@ -19,10 +18,7 @@ FTPS remains experimental. It requires verified TLS on both channels.
 
 ## Why did Test Connection pass but an upload fail?
 
-Test Connection is read-only. It proves configuration, authentication,
-connectivity, `remotePath`, and list/read access without writing. Upload also
-needs write permission and may be stopped by conflict checks, hooks, backups,
-or a changed connection.
+**Test Connection** checks the selected route and login without uploading a file. It can check the configured path, but an FTP root can be implicit. Open the directory and compare a known file to check listing and read access. Test a new disposable DEV file for write access. Conflict checks, hooks, backups and a changed destination can also block an upload.
 
 ## Why was an upload blocked as a conflict?
 

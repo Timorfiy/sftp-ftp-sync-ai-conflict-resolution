@@ -8,7 +8,7 @@ With Local FTP and a separate SSH connection, losing FTP leaves the independent 
 
 ## Activity History
 
-Open **SFTP: Open Activity**. Select **SFTP: Activity History** and the affected connection. Search by time, operation ID or request ID. Inspect the recorded profile and environment, even if the current selection has changed. Expand the date and operation for the per-item result. A multi-connection invocation can have separate parts sharing one batch ID. To stop one live AI job, select it in Activity History and choose **Request Cancellation** → **Stop Operation**. Check the final outcome, especially if a command or database statement was already sent.
+Open **SFTP: Open Activity**. Select **SFTP: Activity History** and the affected connection. Search by time, operation ID or request ID. Inspect the recorded profile and environment, even if the current selection has changed. Select the matching operation by time or ID and review its items. A multi-connection invocation can have separate parts sharing one batch ID. To stop one live AI job, select it in Activity History and choose **Request Cancellation** → **Stop Operation**. Check the final outcome, especially if a command or database statement was already sent.
 
 | State | What to verify |
 |---|---|
@@ -44,17 +44,17 @@ An open database transaction keeps its acknowledged steps available until COMMIT
 | Remote replacement | With backups enabled and a positive version count, a required copy of the previous bytes, including binary data, must be verified before replacement. |
 | Explicit deletion | With backups enabled, `onDelete: true` and a positive version count, a failed required copy blocks the covered deletion. Recheck a folder after a partial result. |
 | Local bulk sync with `syncOption.delete` | No delete-backup guarantee. Back up the receiving side independently. |
-| Download over a local file | No recovery version of the replaced local file. Choose Download As and an unused destination when the local file matters. |
+| Download over a local file | No recovery version of the replaced local file. Remote offers Download As… to an unused path. In Local, preserve your original separately and [compare before downloading](configuration.md#verify-a-local-upload). |
 
-For a Local connection configure `backup` in [options](options.md#backups). Remote uses **Project Settings → Backups**. For server storage select a directory outside web access and verify that it cannot be served or executed. Confirm privacy in Project Settings when prompted. Keep permissions narrow. A folder name alone does not establish privacy. Location and private staging are separate decisions.
+For a Local connection configure `backup` in [options](options.md#backups). Remote uses **Project Settings → Backups**. For server storage use an existing absolute directory outside the site’s SFTP root and web access, with no group or other permissions. Verify that the server cannot serve or execute its contents. Confirm privacy in Project Settings when prompted. Keep permissions narrow. A folder name alone does not establish privacy. Location and private staging are separate decisions.
 
 The limit applies to a single file history at the selected destination. A current, protected or unresolved copy may temporarily take priority over pruning. **Zero versions or disabled backups means no promise of recovery.** An editor cache is never a substitute. Retain your own independent site and database backups.
 
 ### Recover a previous version
 
-1. Select the connection and original profile. Connect explicitly where required. Select the file in Remote Explorer and refresh Backups. For a deleted file choose **SFTP: Find Deleted Files in Backups**.
+1. Select the connection and original profile. Connect explicitly where required. Select the file in Remote Explorer and refresh Backups. For a deleted file choose **SFTP: Find Deleted Files in Backups**. This list can include several sites. A profile name such as DEV can appear more than once. If two rows share the same label and path, cancel. Isolate the intended site and confirm its destination before restoring or deleting anything.
 2. Confirm the original path, history, size, date and digest. An acknowledged move follows its history. Deleting and recreating a name starts a new history. A matching filename in another profile or an unassigned old archive is insufficient.
-3. Open a text version for comparison. For binary data keep the original bytes intact. Preserve any outstanding editor changes. Verify whether the server file has been recreated. Do not replace an unexpected occupant.
+3. Open a text version up to 2 MiB for comparison using its original encoding. For binary data keep the original bytes intact. Preserve any outstanding editor changes. Verify whether the server file has been recreated. Do not replace an unexpected occupant.
 4. Use **SFTP: Restore Backup**. Review the destination and make sure any required copy of the current file can be created. Check the result independently. Stop on failure or loss of acknowledgement.
 5. If the restore outcome is uncertain, the selected version and its rollback copy, when created, stay protected until verification. For example, when restoring B over C, compare the live file with both B and C before marking the operation reviewed. Return to the original profile and reconnect for server backups. After review the version limit applies again, so keep any copies you still need before releasing protection.
 6. Use **SFTP: Delete Backup** only for an unneeded version.

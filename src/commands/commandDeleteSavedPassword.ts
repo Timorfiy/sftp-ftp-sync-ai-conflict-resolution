@@ -56,12 +56,12 @@ export default checkCommand({
     }
 
     if (items.length === 0) {
-      showInformationMessage('No saved credentials found in Secret Storage.');
+      showInformationMessage('No matching Local or legacy credentials found. This list excludes private Remote, separate SSH and jump host entries.');
       return;
     }
 
     const selected = await vscode.window.showQuickPick<CredentialItem>(items, {
-      placeHolder: 'Select saved credential(s) to delete',
+      placeHolder: 'Select saved Local or legacy credentials to delete',
       canPickMany: true,
     });
 

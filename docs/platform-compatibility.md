@@ -24,6 +24,8 @@ unverified in those environments.
 Linux ARM64, other distributions, browser editors, Remote SSH, WSL and Dev
 Containers are outside this compatibility stage. Read the [upgrade notes](upgrade.md) before resuming automation. FTPS remains experimental. SSH and MySQL run in the desktop extension host. Nothing needs to be installed in the site's application directories.
 
+In isolated Windows testing, the native Cursor client reached registration but its startup request failed at a blocked proxy. Use [external MCP](mcp.md#external-client) if the native connection is unavailable and your policy allows it. A registered server alone does not confirm that tools are available. Check for 36 tools and request the documentation index.
+
 The built-in MCP server uses the editor's runtime. The [external stdio launcher](mcp.md#external-client) requires a local Node.js installation. Tests used **24.14.1** as the primary runtime, **22.0.0** for additional coverage and **20.0.0** for historical compatibility.
 
 Local paths keep the local OS syntax; server paths use POSIX syntax. Linux paths
