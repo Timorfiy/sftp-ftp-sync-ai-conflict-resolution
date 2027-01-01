@@ -19,6 +19,9 @@ if ($RunTests) {
     $env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'AppData/Local'
     $env:TEMP = $env:TMP = Join-Path $env:LOCALAPPDATA 'Temp'
     New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+    # Fail before the long transfer suites on a host without private exchange storage.
+    node node_modules/jest/bin/jest.js --runInBand --runTestsByPath src/mcp/__tests__/externalConnection-test.ts
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
     npm test -- --runInBand
     exit $LASTEXITCODE
 }

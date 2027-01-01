@@ -75,13 +75,18 @@ describe('external editor discovery', () => {
       '$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
       '$file=[IO.File]::GetAccessControl($env:SFTP_TEST_KEY_FILE)',
       '$parent=[IO.Directory]::GetAccessControl([IO.Path]::GetDirectoryName($env:SFTP_TEST_KEY_FILE))',
-      '$rules=@($file.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq "Allow" })',
-      '[pscustomobject]@{ protected=$parent.AreAccessRulesProtected; count=$rules.Count; foreign=@($rules | Where-Object { $_.IdentityReference.Value -ne $me }).Count } | ConvertTo-Json -Compress',
+      // Report only well-known principal classes. Never print a username, SID, path or key.
+      'function Get-AllowClasses($acl) { foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {',
+      'if ($rule.AccessControlType -ne "Allow") { continue }',
+      '$sid=$rule.IdentityReference.Value',
+      '$kind=if ($sid -eq $me) {"user"} elseif ($sid -eq "S-1-5-18") {"system"} elseif ($sid -eq "S-1-5-32-544") {"administrators"} else {"other"}',
+      'if ($rule.IsInherited) {"inherited-"+$kind} else {$kind} } }',
+      '[pscustomobject]@{ protected=$parent.AreAccessRulesProtected; directory=@(Get-AllowClasses $parent); file=@(Get-AllowClasses $file) } | ConvertTo-Json -Compress',
     ].join('; ');
     const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
       env: { ...process.env, SFTP_TEST_KEY_FILE: keyFile() }, windowsHide: true, timeout: 8000, encoding: 'utf8',
     });
-    expect(JSON.parse(result.stdout)).toMatchObject({ protected: true, count: 1, foreign: 0 });
+    expect(JSON.parse(result.stdout)).toEqual({ protected: true, directory: ['user'], file: ['inherited-user'] });
   }, 15000);
 
   test('old, malformed, dead, future and stale records cannot identify a live destination', async () => {
