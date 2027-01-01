@@ -236,7 +236,7 @@ suite('MySQL with two MCP clients and a real SSH route',()=>{
       const requestId=randomUUID();
       expect((await query(one,'UPDATE '+table+' SET n=n+1',{transactionId})).result.affectedRows).toBe(1);
       const target=path.join(root,'interrupted','activity',p.connectionId);
-      await fs.mkdir(target,{recursive:true});
+      await fs.mkdir(target,{recursive:true,mode:0o700});
       const save=p.journal.save.bind(p.journal);
       const spy=jest.spyOn(p.journal,'save').mockImplementation(async row=>{
         await save(row);

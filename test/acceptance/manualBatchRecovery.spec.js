@@ -52,8 +52,9 @@ function checkpoints(f){
 async function recover(f,packet){
   const base=path.join(f.storage,'recovered-'+randomUUID());
   const folder=path.join(base,'activity',f.p.connectionId);
-  await fs.mkdir(folder,{recursive:true});
-  await fs.writeFile(path.join(folder,packet.file),packet.data);
+  // Match the private journal even when the host uses a permissive umask.
+  await fs.mkdir(folder,{recursive:true,mode:0o700});
+  await fs.writeFile(path.join(folder,packet.file),packet.data,{flag:'wx',mode:0o600});
   const reopened=new Journal(base,f.p.connectionId);
   await reopened.load();
   const [entry]=reopened.entries();

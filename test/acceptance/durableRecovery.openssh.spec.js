@@ -14,8 +14,8 @@ const suite=process.env.SFTP_SYNC_TEST_LAB?describe:describe.skip;
 async function recover(f,packet){
   const root=path.join(f.fx.root,'recovery-'+randomUUID());
   const dir=path.join(root,'activity',f.p.connectionId);
-  await fs.mkdir(dir,{recursive:true});
-  await fs.writeFile(path.join(dir,packet.file),packet.bytes);
+  await fs.mkdir(dir,{recursive:true,mode:0o700});
+  await fs.writeFile(path.join(dir,packet.file),packet.bytes,{flag:'wx',mode:0o600});
   const reopened=new Journal(root,f.p.connectionId);
   await reopened.load();
   const [entry]=reopened.entries();
